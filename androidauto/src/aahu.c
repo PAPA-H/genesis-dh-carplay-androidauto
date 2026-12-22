@@ -340,7 +340,7 @@ static int usb_scan(void)
                 !aoa_send_str(h, 2, "Android Auto") && !aoa_send_str(h, 3, "2.0.1") &&
                 !aoa_send_str(h, 4, "https://f1xstudio.com") && !aoa_send_str(h, 5, "HU-AAAAAA001")) {
                 if (U.control_transfer(h, 0x40, 53, 0, 0, NULL, 0, 1000) < 0) lg("usb: AOA start failed");
-                else { U.close(h); U.free_device_list(list, 1); sleep(3); return 0; }  /* phone re-enumerates */
+                else { U.close(h); U.free_device_list(list, 1); usleep(400000); return -2; }  /* fast re-enum */
             } else lg("usb: AOA identification failed");
         }
         U.close(h);
@@ -362,11 +362,18 @@ static void usb_open(void)
         /* after a session the phone's AA side is closed: a USB reset drops it out of accessory
          * mode, so the next scan switches it again and AA starts from scratch */
         lg("usb: resetting the phone for a fresh start");
-        U.reset_device(old_uh); U.close(old_uh); sleep(5);
+        U.reset_device(old_uh); U.close(old_uh); sleep(3);
     }
     usb_rb_pos = usb_rb_len = 0;
     lg("usb: waiting for phone / adapter");
-    while (!usb_scan()) sleep(1);
+    int fast_polls = 0;
+    for (;;) {
+        int r = usb_scan();
+        if (r > 0) break;
+        if (r == -2) { fast_polls = 24; continue; }   /* poll every 250ms for up to 6s after AOA switch */
+        if (fast_polls > 0) { fast_polls--; usleep(250000); }
+        else sleep(1);
+    }
     tr_read = usb_read; tr_write = usb_write;
 }
 
@@ -478,7 +485,6 @@ enum { CH_CONTROL, CH_INPUT, CH_SENSOR, CH_VIDEO, CH_MEDIA, CH_SPEECH, CH_SYSTEM
 static const char *video_cmd, *audio_cmd[8];
 static int sink_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static pid_t sink_pid[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-static int speech_padded;
 static unsigned audio_gen[8];
 static pthread_mutex_t mix_lock = PTHREAD_MUTEX_INITIALIZER;
 static int session[8];
@@ -531,6 +537,27 @@ static int write_fd_all(int fd, const uint8_t *p, size_t n)
     while (n) {
         ssize_t w = write(fd, p, n);
         if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int write_fd_timeout(int fd, const uint8_t *p, size_t n, int timeout_ms)
+{
+    struct timeval tv_now; gettimeofday(&tv_now, NULL);
+    long long end_ms = (long long)tv_now.tv_sec * 1000LL + (long long)(tv_now.tv_usec / 1000) + timeout_ms;
+    while (n) {
+        gettimeofday(&tv_now, NULL);
+        long long rem = end_ms - ((long long)tv_now.tv_sec * 1000LL + (long long)(tv_now.tv_usec / 1000));
+        if (rem <= 0) { errno = ETIMEDOUT; return -2; }
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        if (pr == 0) { errno = ETIMEDOUT; return -2; }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) { errno = EPIPE; return -1; }
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (w <= 0) return -1;
         p += w; n -= (size_t)w;
     }
@@ -607,24 +634,33 @@ static void hex_enc(const uint8_t *src, size_t len, char *dst, size_t dst_sz)
 static const char *mix_cmd;
 static FILE *mix_pipe;
 static int mix_active;          /* bit per channel currently playing */
-static void mix_set(int ch, int on)
+static void mix_set_locked(int ch, int on)
 {
-    pthread_mutex_lock(&mix_lock);
     int was = mix_active;
     if (on) mix_active |= 1 << ch; else mix_active &= ~(1 << ch);
-    if (!mix_cmd || !!was == !!mix_active) { pthread_mutex_unlock(&mix_lock); return; }
+    if (!mix_cmd || !!was == !!mix_active) return;
     if (!mix_pipe) {
         mix_pipe = popen(mix_cmd, "w");
         if (mix_pipe) fcntl(fileno(mix_pipe), F_SETFD, FD_CLOEXEC);
         lg("mix helper: %s %s", mix_cmd, mix_pipe ? "started" : "FAILED");
     }
-    if (!mix_pipe) { pthread_mutex_unlock(&mix_lock); return; }
+    if (!mix_pipe) return;
     if (fprintf(mix_pipe, "%s %d\n", mix_active ? "on" : "off", ch) < 0 || fflush(mix_pipe)) {
         lg("mix helper broken"); pclose(mix_pipe); mix_pipe = NULL;
-        pthread_mutex_unlock(&mix_lock);
         return;
     }
     lg("speaker mix %s (ch%d)", mix_active ? "on" : "off", ch);
+}
+static void mix_set(int ch, int on)
+{
+    pthread_mutex_lock(&mix_lock);
+    mix_set_locked(ch, on);
+    pthread_mutex_unlock(&mix_lock);
+}
+static void mix_set_off_if_gen(int ch, unsigned gen)
+{
+    pthread_mutex_lock(&mix_lock);
+    if (audio_gen[ch] == gen) mix_set_locked(ch, 0);
     pthread_mutex_unlock(&mix_lock);
 }
 
@@ -639,51 +675,413 @@ static void mix_prewarm(void)
     pthread_mutex_unlock(&mix_lock);
 }
 
-typedef struct { int ch; int fd; pid_t pid; unsigned gen; } audio_reap_arg_t;
-static void *audio_reap_thread(void *arg)
+static int disp_w = 1280, disp_h = 720, dpi = 140;
+static volatile int running = 1;
+
+/* ---------- AA-first persistent voice/system PCM streamer + software gain (v7.4) ----------
+ * Holds plughw:0,0 open continuously for the duration of an AA session so stock AppNavi can
+ * NEVER steal the single playback substream mid-drive (0 EBUSY fork storms, 0 cutoffs, 0 DMA
+ * repeat loops). Outputs zero-silence while idle (100% silent because Micom 0x70 mix is OFF).
+ * Independent AA Navi volume (0..30) scales PCM 0%..200% in real time without touching amp vol. */
+#define VOICE_RING_SZ (131072)  /* ~4.0s @ 16kHz mono S16LE */
+static pthread_mutex_t voice_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t voice_ring[VOICE_RING_SZ];
+static size_t voice_rpos, voice_wpos, voice_len;
+static volatile int voice_vol = 15;           /* 0=mute, 15=100% unity (no clip), 30=200% boost */
+static volatile int voice_session_live = 0;
+static int voice_speaking_mask = 0;           /* bits for CH_SPEECH / CH_SYSTEM currently streaming */
+static int voice_stop_mask = 0;               /* channels awaiting drain + 200ms tail silence */
+static unsigned voice_stop_gen[8];
+static int voice_tail_chunks = 0;             /* 20ms silence chunks remaining before mix OFF */
+static int voice_fd = -1;
+static pid_t voice_pid = -1;
+static int voice_started_thread = 0;
+
+static void voice_load_vol(void)
 {
-    audio_reap_arg_t *a = (audio_reap_arg_t *)arg;
-    if (a->fd >= 0) close(a->fd);
-    if (a->pid > 0) reap_child_pg(a->pid, 2400);
-    /* Short 150ms post-drain tail hold so Micom does not chop the final syllable of TTS */
-    usleep(150000);
-    /* Only turn off speaker mix if no newer 0x8001 start arrived on this channel */
-    pthread_mutex_lock(&mix_lock);
-    int still_same = (audio_gen[a->ch] == a->gen);
-    pthread_mutex_unlock(&mix_lock);
-    if (still_same) mix_set(a->ch, 0);
-    free(a);
+    FILE *f = fopen("/rw_data/aahu/navi-vol", "r");
+    if (f) {
+        int v = 15;
+        if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 30) voice_vol = v;
+        fclose(f);
+    }
+    lg("aa navi volume loaded: %d/30 (pure SW PCM gain, OEM navi untouched)", voice_vol);
+}
+
+static void voice_set_vol(int v)
+{
+    if (v < 0) v = 0;
+    if (v > 30) v = 30;
+    voice_vol = v;
+    FILE *f = fopen("/rw_data/aahu/navi-vol.tmp", "w");
+    if (f) {
+        fprintf(f, "%d\n", v);
+        fclose(f);
+        rename("/rw_data/aahu/navi-vol.tmp", "/rw_data/aahu/navi-vol");
+    }
+    lg("aa navi volume -> %d/30", v);
+}
+
+static void voice_ring_push_locked(const uint8_t *data, size_t n)
+{
+    n &= ~((size_t)1);
+    if (!n) return;
+    if (n > VOICE_RING_SZ) { data += (n - VOICE_RING_SZ); n = VOICE_RING_SZ; }
+    if (voice_len + n > VOICE_RING_SZ) {
+        size_t drop = (voice_len + n) - VOICE_RING_SZ;
+        drop = (drop + 1) & ~((size_t)1);  /* round UP to 16-bit sample boundary so voice_len never exceeds cap */
+        if (drop > voice_len) drop = voice_len;
+        voice_rpos = (voice_rpos + drop) % VOICE_RING_SZ;
+        voice_len -= drop;
+    }
+    size_t first = VOICE_RING_SZ - voice_wpos;
+    if (first > n) first = n;
+    memcpy(voice_ring + voice_wpos, data, first);
+    if (n > first) memcpy(voice_ring, data + first, n - first);
+    voice_wpos = (voice_wpos + n) % VOICE_RING_SZ;
+    voice_len += n;
+}
+
+static size_t voice_ring_pop_locked(uint8_t *dst, size_t want)
+{
+    size_t n = voice_len < want ? voice_len : want;
+    n &= ~((size_t)1);
+    if (!n) return 0;
+    size_t first = VOICE_RING_SZ - voice_rpos;
+    if (first > n) first = n;
+    memcpy(dst, voice_ring + voice_rpos, first);
+    if (n > first) memcpy(dst + first, voice_ring, n - first);
+    voice_rpos = (voice_rpos + n) % VOICE_RING_SZ;
+    voice_len -= n;
+    return n;
+}
+
+static void voice_close_sink(void)
+{
+    if (voice_fd >= 0) { close(voice_fd); voice_fd = -1; }
+    if (voice_pid > 0) { reap_child_pg(voice_pid, 200); voice_pid = -1; }
+}
+
+static void *voice_thread(void *arg)
+{
+    (void)arg;
+    static const uint8_t zero_chunk[640];  /* 20ms @ 16kHz mono S16LE */
+    uint8_t chunk[640];
+    int fail_logged = 0;
+    while (running) {
+        const char *vcmd = audio_cmd[CH_SPEECH] ? audio_cmd[CH_SPEECH] : audio_cmd[CH_SYSTEM];
+        if (!voice_session_live || !vcmd) {
+            if (voice_fd >= 0 || voice_pid > 0) {
+                voice_close_sink();
+                lg("voice streamer released plughw:0,0 (session idle)");
+            }
+            fail_logged = 0;
+            usleep(100000);
+            continue;
+        }
+        if (voice_fd < 0) {
+            int fd = -1;
+            int pid = spawn_sink_pg(vcmd, &fd);
+            if (pid > 0 && fd >= 0) {
+                int fl = fcntl(fd, F_GETFL, 0);
+                if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                voice_fd = fd;
+                voice_pid = (pid_t)pid;
+                fail_logged = 0;
+                lg("voice streamer persistent open: %s (pid=%d)", vcmd, pid);
+            } else {
+                if (!fail_logged) { lg("voice streamer spawn failed, retrying every 500ms"); fail_logged = 1; }
+                usleep(500000);
+                continue;
+            }
+        }
+        /* CRITICAL: Cap kernel pipe occupancy to <=40ms (1280B) BEFORE popping voice_ring or
+         * decrementing voice_tail_chunks! Guarantees:
+         * 1. Zero TTS tail cutoff (tail countdown only starts AFTER pipe has drained <40ms).
+         * 2. <60ms live volume/mute response from the floating pill (samples stay in voice_ring). */
+        int pending = 0;
+        if (ioctl(voice_fd, FIONREAD, &pending) == 0 && pending >= 1280) {
+            usleep(10000);
+            continue;
+        }
+
+        size_t got = 0;
+        int do_off_mask = 0;
+        unsigned off_gen[8] = { 0 };
+        pthread_mutex_lock(&voice_lock);
+        got = voice_ring_pop_locked(chunk, sizeof chunk);
+        if (got == 0) {
+            if (voice_stop_mask && voice_tail_chunks > 0) {
+                voice_tail_chunks--;
+                if (voice_tail_chunks == 0) {
+                    do_off_mask = voice_stop_mask;
+                    for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) off_gen[c] = voice_stop_gen[c];
+                    voice_stop_mask = 0;
+                }
+            }
+        }
+        pthread_mutex_unlock(&voice_lock);
+
+        if (do_off_mask) {
+            for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) {
+                if (do_off_mask & (1 << c)) mix_set_off_if_gen(c, off_gen[c]);
+            }
+        }
+
+        const uint8_t *outp = zero_chunk;
+        size_t outn = sizeof zero_chunk;
+        if (got > 0) {
+            /* Write exact `got` bytes (NEVER zero-pad partial PCM packets mid-prompt!) */
+            int v = voice_vol;
+            int gain_q8 = (v <= 0) ? 0 : (v <= 15 ? (v * 256 / 15) : (256 + (v - 15) * 256 / 15));
+            if (gain_q8 == 0) {
+                memset(chunk, 0, got);
+            } else if (gain_q8 != 256) {
+                int16_t *sp = (int16_t *)chunk;
+                for (size_t i = 0; i < got / 2; i++) {
+                    int32_t s = ((int32_t)sp[i] * gain_q8) >> 8;
+                    if (s > 32767) s = 32767;
+                    else if (s < -32768) s = -32768;
+                    sp[i] = (int16_t)s;
+                }
+            }
+            outp = chunk;
+            outn = got;
+        }
+        int wrc = write_fd_timeout(voice_fd, outp, outn, 2000);
+        if (wrc != 0) {
+            int we = errno;
+            if (!fail_logged) {
+                lg("voice streamer write broken (rc=%d errno=%d %s), backing off 500ms", wrc, we, strerror(we));
+                fail_logged = 1;
+            }
+            voice_close_sink();
+            usleep(500000);
+        } else if (got == 0) {
+            usleep(18000);
+        }
+    }
+    voice_close_sink();
     return NULL;
 }
 
-static void close_audio_sink_async(int ch)
+static void voice_on_start(int ch)
 {
-    int fd = sink_fd[ch]; sink_fd[ch] = -1;
-    pid_t pid = sink_pid[ch]; sink_pid[ch] = -1;
+    pthread_mutex_lock(&mix_lock);
+    audio_gen[ch]++;
+    pthread_mutex_unlock(&mix_lock);
+    pthread_mutex_lock(&voice_lock);
+    /* Guidance speech preempts any queued system chimes so navigation prompts start cleanly */
+    if (ch == CH_SPEECH && !(voice_speaking_mask & (1 << CH_SPEECH))) {
+        voice_rpos = voice_wpos = voice_len = 0;
+    }
+    int was_empty = (voice_len == 0 && voice_speaking_mask == 0);
+    voice_speaking_mask |= (1 << ch);
+    voice_stop_mask &= ~(1 << ch);
+    if ((ch == CH_SPEECH || ch == CH_SYSTEM) && was_empty) {
+        /* 220ms lead silence (7040B) absorbs Micom 0x70 mix-ON latency so first syllable never clips */
+        static const uint8_t lead_sil[7040];
+        voice_ring_push_locked(lead_sil, sizeof lead_sil);
+    }
+    pthread_mutex_unlock(&voice_lock);
+    mix_set(ch, 1);
+}
+
+static void voice_on_pcm(int ch, const uint8_t *d, size_t dn)
+{
+    if (!dn) return;
+    pthread_mutex_lock(&voice_lock);
+    /* Guidance speech always preempts system chimes so turn prompts never clip or mix noisily */
+    if (!(ch == CH_SYSTEM && (voice_speaking_mask & (1 << CH_SPEECH)))) {
+        voice_ring_push_locked(d, dn);
+    }
+    pthread_mutex_unlock(&voice_lock);
+}
+
+static void voice_on_stop(int ch)
+{
     pthread_mutex_lock(&mix_lock);
     unsigned gen = audio_gen[ch];
     pthread_mutex_unlock(&mix_lock);
-    if (fd < 0 && pid <= 0) { mix_set(ch, 0); return; }
-    audio_reap_arg_t *a = malloc(sizeof *a);
-    if (!a) {
-        if (fd >= 0) close(fd);
-        if (pid > 0) reap_child_pg(pid, 1000);
-        mix_set(ch, 0);
-        return;
+    pthread_mutex_lock(&voice_lock);
+    voice_speaking_mask &= ~(1 << ch);
+    voice_stop_mask |= (1 << ch);
+    voice_stop_gen[ch] = gen;
+    voice_tail_chunks = 22;  /* 22 * 20ms = 440ms tail AFTER pipe drains (<40ms) + 120ms ALSA buf */
+    pthread_mutex_unlock(&voice_lock);
+}
+
+/* ---------- Async bounded video writer thread + B->A resolution auto-fallback (v7.4) ----------
+ * Keeps blocking GStreamer pipe writes completely off the USB/TLS RX thread so IDR stalls
+ * NEVER freeze audio, HUD, touch, or control pings. Queue kept tight (3 slots) for low latency. */
+#define VWR_SLOTS 3
+typedef struct { uint8_t *buf; size_t len; int is_frame; } vwr_item_t;
+static pthread_mutex_t vwr_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vwr_not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t vwr_not_full = PTHREAD_COND_INITIALIZER;
+static vwr_item_t vwr_q[VWR_SLOTS];
+static int vwr_head, vwr_tail, vwr_cnt, vwr_reset_req, vwr_started_thread;
+static volatile int video_res_enum = 2;       /* 2=1280x720 (Mode B), 1=800x480 (Mode A) */
+static volatile int v_stats_reset = 1;
+static unsigned long v_wr_sum_ms, v_wr_max_ms, v_wr_cnt;
+static int v_low_fps_streak;
+
+static void vwr_flush_and_close(void)
+{
+    pthread_mutex_lock(&vwr_lock);
+    while (vwr_cnt > 0) {
+        free(vwr_q[vwr_head].buf);
+        vwr_q[vwr_head].buf = NULL;
+        vwr_head = (vwr_head + 1) % VWR_SLOTS;
+        vwr_cnt--;
     }
-    a->ch = ch; a->fd = fd; a->pid = pid; a->gen = gen;
-    pthread_t rt;
-    if (pthread_create(&rt, NULL, audio_reap_thread, a) == 0) {
-        pthread_detach(rt);
-    } else {
-        if (fd >= 0) close(fd);
-        if (pid > 0) reap_child_pg(pid, 1000);
-        mix_set(ch, 0);
-        free(a);
+    vwr_reset_req = 1;
+    pthread_cond_broadcast(&vwr_not_full);
+    pthread_cond_broadcast(&vwr_not_empty);
+    pthread_mutex_unlock(&vwr_lock);
+}
+
+static void arm_mode_a_fallback(const char *reason, int renegotiate_now)
+{
+    const char *paths[3] = { "/tmp/aa-hwdec-failed", "/tmp/aa-res-480p", "/rw_data/aahu/auto-480p" };
+    for (int i = 0; i < 3; i++) {
+        FILE *ff = fopen(paths[i], "w");
+        if (ff) { fprintf(ff, "%s\n", reason); fclose(ff); }
+    }
+    lg("video B->A fallback armed (%s -> 800x480@30 persistent)", reason);
+    if (renegotiate_now && video_res_enum == 2 && !sess_broken) {
+        lg("video B->A live renegotiation: restarting AA session cleanly in Mode A");
+        sess_broken = 1;
+        pthread_mutex_lock(&vwr_lock);
+        pthread_cond_broadcast(&vwr_not_full);
+        pthread_mutex_unlock(&vwr_lock);
     }
 }
-static int disp_w = 1280, disp_h = 720, dpi = 140;
-static volatile int running = 1;
+
+static void vwr_enqueue(const uint8_t *d, size_t dn, int add_aud)
+{
+    if (!video_cmd || !vwr_started_thread) return;
+    static const uint8_t h264_aud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xf0 };
+    size_t tot = dn + (add_aud ? sizeof h264_aud : 0);
+    uint8_t *cp = malloc(tot ? tot : 1);
+    if (!cp) return;
+    if (dn) memcpy(cp, d, dn);
+    if (add_aud) memcpy(cp + dn, h264_aud, sizeof h264_aud);
+    pthread_mutex_lock(&vwr_lock);
+    while (vwr_cnt >= VWR_SLOTS && running && !sess_broken) {
+        pthread_cond_wait(&vwr_not_full, &vwr_lock);
+    }
+    if (!running || sess_broken) {
+        pthread_mutex_unlock(&vwr_lock);
+        free(cp);
+        return;
+    }
+    vwr_q[vwr_tail].buf = cp;
+    vwr_q[vwr_tail].len = tot;
+    vwr_q[vwr_tail].is_frame = add_aud;
+    vwr_tail = (vwr_tail + 1) % VWR_SLOTS;
+    vwr_cnt++;
+    pthread_cond_signal(&vwr_not_empty);
+    pthread_mutex_unlock(&vwr_lock);
+}
+
+static void *vwr_thread(void *arg)
+{
+    (void)arg;
+    int vfd = -1;
+    pid_t vpid = -1;
+    int broken_streak = 0;
+    while (running) {
+        pthread_mutex_lock(&vwr_lock);
+        while (vwr_cnt == 0 && !vwr_reset_req && running) {
+            pthread_cond_wait(&vwr_not_empty, &vwr_lock);
+        }
+        if (vwr_reset_req) {
+            vwr_reset_req = 0;
+            pthread_mutex_unlock(&vwr_lock);
+            if (vfd >= 0) { close(vfd); vfd = -1; }
+            if (vpid > 0) { reap_child_pg(vpid, 0); vpid = -1; }
+            broken_streak = 0;
+            continue;
+        }
+        if (!running) { pthread_mutex_unlock(&vwr_lock); break; }
+        vwr_item_t it = vwr_q[vwr_head];
+        vwr_q[vwr_head].buf = NULL;
+        vwr_head = (vwr_head + 1) % VWR_SLOTS;
+        vwr_cnt--;
+        pthread_cond_signal(&vwr_not_full);
+        pthread_mutex_unlock(&vwr_lock);
+
+        if (!video_cmd) { free(it.buf); continue; }
+        if (vfd < 0) {
+            int fd = -1;
+            int pid = spawn_sink_pg(video_cmd, &fd);
+            if (pid > 0 && fd >= 0) {
+                int fl = fcntl(fd, F_GETFL, 0);
+                if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                vfd = fd; vpid = (pid_t)pid;
+                lg("sink ch%d: %s started (pid=%d, mode=%s)", CH_VIDEO, video_cmd, pid,
+                   video_res_enum == 1 ? "480p-A" : "720p-B");
+            } else {
+                lg("sink ch%d: %s FAILED", CH_VIDEO, video_cmd);
+                free(it.buf);
+                usleep(250000);
+                continue;
+            }
+        }
+        struct timeval tv0, tv1;
+        gettimeofday(&tv0, NULL);
+        int werr = write_fd_timeout(vfd, it.buf, it.len, 3000);
+        gettimeofday(&tv1, NULL);
+        free(it.buf);
+        if (werr) {
+            lg("sink ch%d %s (errno=%d)", CH_VIDEO, werr == -2 ? "stalled >3s" : "broken", errno);
+            close(vfd); vfd = -1;
+            reap_child_pg(vpid, 0); vpid = -1;
+            broken_streak++;
+            if ((broken_streak >= 3 || werr == -2) && video_res_enum == 2) {
+                arm_mode_a_fallback(werr == -2 ? "stall_3s" : "sink_broken", 1);
+                broken_streak = 0;
+            }
+            usleep(200000);
+        } else {
+            broken_streak = 0;
+            if (video_res_enum == 2 && access("/tmp/aa-res-480p", F_OK) == 0 && access("/rw_data/aahu/force-720p", F_OK) != 0) {
+                /* aa-video.sh Mode B crashed (<5s) and armed /tmp/aa-res-480p: cleanly renegotiate in Mode A now! */
+                arm_mode_a_fallback("mode_b_script_fallback", 1);
+            }
+            if (it.is_frame) {
+                unsigned long ms = (unsigned long)((tv1.tv_sec - tv0.tv_sec) * 1000L + (tv1.tv_usec - tv0.tv_usec) / 1000L);
+                pthread_mutex_lock(&vwr_lock);
+                v_wr_sum_ms += ms;
+                if (ms > v_wr_max_ms) v_wr_max_ms = ms;
+                v_wr_cnt++;
+                pthread_mutex_unlock(&vwr_lock);
+            }
+        }
+    }
+    if (vfd >= 0) close(vfd);
+    if (vpid > 0) reap_child_pg(vpid, 0);
+    return NULL;
+}
+
+static void select_video_mode(void)
+{
+    int force_720 = (access("/rw_data/aahu/force-720p", F_OK) == 0) ||
+                    (access("/navi/AA_INSTALL/force-720p", F_OK) == 0);
+    int want_480 = !force_720 && (
+                   (access("/rw_data/aahu/force-480p", F_OK) == 0) ||
+                   (access("/navi/AA_INSTALL/force-480p", F_OK) == 0) ||
+                   (access("/rw_data/aahu/auto-480p", F_OK) == 0) ||
+                   (access("/tmp/aa-res-480p", F_OK) == 0));
+    if (want_480) {
+        disp_w = 800; disp_h = 480; dpi = 105; video_res_enum = 1;
+        lg("video mode selected: Mode A (800x480@30 + EMGD Xv HW upscale)");
+    } else {
+        disp_w = 1280; disp_h = 720; dpi = 140; video_res_enum = 2;
+        lg("video mode selected: Mode B (1280x720@30, auto-fallback -> 480p if HW dec fails)");
+    }
+}
 /* AA audio channels to declare, bits: 1 media, 2 speech (guidance), 4 system, 8 mic.
  * Default 14: everything but media, so music stays on the car's Bluetooth (A2DP). A real phone
  * (SM-F711N, AA 1.7) drops the session unless speech/system audio AND the mic are declared
@@ -712,9 +1110,14 @@ static void set_shown(int on)
 {
     if (shown == on) return;
     shown = on;
+    v_stats_reset = 1;
     if (touch_grab && touch_fd >= 0) ioctl(touch_fd, EVIOCGRAB, on ? 1 : 0);
     if (video_ready) send_video_focus(on, 1);    /* phone pauses the stream while it is hidden */
-    lg("AA screen %s", on ? "shown (touch grabbed)" : "hidden (touch released)");
+    if (!on) {
+        /* Immediately release MSVDX/EMGD video decoder when hidden (safety for Rearview AppCamera!) */
+        vwr_flush_and_close();
+    }
+    lg("AA screen %s", on ? "shown (touch grabbed)" : "hidden (touch & decoder released)");
 }
 
 static volatile int tls_ready;
@@ -749,6 +1152,38 @@ static void send_mtouch(int action, int action_idx, int count, const int *ids, c
     send_pb(CH_INPUT, 0, 0x8001, &ev);
     if (verbose) lg("mtouch act=%d idx=%d cnt=%d p0=%d,%d", action, action_idx, count, xs[0], ys[0]);
     free(te.p); free(ev.p);
+}
+
+static void send_key(int keycode, int down)
+{
+    if (!input_open || !tls_ready || sess_broken) return;
+    buf_t ke = { 0 }, ks = { 0 }, ev = { 0 };
+    struct timeval tv; gettimeofday(&tv, NULL);
+    pb_int(&ke, 1, (uint64_t)keycode);
+    pb_int(&ke, 2, down ? 1 : 0);
+    pb_int(&ke, 3, 0);
+    pb_int(&ke, 4, 0);
+    pb_msg(&ks, 1, &ke);
+    pb_int(&ev, 1, (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec);
+    pb_msg(&ev, 4, &ks);
+    send_pb(CH_INPUT, 0, 0x8001, &ev);
+    lg("key input code=%d down=%d", keycode, down ? 1 : 0);
+    free(ke.p); free(ks.p); free(ev.p);
+}
+
+static void send_rotary(int delta)
+{
+    if (!input_open || !tls_ready || sess_broken || !delta) return;
+    buf_t re = { 0 }, rs = { 0 }, ev = { 0 };
+    struct timeval tv; gettimeofday(&tv, NULL);
+    pb_int(&re, 1, 65536);                         /* KEYCODE_ROTARY_CONTROLLER (0x10000) */
+    pb_int(&re, 2, (uint64_t)(int64_t)delta);      /* protobuf int32 signed varint */
+    pb_msg(&rs, 1, &re);
+    pb_int(&ev, 1, (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec);
+    pb_msg(&ev, 6, &rs);
+    send_pb(CH_INPUT, 0, 0x8001, &ev);
+    if (verbose) lg("rotary input delta=%d", delta);
+    free(re.p); free(rs.p); free(ev.p);
 }
 
 static void send_touch(int x, int y, int action)
@@ -795,8 +1230,19 @@ static void *touch_thread(void *arg)
 /* -P FIFO: lines from dh-ui.py or desktop viewer:
  *   "<action> <x> <y>"                         legacy single-touch (0=DOWN, 1=UP, 2=MOVE)
  *   "m <act> <idx> <cnt> <id0> <x0> <y0> ..."  multi-touch (0=DOWN, 1=UP, 2=MOVE, 5=PTR_DOWN, 6=PTR_UP)
- *   "n <0|1>"                                  auto day/night sensor update (0=DAY, 1=NIGHT) */
+ *   "n <0|1>"                                  auto day/night sensor update (0=DAY, 1=NIGHT)
+ *   "v <0..30>"                                independent AA navigation voice volume (0=mute..30=200%)
+ *   "k <keycode> <0|1>"                        DIS hard key / VR button -> AA ButtonEvent
+ *   "r <delta>"                                DIS rotary jog dial -> AA RelativeInputEvent */
 static const char *touch_fifo;
+static int scale_coord(int v, int src_max, int dst_max)
+{
+    if (src_max <= 0 || dst_max <= 0) return 0;
+    int out = (src_max == dst_max) ? v : (int)((long long)v * dst_max / src_max);
+    if (out < 0) out = 0;
+    if (out >= dst_max) out = dst_max - 1;
+    return out;
+}
 static void *fifo_thread(void *arg)
 {
     (void)arg;
@@ -814,6 +1260,20 @@ static void *fifo_thread(void *arg)
                 send_night_mode(nv != 0);
                 continue;
             }
+            if (line[0] == 'v' && line[1] == ' ') {
+                voice_set_vol(atoi(line + 2));
+                continue;
+            }
+            if (line[0] == 'k' && line[1] == ' ') {
+                int kc = 0, dn = 0;
+                if (sscanf(line + 2, "%d %d", &kc, &dn) == 2 && kc > 0) send_key(kc, dn);
+                continue;
+            }
+            if (line[0] == 'r' && line[1] == ' ') {
+                int dl = atoi(line + 2);
+                if (dl != 0) send_rotary(dl);
+                continue;
+            }
             if (line[0] == 'm' && line[1] == ' ') {
                 int act = -1, idx = 0, cnt = 0;
                 const char *sp = line + 2;
@@ -824,9 +1284,11 @@ static void *fifo_thread(void *arg)
                     sp += off;
                     int ids[5], xs[5], ys[5], ok = 1;
                     for (int i = 0; i < cnt; i++) {
-                        int nread = 0;
-                        if (sscanf(sp, "%d %d %d%n", &ids[i], &xs[i], &ys[i], &nread) != 3 ||
-                            xs[i] < 0 || ys[i] < 0 || xs[i] >= disp_w || ys[i] >= disp_h) { ok = 0; break; }
+                        int nread = 0, rx = 0, ry = 0;
+                        if (sscanf(sp, "%d %d %d%n", &ids[i], &rx, &ry, &nread) != 3 ||
+                            rx < 0 || ry < 0 || rx >= scr_w || ry >= scr_h) { ok = 0; break; }
+                        xs[i] = scale_coord(rx, scr_w, disp_w);
+                        ys[i] = scale_coord(ry, scr_h, disp_h);
                         sp += nread;
                     }
                     if (ok && input_open) {
@@ -843,12 +1305,14 @@ static void *fifo_thread(void *arg)
             }
             int a, x, y;
             if (sscanf(line, "%d %d %d", &a, &x, &y) == 3) {
-                if (input_open && a >= 0 && a <= 2 && x >= 0 && y >= 0 && x < disp_w && y < disp_h) {
+                if (input_open && a >= 0 && a <= 2 && x >= 0 && y >= 0 && x < scr_w && y < scr_h) {
+                    int sx = scale_coord(x, scr_w, disp_w);
+                    int sy = scale_coord(y, scr_h, disp_h);
                     if (shown) {
-                        send_touch(x, y, a);
+                        send_touch(sx, sy, a);
                         touch_held = (a != 1);
                     } else if (a == 1 && touch_held) {
-                        send_touch(x, y, 1);
+                        send_touch(sx, sy, 1);
                         touch_held = 0;
                     }
                 }
@@ -965,6 +1429,39 @@ static void kill_mic_pg(pid_t pid, int sig)
     if (pid > 0 && kill(-pid, sig) < 0 && errno == ESRCH) kill(pid, sig);
 }
 
+static void mic_diag_log(const char *fmt, ...)
+{
+    static const char *mp = "/rw_data/aahu/mic-diag.log";
+    struct stat st;
+    if (stat(mp, &st) == 0 && st.st_size > 65536) {
+        /* Trim to last 32KB in-place instead of wiping history */
+        FILE *rf = fopen(mp, "rb");
+        if (rf) {
+            char *tb = malloc(32768);
+            if (tb) {
+                fseek(rf, -32768L, SEEK_END);
+                size_t rn = fread(tb, 1, 32768, rf);
+                fclose(rf);
+                size_t skip = 0;
+                while (skip < rn && tb[skip] != '\n') skip++;
+                if (skip < rn) skip++;
+                FILE *wf = fopen(mp, "wb");
+                if (wf) { fwrite(tb + skip, 1, rn - skip, wf); fclose(wf); }
+                free(tb);
+            } else fclose(rf);
+        }
+    }
+    FILE *f = fopen(mp, "a");
+    if (!f) return;
+    struct timeval tv; gettimeofday(&tv, NULL);
+    fprintf(f, "[%ld.%03ld] ", (long)tv.tv_sec, (long)(tv.tv_usec / 1000));
+    va_list ap; va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
 static void *mic_worker(void *arg)
 {
     (void)arg;
@@ -974,6 +1471,9 @@ static void *mic_worker(void *arg)
     int max_peak = 0;
     size_t have = 0;
     int eof_err = 0;
+    int exit_st = -1;
+    struct timeval tv_start; gettimeofday(&tv_start, NULL);
+    long first_pcm_ms = -1;
     for (;;) {
         if (!mic_want || !tls_ready || sess_broken || !running) break;
         int fd = mic_pipe_fd;
@@ -990,6 +1490,10 @@ static void *mic_worker(void *arg)
             ssize_t r = read(fd, pkt + 8 + have, 1024 - have);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) { if (r < 0) eof_err = errno; break; }
+            if (first_pcm_ms < 0) {
+                struct timeval tv_f; gettimeofday(&tv_f, NULL);
+                first_pcm_ms = (tv_f.tv_sec - tv_start.tv_sec) * 1000L + (tv_f.tv_usec - tv_start.tv_usec) / 1000L;
+            }
             have += (size_t)r;
             if (have >= 1024) {
                 for (size_t i = 0; i + 1 < have; i += 2) {
@@ -1018,19 +1522,25 @@ static void *mic_worker(void *arg)
         kill_mic_pg(pid, SIGTERM);
         int st = 0, reaped = 0;
         for (int i = 0; i < 10; i++) {
-            if (waitpid(pid, &st, WNOHANG) == pid) { reaped = 1; break; }
+            if (waitpid(pid, &st, WNOHANG) == pid) { reaped = 1; exit_st = st; break; }
             usleep(20000);
         }
         if (!reaped) {
             kill_mic_pg(pid, SIGKILL);
             while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            exit_st = st;
         }
         /* Always sweep the process group even after leader reap so descendant arecord/awk never linger */
         kill(-pid, SIGTERM);
         usleep(20000);
         kill(-pid, SIGKILL);
     }
-    lg("mic worker stopped (sent %lu PCM frames, acks=%lu, peak=%d, err=%d)", frames, mic_acks, max_peak, eof_err);
+    int rc_code = (exit_st >= 0 && WIFEXITED(exit_st)) ? WEXITSTATUS(exit_st) : -1;
+    int rc_sig  = (exit_st >= 0 && WIFSIGNALED(exit_st)) ? WTERMSIG(exit_st) : 0;
+    lg("mic worker stopped (first_ms=%ld frames=%lu acks=%lu peak=%d err=%d rc=%d sig=%d)",
+       first_pcm_ms, frames, mic_acks, max_peak, eof_err, rc_code, rc_sig);
+    mic_diag_log("stop first_ms=%ld frames=%lu acks=%lu peak=%d err=%d rc=%d sig=%d",
+       first_pcm_ms, frames, mic_acks, max_peak, eof_err, rc_code, rc_sig);
     return NULL;
 }
 
@@ -1120,9 +1630,10 @@ static void add_audio_channel(buf_t *sd, int ch, int atype, int rate, int chans)
 }
 static void send_service_discovery(void)
 {
+    select_video_mode();
     buf_t sd = { 0 }, c = { 0 }, s = { 0 }, x = { 0 }, y = { 0 };
-    /* input: touch screen + a few keys */
-    static const int keys[] = { 3 /*HOME*/, 4 /*BACK*/, 19, 20, 21, 22, 23 /*DPAD*/, 84 /*SEARCH*/, 85, 87, 88, 126, 127 };
+    /* input: touch screen + DIS hard keys + voice assist + rotary jog controller */
+    static const int keys[] = { 3 /*HOME*/, 4 /*BACK*/, 19, 20, 21, 22, 23 /*DPAD*/, 84 /*SEARCH*/, 85, 87, 88, 126, 127, 231 /*VOICE_ASSIST*/, 65536 /*ROTARY*/ };
     for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) pb_int(&x, 1, keys[i]);
     pb_int(&y, 1, disp_w); pb_int(&y, 2, disp_h); pb_msg(&x, 2, &y);
     pb_int(&c, 1, CH_INPUT); pb_msg(&c, 4, &x); pb_msg(&sd, 1, &c);
@@ -1130,8 +1641,8 @@ static void send_service_discovery(void)
     pb_int(&y, 1, 13); pb_msg(&s, 1, &y);
     pb_int(&y, 1, 10); pb_msg(&s, 1, &y);
     pb_int(&c, 1, CH_SENSOR); pb_msg(&c, 2, &s); pb_msg(&sd, 1, &c);
-    /* video 720p30 (AA VideoFrameRateType enum: 2 = VIDEO_FPS_30, 1 = VIDEO_FPS_60!) */
-    pb_int(&y, 1, 2); pb_int(&y, 2, 2); pb_int(&y, 3, 0); pb_int(&y, 4, 0); pb_int(&y, 5, dpi);
+    /* video: Mode B = 1280x720@30 (enum 2), Mode A = 800x480@30 (enum 1); fps enum 2 = VIDEO_FPS_30 */
+    pb_int(&y, 1, video_res_enum); pb_int(&y, 2, 2); pb_int(&y, 3, 0); pb_int(&y, 4, 0); pb_int(&y, 5, dpi);
     pb_int(&x, 1, 3); pb_int(&x, 5, 1); pb_msg(&x, 4, &y);
     pb_int(&c, 1, CH_VIDEO); pb_msg(&c, 3, &x); pb_msg(&sd, 1, &c);
     int nch = 3;
@@ -1254,20 +1765,16 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
         case 0x8001:            /* start */
             session[ch] = pb_get(p, n, 1, &v) ? (int)v : 0;
             lg("av channel %d start session %d", ch, session[ch]);
-            if (ch == CH_SPEECH || ch == CH_SYSTEM) {
-                if (ch == CH_SPEECH) speech_padded = 0;
-                pthread_mutex_lock(&mix_lock);
-                audio_gen[ch]++;
-                pthread_mutex_unlock(&mix_lock);
-                mix_set(ch, 1);
+            if (ch == CH_VIDEO) {
+                v_stats_reset = 1;
+            } else if (ch == CH_SPEECH || ch == CH_SYSTEM) {
+                voice_on_start(ch);
             }
             break;
         case 0x8002:
             lg("av channel %d stop", ch);
             if (ch == CH_SPEECH || ch == CH_SYSTEM) {
-                if (ch == CH_SPEECH) speech_padded = 0;
-                /* Drain and reap aplay off the RX thread so video never freezes during TTS stop */
-                close_audio_sink_async(ch);
+                voice_on_stop(ch);
             }
             break;
         case 0x8007: {          /* video focus request from phone */
@@ -1281,59 +1788,74 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
             break;
         }
         case 0x0000: case 0x0001: {   /* media (0 = with 8-byte timestamp) */
-            static const uint8_t h264_aud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xf0 };
-            static unsigned long v_frames, v_bytes, v_wr_sum_ms, v_wr_max_ms, v_gap_sum_ms, v_last_ack_ms, v_win_ms;
+            static unsigned long v_frames, v_bytes, v_gap_sum_ms, v_last_ack_ms, v_win_ms;
             const uint8_t *d = p; size_t dn = n;
             if (id == 0 && dn >= 8) { d += 8; dn -= 8; }
-            struct timeval tv0, tv1;
-            unsigned long t0_ms = 0;
-            if (ch == CH_VIDEO && id == 0) {
-                gettimeofday(&tv0, NULL);
-                t0_ms = (unsigned long)(tv0.tv_sec * 1000UL + tv0.tv_usec / 1000UL);
-                if (v_last_ack_ms && t0_ms >= v_last_ack_ms) {
-                    unsigned long g = t0_ms - v_last_ack_ms;
-                    if (g < 2000) v_gap_sum_ms += g;
+            if (ch == CH_VIDEO) {
+                if (v_stats_reset) {
+                    v_stats_reset = 0;
+                    v_frames = v_bytes = v_gap_sum_ms = v_last_ack_ms = v_win_ms = 0;
+                    v_low_fps_streak = 0;
+                    pthread_mutex_lock(&vwr_lock);
+                    v_wr_sum_ms = v_wr_max_ms = v_wr_cnt = 0;
+                    pthread_mutex_unlock(&vwr_lock);
                 }
-            }
-            int sfd = open_sink(ch);
-            if (sfd >= 0) {
-                int werr = 0;
-                /* Prepend 250ms silence (8000B @ 16kHz mono S16LE) once per speech prompt so Micom's
-                 * measured 221ms 0x70 mix-ON latency never clips the first syllable (zero RX thread sleep). */
-                if (ch == CH_SPEECH && !speech_padded) {
-                    static const uint8_t lead_sil[8000];
-                    werr = write_fd_all(sfd, lead_sil, sizeof lead_sil);
-                    if (!werr) speech_padded = 1;
+                struct timeval tv0, tv1;
+                if (id == 0) {
+                    gettimeofday(&tv0, NULL);
+                    unsigned long t0_ms = (unsigned long)(tv0.tv_sec * 1000UL + tv0.tv_usec / 1000UL);
+                    if (v_last_ack_ms && t0_ms >= v_last_ack_ms) {
+                        unsigned long g = t0_ms - v_last_ack_ms;
+                        if (g < 2000) v_gap_sum_ms += g;
+                    }
                 }
-                if (!werr) werr = write_fd_all(sfd, d, dn);
-                /* Flush each H.264 video access unit immediately through h264parse (not for id==1 SPS/PPS) */
-                if (!werr && ch == CH_VIDEO && id == 0) werr = write_fd_all(sfd, h264_aud, sizeof h264_aud);
-                if (werr) {
-                    lg("sink ch%d broken", ch);
+                vwr_enqueue(d, dn, id == 0);
+                pb_int(&b, 1, session[ch]); pb_int(&b, 2, 1); send_pb(ch, 0, 0x8004, &b);
+                if (id == 0) {
+                    gettimeofday(&tv1, NULL);
+                    unsigned long t1_ms = (unsigned long)(tv1.tv_sec * 1000UL + tv1.tv_usec / 1000UL);
+                    v_last_ack_ms = t1_ms;
+                    if (!v_win_ms) v_win_ms = t1_ms;
+                    v_frames++; v_bytes += (unsigned long)dn;
+                    unsigned long dt_ms = t1_ms >= v_win_ms ? (t1_ms - v_win_ms) : 0;
+                    if (dt_ms >= 5000) {
+                        double fps = (double)v_frames * 1000.0 / (double)dt_ms;
+                        double kbps = (double)v_bytes * 8.0 / (double)dt_ms;
+                        unsigned long avg_gap = v_frames ? (v_gap_sum_ms / v_frames) : 0;
+                        pthread_mutex_lock(&vwr_lock);
+                        unsigned long avg_wr = v_wr_cnt ? (v_wr_sum_ms / v_wr_cnt) : 0;
+                        unsigned long max_wr = v_wr_max_ms;
+                        int qlen = vwr_cnt;
+                        v_wr_sum_ms = v_wr_max_ms = v_wr_cnt = 0;
+                        pthread_mutex_unlock(&vwr_lock);
+                        lg("video stats: mode=%s fps=%.1f frames=%lu kbps=%.0f wr=%lu/%lums gap=%lums q=%d",
+                           video_res_enum == 1 ? "480p-A" : "720p-B", fps, v_frames, kbps, avg_wr, max_wr, avg_gap, qlen);
+                        if (video_res_enum == 2 && shown && fps < 23.0 &&
+                            (avg_wr >= 38 || qlen >= 2 || access("/tmp/aa-hwdec-failed", F_OK) == 0) &&
+                            access("/rw_data/aahu/force-720p", F_OK) != 0) {
+                            v_low_fps_streak++;
+                            if (v_low_fps_streak >= 3) {
+                                char rbuf[64];
+                                snprintf(rbuf, sizeof rbuf, "low_fps %.1f wr=%lu q=%d", fps, avg_wr, qlen);
+                                arm_mode_a_fallback(rbuf, 1);
+                                v_low_fps_streak = 0;
+                            }
+                        } else {
+                            v_low_fps_streak = 0;
+                        }
+                        v_win_ms = t1_ms; v_frames = 0; v_bytes = 0; v_gap_sum_ms = 0;
+                    }
+                }
+            } else if (ch == CH_SPEECH || ch == CH_SYSTEM) {
+                voice_on_pcm(ch, d, dn);
+                pb_int(&b, 1, session[ch]); pb_int(&b, 2, 1); send_pb(ch, 0, 0x8004, &b);
+            } else {
+                int sfd = open_sink(ch);
+                if (sfd >= 0 && write_fd_all(sfd, d, dn)) {
+                    lg("sink ch%d broken (errno=%d)", ch, errno);
                     close_sink_sync(ch, 0);
-                    if (ch == CH_SPEECH) speech_padded = 0;
                 }
-            }
-            pb_int(&b, 1, session[ch]); pb_int(&b, 2, 1); send_pb(ch, 0, 0x8004, &b);
-            if (ch == CH_VIDEO && id == 0) {
-                gettimeofday(&tv1, NULL);
-                unsigned long t1_ms = (unsigned long)(tv1.tv_sec * 1000UL + tv1.tv_usec / 1000UL);
-                unsigned long wr_ms = t1_ms >= t0_ms ? (t1_ms - t0_ms) : 0;
-                v_last_ack_ms = t1_ms;
-                if (!v_win_ms) v_win_ms = t1_ms;
-                v_frames++; v_bytes += (unsigned long)dn; v_wr_sum_ms += wr_ms;
-                if (wr_ms > v_wr_max_ms) v_wr_max_ms = wr_ms;
-                unsigned long dt_ms = t1_ms >= v_win_ms ? (t1_ms - v_win_ms) : 0;
-                if (dt_ms >= 5000) {
-                    double fps = (double)v_frames * 1000.0 / (double)dt_ms;
-                    double kbps = (double)v_bytes * 8.0 / (double)dt_ms;
-                    unsigned long avg_wr = v_frames ? (v_wr_sum_ms / v_frames) : 0;
-                    unsigned long avg_gap = v_frames ? (v_gap_sum_ms / v_frames) : 0;
-                    lg("video stats: fps=%.1f frames=%lu kbps=%.0f wr=%lu/%lums gap=%lums",
-                       fps, v_frames, kbps, avg_wr, v_wr_max_ms, avg_gap);
-                    v_win_ms = t1_ms; v_frames = 0; v_bytes = 0;
-                    v_wr_sum_ms = 0; v_wr_max_ms = 0; v_gap_sum_ms = 0;
-                }
+                pb_int(&b, 1, session[ch]); pb_int(&b, 2, 1); send_pb(ch, 0, 0x8004, &b);
             }
             break;
         }
@@ -1357,21 +1879,25 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
                         send_pb(ch, 0, 0x8006, &b);
                         mic_go = 1;
                         lg("mic open (session %d, streaming via %s)", sid, mic_cmd);
+                        mic_diag_log("open sid=%d cmd=%s", sid, mic_cmd);
                     } else {
                         pb_int(&b, 1, 1); pb_int(&b, 2, 0);
                         send_pb(ch, 0, 0x8006, &b);
                         lg("mic open FAILED (%s)", mic_cmd);
+                        mic_diag_log("open_failed cmd=%s", mic_cmd);
                     }
                 } else {
                     pb_int(&b, 1, 1); pb_int(&b, 2, 0);
                     send_pb(ch, 0, 0x8006, &b);
                     lg("mic open rejected (no mic source configured)");
+                    mic_diag_log("open_rejected no_cmd");
                 }
             } else {
                 mic_stop();
                 pb_int(&b, 1, 0); pb_int(&b, 2, 0);
                 send_pb(ch, 0, 0x8006, &b);
                 lg("mic close requested by phone");
+                mic_diag_log("close_req");
             }
         } else if (id == 0x8004) {
             /* AVMediaAckIndication from phone for our uplink mic PCM frames */
@@ -1565,6 +2091,23 @@ int main(int argc, char **argv)
     if (touch_dev) { pthread_create(&th, NULL, touch_thread, NULL); pthread_detach(th); }
     if (touch_fifo) { pthread_create(&th, NULL, fifo_thread, NULL); pthread_detach(th); }
     pthread_create(&th, NULL, ping_thread, NULL); pthread_detach(th);
+    voice_load_vol();
+    if (video_cmd && !vwr_started_thread) {
+        if (pthread_create(&th, NULL, vwr_thread, NULL) == 0) {
+            vwr_started_thread = 1;
+            pthread_detach(th);
+        } else {
+            lg("FATAL-WARN: vwr_thread creation failed");
+        }
+    }
+    if ((audio_cmd[CH_SPEECH] || audio_cmd[CH_SYSTEM]) && !voice_started_thread) {
+        if (pthread_create(&th, NULL, voice_thread, NULL) == 0) {
+            voice_started_thread = 1;
+            pthread_detach(th);
+        } else {
+            lg("FATAL-WARN: voice_thread creation failed");
+        }
+    }
     mix_prewarm();
     int result = 0;
     for (int n = 1; running; n++) {
@@ -1578,6 +2121,8 @@ int main(int argc, char **argv)
         for (int i = 0; i < 256; i++) asm_[i].n = 0;
         mbedtls_ssl_session_reset(&ssl);
         pthread_mutex_unlock(&io_lock);
+        v_stats_reset = 1;
+        voice_session_live = 1;
         if (!setjmp(sess_jmp)) {
             lg("session %d: version request", n);
             uint8_t ver[4] = { 0, 1, 0, 1 };
@@ -1594,7 +2139,12 @@ int main(int argc, char **argv)
         sess_broken = 1; input_open = 0; tls_ready = 0; video_ready = 0; sensor_night_open = 0;
         pthread_mutex_unlock(&io_lock);
         mic_stop();
-        speech_padded = 0;
+        voice_session_live = 0;
+        pthread_mutex_lock(&voice_lock);
+        voice_rpos = voice_wpos = voice_len = 0;
+        voice_speaking_mask = voice_stop_mask = voice_tail_chunks = 0;
+        pthread_mutex_unlock(&voice_lock);
+        vwr_flush_and_close();
         for (int i = 0; i < 8; i++) close_sink_sync(i, 0);
         mix_set(CH_SPEECH, 0); mix_set(CH_SYSTEM, 0);   /* never leave the speakers on the mix */
         hud_send("reset\n");                            /* clear HUD arrow/text if we turned it on */

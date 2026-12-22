@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.3`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.4`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -38,7 +38,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 최신 **`Genesis_DH_CarPlay_AA_v7.3.zip`** 클릭 *(또는 오른쪽 위 초록색 `<> Code` → `Download ZIP`)*
+* 오른쪽 **`Releases`** 에서 최신 **`Genesis_DH_CarPlay_AA_v7.4.zip`** 클릭 *(또는 오른쪽 위 초록색 `<> Code` → `Download ZIP`)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -93,8 +93,8 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-22 oem-v7.3` / `dhcp 2026-12-22 oem-v6.2`
-* **주요 기능**: 1280×720 30 FPS 영상, 2핑거 핀치 줌, 순정 HUD TBT 연동(화살표·거리·막대·도로명, ADAS/SCC CAN 송신 전면 차단), 헤드라이트 연동 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 내비 음성 믹싱·선점, Gemini 온디맨드 마이크, 16KB 단일 URB USB 안정화, 부팅 시 SD 자동 동기화.
+* **최신 버전**: `aahu 2026-12-22 oem-v7.4` / `dhcp 2026-12-22 oem-v6.3`
+* **주요 기능**: Mode B(720p VA-API HW 디코드)→Mode A(800×480@30 + EMGD Xv 업스케일) 자동 폴백, 2핑거 핀치 줌, **DIS 조그다이얼(좌·우·클릭·뒤로·홈) & 핸들 음성버튼(Gemini)**, **AA 독립 내비 볼륨 플로팅 바(`- | NAV | +`)**, 순정 HUD TBT 연동(톨게이트 오표기 수정, ADAS/SCC CAN 송신 전면 차단), AA 우선 상시 PCM 안내음성 스트리머, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL` 3개 항목 복사.
 * **폴더 구성**: `androidauto/`(AA C 소스·빌드·배포), `carplay/`(CarPlay C 소스·빌드·배포), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록).
 
@@ -102,7 +102,15 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `v7.3`)
+## ✅ 지금까지 개선된 내용 (`v1` → `v7.4`)
+
+* **실차 로그 7종 전면 개선 & 3중 AI(Carbon + Astra 6.3 xhigh + Opus 5.6 max) 전수검증 반영 (`v7.4`)**:
+  * **HUD 톨게이트/`10원` 고정 버그 100% 해결 (`aa-hud.py`)**: `BIN/APPNAVI` 역어셈블로 확정된 `0x0123 Byte 3=0x40`(톨게이트 요금 화면 강제 트리거) 제거 → 순정 일반 TBT 포맷(`00 00 00 00 FF FF 0F <bar>`) 적용 + `hud.log` 256KB `EACCES` 0바이트 초기화 방지(32KB 꼬리 보존).
+  * **안내음성 끊김·반복재생 해소 & AA 최우선 (`aahu.c`, `aa-voice.sh`, `aa-mix.py`)**: 매 문장 `aplay` 재실행 방식 → AA 세션 동안 `plughw:0,0`을 단일 파이프로 유지하는 **AA 우선 상시 PCM 스트리머** 도입(`FIONREAD ≤ 40ms` 배압 제어로 문장 끝 잘림·볼륨 반응 지연 제거, 부분 패킷 제로패딩 제거, `0x70` 믹스 OFF 세대 원자적 보호 + 30초 만료 해제).
+  * **AA 독립 내비 볼륨 컨트롤 (`dh-ui.py`, `aahu.c`)**: AA 화면 우측 상단 플로팅 바 **`[ - | NAV 15 | + ]`** 추가(순정 앰프·AUX·BT·순정 내비 볼륨은 일체 건드리지 않고 실시간 16-bit SW 게인 `0~200%` + 우측 세로 주황 `NAVI` OSD 연동) + `src=2` 메인 볼륨 오표기 및 2-int `EventMessage` 버그 수정.
+  * **프레임 B→A 자동 폴백 (`aahu.c`, `aa-video.sh`, `run-aahu.sh`)**: **Mode B**(`720p vaapidecode ! vaapidownload ! xvimagesink`) 우선 시도 → 실패·3초 스톨·15초 저프레임(`<23fps` 배압) 시 자동으로 **Mode A**(`800×480@30` + `xvimagesink force-aspect-ratio=false` EMGD HW 업스케일 + 터치 좌표 자동 스케일링) 즉시 재협상 및 `/rw_data/aahu/auto-480p` 영구 저장 + 후방카메라(`AppCamera`) 진입 시 MSVDX 디코더 즉시 해제.
+  * **DIS 조그다이얼 & 핸들 음성버튼 연동 (`dh-ui.py`, `aahu.c`)**: 조그 좌·우(`r -1/+1`), 클릭(`DPAD_CENTER=23`), 뒤로가기(`BACK=4`), 홈(안전 탈출, 1.8초 배경 순정창 오작동 흡수), 핸들 음성버튼(`AppVR` 가로채기 → `KEYCODE_SEARCH=84` + `AppVR` 자동 종료 시 AA 유지).
+  * **내장 마이크 폴백 & 영구 진단 (`aa-mic.sh`, `aahu.c`, `AppUpgrade`)**: `plughw:0,0` 실패 시 `plughw:1,0`(`ml7213i2s`) 자동 폴백, `/rw_data/aahu/mic-diag.log` 영구 기록, 부팅 시 `amixer -c 0/-c 1` 전체 덤프, `HOME` 자동 재진입 함정 제거, 부팅 직후 `LgeDBus_AskLcdSetInfoValue` 동기 조회로 야간모드 즉시 반영, 주행 중 `/navi` 강제 RW 리마운트 차단(순정 지도 SD 보호) + `AppUpgrade` 후방카메라 배너 양보.
 
 * **실차 로그 포렌식 반영 (`v7.3`)**: TMAP 도로명 교대 송신 시 HUD 잔여거리 막대 100% 리셋 완전 수정(실차 102개 샘플 리플레이 0건 검증) + 밀린 거리 최신 1건 병합 + 정차 중 순정 해제 개선, 순정 내비(`0x70`) ↔ AA 믹스 충돌 차단 + 안내 시작 `250ms` 무음 선행(Micom 221ms ON 지연 흡수 → 첫 음절 잘림 제거), `AppUpgrade` SD 읽기 오류 시 허위 초록 성공 배너 차단, `start-aa.sh` MMC/FAT/IO 커널 오류 분리 보존 및 비필터 상위 CPU(`Xorg` 등) 진단 추가.
 

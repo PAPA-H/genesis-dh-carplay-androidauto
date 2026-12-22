@@ -25,8 +25,14 @@ APID=""
 mono_sec() { cut -d. -f1 /proc/uptime 2>/dev/null || date +%s; }
 rotate_live() {
   if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null)" -gt 1000000 ]; then
-    cp -f "$LOG" "$LOG.old" 2>/dev/null
-    : > "$LOG"
+    cp -f "$LOG" "$LOG.old" 2>/dev/null && : > "$LOG"
+  fi
+  if [ -f "$D/hud.log" ] && [ "$(wc -c < "$D/hud.log" 2>/dev/null)" -gt 262144 ]; then
+    if cp -f "$D/hud.log" "$D/hud.log.old" 2>/dev/null; then
+      : > "$D/hud.log"
+      chown 500:500 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
+      chmod 666 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
+    fi
   fi
 }
 cp_alive() {
@@ -121,16 +127,23 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
-      [ "$SIG" = "$LAST" ] && exit 0
-      if [ -w /navi ] && mkdir -p /navi/DH_LOGS 2>/dev/null; then
-        ODIR=/navi/DH_LOGS
-      else
-        ODIR=/rw_data/aahu
+      LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
+      # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
+      # Always save safely to internal journaled ext4 (/rw_data/aahu/op-latest.log); mirror to /navi/DH_LOGS ONLY
+      # if /navi is ALREADY mounted RW. AppUpgrade exports /rw_data/aahu/op-latest.log to SD when parked!
+      SD_WRITABLE=0
+      if grep -q " /navi " /proc/mounts 2>/dev/null && [ -w /navi ] && mkdir -p /navi/DH_LOGS 2>/dev/null; then
+        SD_WRITABLE=1
+      fi
+      if [ "$SIG" = "$LAST" ]; then
+        if [ "$SD_WRITABLE" = 1 ] && [ "$SIG" != "$LAST_SD" ] && [ -f /rw_data/aahu/op-latest.log ]; then
+          cp -f /rw_data/aahu/op-latest.log /navi/DH_LOGS/op-latest.tmp 2>/dev/null && mv -f /navi/DH_LOGS/op-latest.tmp /navi/DH_LOGS/op-latest.log 2>/dev/null && printf "%s" "$SIG" > /tmp/aa-oplog-sd.sig 2>/dev/null && sync 2>/dev/null
+        fi
+        exit 0
       fi
       RTMP=/tmp/op-latest.tmp
-      OTMP="$ODIR/op-latest.tmp"
       DMESG_ALL=/tmp/aa-dmesg.tmp
       rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw.tmp /tmp/aa-oplog.sig.tmp
       dmesg 2>/dev/null > "$DMESG_ALL"
@@ -144,9 +157,11 @@ dump_oplog() {
         echo "--- ps (top 15 unfiltered CPU) ---"
         (ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu 2>/dev/null || ps -eo pid,pcpu,pmem,rss,comm 2>/dev/null) | head -n 16
         echo "--- ps (AA/CP/OEM) ---"
-        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|gst-launch|start-aa|start-cp|AppNavi|AppMedia|Xorg" | grep -v grep
+        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|gst-launch|start-aa|start-cp|AppNavi|AppMedia|AppVR|Overlay2|Xorg" | grep -v grep
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
+        echo "--- video mode log (tail 40) ---"
+        tail -n 40 /tmp/aa-video-mode.log 2>/dev/null || true
         echo "--- audio / mic controls ---"
         if [ ! -f /tmp/aa-audio-hw.txt ] || { [ -f /tmp/aa-mic-err.log ] && [ /tmp/aa-mic-err.log -nt /tmp/aa-audio-hw.txt ]; }; then
           {
@@ -154,23 +169,28 @@ dump_oplog() {
             arecord -l 2>/dev/null || true
             aplay -l 2>/dev/null || true
             amixer -c 0 scontrols 2>/dev/null || true
-            amixer -c 0 contents 2>/dev/null | head -n 90 || true
+            amixer -c 0 contents 2>/dev/null | head -n 120 || true
             amixer -c 1 scontrols 2>/dev/null || true
+            amixer -c 1 contents 2>/dev/null | head -n 80 || true
           } > /tmp/aa-audio-hw.tmp 2>/dev/null && mv -f /tmp/aa-audio-hw.tmp /tmp/aa-audio-hw.txt 2>/dev/null
         fi
         cat /tmp/aa-audio-hw.txt 2>/dev/null || true
+        if [ -f /rw_data/aahu/mic-diag.log ]; then
+          echo "--- mic-diag.log (tail 80) ---"
+          tail -n 80 /rw_data/aahu/mic-diag.log 2>/dev/null
+        fi
         if [ -f /tmp/aa-mic-err.log ]; then
           echo "--- aa-mic-err (filtered) ---"
-          tail -n 30 /tmp/aa-mic-err.log 2>/dev/null
+          tail -n 40 /tmp/aa-mic-err.log 2>/dev/null
         fi
         if [ -f /tmp/aa-voice-err.log ]; then
           echo "--- aa-voice-err (filtered) ---"
-          tail -n 30 /tmp/aa-voice-err.log 2>/dev/null
+          tail -n 40 /tmp/aa-voice-err.log 2>/dev/null
         fi
         echo "--- dmesg (storage/mmc/FAT/IO tail 30) ---"
         grep -iE "mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly" "$DMESG_ALL" 2>/dev/null | tail -n 30
         echo "--- dmesg (usb/audio/gfx/err tail 40) ---"
-        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|oom|killed|segfault|18d1|04e8|1314" "$DMESG_ALL" 2>/dev/null | tail -n 40
+        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|oom|killed|segfault|18d1|04e8|idVendor=1314|1314:" "$DMESG_ALL" 2>/dev/null | tail -n 40
         echo "--- dmesg (raw tail 25) ---"
         tail -n 25 "$DMESG_ALL" 2>/dev/null
         for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
@@ -178,7 +198,10 @@ dump_oplog() {
           echo "--- $lf (tail 150) ---"
           tail -n 150 "$lf" 2>/dev/null
         done
-      } > "$RTMP" 2>/dev/null && cp -f "$RTMP" "$OTMP" 2>/dev/null && mv -f "$OTMP" "$ODIR/op-latest.log" 2>/dev/null && printf "%s" "$SIG" > /tmp/aa-oplog.sig.tmp 2>/dev/null && mv -f /tmp/aa-oplog.sig.tmp /tmp/aa-oplog.sig 2>/dev/null && sync 2>/dev/null
+      } > "$RTMP" 2>/dev/null && cp -f "$RTMP" /rw_data/aahu/op-latest.tmp 2>/dev/null && mv -f /rw_data/aahu/op-latest.tmp /rw_data/aahu/op-latest.log 2>/dev/null && printf "%s" "$SIG" > /tmp/aa-oplog.sig.tmp 2>/dev/null && mv -f /tmp/aa-oplog.sig.tmp /tmp/aa-oplog.sig 2>/dev/null
+      if [ "$SD_WRITABLE" = 1 ] && [ -f /rw_data/aahu/op-latest.log ]; then
+        cp -f /rw_data/aahu/op-latest.log /navi/DH_LOGS/op-latest.tmp 2>/dev/null && mv -f /navi/DH_LOGS/op-latest.tmp /navi/DH_LOGS/op-latest.log 2>/dev/null && printf "%s" "$SIG" > /tmp/aa-oplog-sd.sig 2>/dev/null && sync 2>/dev/null
+      fi
       rm -f "$RTMP" "$DMESG_ALL" 2>/dev/null
     ' </dev/null >/dev/null 2>&1
   ) &

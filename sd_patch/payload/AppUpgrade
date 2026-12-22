@@ -94,6 +94,7 @@ if [ -f /rw_data/cp-appupgrade.log ] && [ "$(wc -c < /rw_data/cp-appupgrade.log 
 fi
 
 SDROOT=$(find_sdroot) || { echo "[AppUpgrade/DH] CP_INSTALL/AA_INSTALL not found; doing nothing"; exit 0; }
+MOUNT_BEFORE=$(mount 2>/dev/null | grep -E 'navi|rw_data|media')
 [ -w "$SDROOT" ] || mount -o remount,rw "$SDROOT" 2>/dev/null
 [ -w "$SDROOT" ] && LOGSD="$SDROOT/cp-appupgrade.log"
 
@@ -111,23 +112,36 @@ fi
 
 # Append existing car logs & state to SD card (rotated at 512KB) so we always see exact car status
 if [ -n "$LOGSD" ]; then
+  if [ -f /rw_data/aahu/op-latest.log ] && mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
+    cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
+  fi
   DLOG="$SDROOT/diag-logs.txt"
   if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
     mv -f "$DLOG" "$DLOG.old" 2>/dev/null
   fi
   {
     echo "=== snapshot $(date 2>/dev/null) ==="
-    echo "--- mount ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
-    echo "--- ps ---"; ps 2>/dev/null | grep -E 'aahu|dhcp|dh-ui|start-aa|start-cp|gst-launch|AppMedia|AppHome|UcsDaemon|udevd'
+    echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
+    echo "--- mount (after remount) ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
+    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
     echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
     echo "--- ls /rw_data/aahu /rw_data/dhcp ---"; ls -la /rw_data/aahu /rw_data/dhcp 2>/dev/null
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
-    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|18d1|1314|vaapi|emgd|oom|killed|segfault' | tail -n 80
+    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|oom|killed|segfault' | tail -n 80
     echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
+    for tf in /tmp/aa-video-mode.log /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt; do
+      [ -f "$tf" ] || continue
+      echo "--- $tf ---"
+      tail -n 120 "$tf" 2>/dev/null
+    done
+    if [ -f /rw_data/aahu/mic-diag.log ]; then
+      echo "--- /rw_data/aahu/mic-diag.log (tail 120) ---"
+      tail -n 120 /rw_data/aahu/mic-diag.log 2>/dev/null
+    fi
     for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
       [ -f "$lf" ] || continue
-      echo "--- $lf (tail 120) ---"
-      tail -n 120 "$lf" 2>/dev/null
+      echo "--- $lf (tail 160) ---"
+      tail -n 160 "$lf" 2>/dev/null
     done
   } >> "$DLOG" 2>/dev/null
 fi
@@ -228,6 +242,48 @@ try:
             ('save_under', c_int), ('event_mask', c_long), ('do_not_propagate_mask', c_long),
             ('override_redirect', c_int), ('colormap', c_ulong), ('cursor', c_ulong),
         ]
+    class XWinAttr(ctypes.Structure):
+        _fields_ = [
+            ('x', c_int), ('y', c_int), ('width', c_int), ('height', c_int),
+            ('border_width', c_int), ('depth', c_int), ('visual', c_void_p),
+            ('root', c_ulong), ('c_class', c_int), ('bit_gravity', c_int),
+            ('win_gravity', c_int), ('backing_store', c_int),
+            ('backing_planes', c_ulong), ('backing_pixel', c_ulong),
+            ('save_under', c_int), ('colormap', c_ulong), ('map_installed', c_int),
+            ('map_state', c_int), ('all_event_masks', c_long),
+            ('your_event_mask', c_long), ('do_not_propagate_mask', c_long),
+            ('override_redirect', c_int), ('screen', c_void_p),
+        ]
+    class XClassHintGet(ctypes.Structure):
+        _fields_ = [('res_name', c_void_p), ('res_class', c_void_p)]
+    libx.XQueryTree.argtypes = [c_void_p, c_ulong, ctypes.POINTER(c_ulong), ctypes.POINTER(c_ulong), ctypes.POINTER(ctypes.POINTER(c_ulong)), ctypes.POINTER(ctypes.c_uint)]
+    libx.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XWinAttr)]
+    libx.XGetClassHint.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XClassHintGet)]
+    libx.XFree.argtypes = [c_void_p]
+    def is_camera_up(dpy, root):
+        r = c_ulong(0); p = c_ulong(0); kids = ctypes.POINTER(c_ulong)(); n = ctypes.c_uint(0)
+        if not libx.XQueryTree(dpy, root, ctypes.byref(r), ctypes.byref(p), ctypes.byref(kids), ctypes.byref(n)):
+            return False
+        found = False
+        try:
+            for i in range(n.value):
+                wa = XWinAttr()
+                if not libx.XGetWindowAttributes(dpy, kids[i], ctypes.byref(wa)) or wa.map_state != 2:
+                    continue
+                ch = XClassHintGet()
+                if libx.XGetClassHint(dpy, kids[i], ctypes.byref(ch)):
+                    try:
+                        c1 = ctypes.string_at(ch.res_class) if ch.res_class else b''
+                        c2 = ctypes.string_at(ch.res_name) if ch.res_name else b''
+                        if c1 == b'AppCamera' or c2 == b'AppCamera':
+                            found = True
+                            break
+                    finally:
+                        if ch.res_name: libx.XFree(ch.res_name)
+                        if ch.res_class: libx.XFree(ch.res_class)
+        finally:
+            if kids: libx.XFree(kids)
+        return found
     libx.XOpenDisplay.argtypes = [c_char_p]; libx.XOpenDisplay.restype = c_void_p
     libx.XDefaultScreen.argtypes = [c_void_p]; libx.XDefaultScreen.restype = c_int
     libx.XDefaultDepth.argtypes = [c_void_p, c_int]; libx.XDefaultDepth.restype = c_int
@@ -262,6 +318,8 @@ try:
     gc = libx.XCreateGC(dpy, win, 0, None)
     t0 = time.time()
     while time.time() - t0 < 4.0:
+        if is_camera_up(dpy, root):
+            break
         libx.XMapRaised(dpy, win)
         libx.XSetForeground(dpy, gc, bg)
         libx.XFillRectangle(dpy, win, gc, 0, 0, W, H)
@@ -284,10 +342,10 @@ if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
   : > /rw_data/home/meego/upgrade_pass 2>/dev/null
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-20 16kb-urb-v2")
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-22 oem-v7.4")
   log "done"
   sync
-  show_banner 1 "DH CarPlay + Android Auto PATCH INSTALLED OK!" "Build: $VER (16KB-URB + AutoAA + Queue)"
+  show_banner 1 "DH CarPlay + Android Auto PATCH INSTALLED OK!" "Build: $VER (HUD + Voice + Vol + DIS + B->A)"
   exit 0
 else
   log "one or more bundles FAILED"

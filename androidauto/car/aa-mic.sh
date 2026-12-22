@@ -1,17 +1,24 @@
 #!/bin/sh
-# Android Auto vehicle microphone capture wrapper (Gemini / Google Assistant voice input):
+# Android Auto vehicle microphone capture wrapper (v7.4: Gemini / Google Assistant voice input):
 # 1. aahu.c already closes inherited FDs 3..63 before execl; never close shell-owned FDs >= 10!
-# 2. Unmutes Cirrus Analog capture ONCE per boot (cached in /tmp/aa-mic-inited) without overwriting
-#    factory BT AEC gain so Gemini capture starts in <10ms without clipping the first syllable.
-# 3. Captures 16 kHz mono S16LE raw PCM from DH mic (default plughw:0,0; override AAHU_MIC_DEV).
-# 4. Sends stderr to RAM tmpfs (/tmp/aa-mic-err.log) capped at 80 lines for zero disk I/O + diagnosis.
+# 2. Unmutes Cirrus Analog capture ONCE per boot (only caches /tmp/aa-mic-inited if at least one
+#    control was found) without overwriting factory BT AEC gain.
+# 3. Captures 16 kHz mono S16LE raw PCM from default plughw:0,0; if plughw:0,0 fails immediately
+#    (<=2s, non-zero exit), logs exact ALSA error and auto-falls back to plughw:1,0 (ml7213i2s)!
+# 4. Sends filtered stderr to RAM tmpfs (/tmp/aa-mic-err.log, capped 80 lines).
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
 DEV=${AAHU_MIC_DEV:-plughw:0,0}
+RCF="/tmp/aa-mic-rc.$$"
+trap 'rm -f "$RCF"' EXIT
+trap 'rm -f "$RCF"; exit 0' INT TERM
+
 if [ ! -f /tmp/aa-mic-inited ] || [ -n "${AAHU_MIC_VOL:-}" ]; then
+  FOUND_CTL=0
   if command -v amixer >/dev/null 2>&1; then
     for c in 'Capture' 'Mic' 'Internal Mic' 'Front Mic' 'ADC'; do
       SGET=$(amixer -c 0 sget "$c" 2>/dev/null) || continue
       printf '%s\n' "$SGET" | grep -q 'Capture' || continue
+      FOUND_CTL=1
       if [ -n "${AAHU_MIC_VOL:-}" ]; then
         amixer -c 0 -q sset "$c" capture cap "$AAHU_MIC_VOL" 2>/dev/null || true
       elif ! printf '%s\n' "$SGET" | grep 'Capture' | grep -q '\[[1-9][0-9]*%\]'; then
@@ -24,11 +31,32 @@ if [ ! -f /tmp/aa-mic-inited ] || [ -n "${AAHU_MIC_VOL:-}" ]; then
       amixer -c 0 -q sset 'Digital' capture cap "$AAHU_MIC_VOL" 2>/dev/null || true
     fi
   fi
-  rm -f /tmp/aa-mic-inited
-  : > /tmp/aa-mic-inited 2>/dev/null || true
+  if [ "$FOUND_CTL" = 1 ]; then
+    rm -f /tmp/aa-mic-inited
+    : > /tmp/aa-mic-inited 2>/dev/null || true
+  fi
 fi
-# Keep PCM stdout (fd 1) zero-copy direct to aahu while filtering libasound pcm.c:24 spam
-# and hard-capping /tmp/aa-mic-err.log at <=80 lines x 200 chars (~16KB max ever in RAM tmpfs).
+
+run_rec() {
+  RDEV="$1"
+  rm -f "$RCF"
+  { ( arecord -q -D "$RDEV" -t raw -f S16_LE -r 16000 -c 1 - 1>&3 3>&-; echo $? > "$RCF" ) 2>&1 \
+    | awk '!/pcm\.c:24/ && ++n <= 80 { print substr($0, 1, 200) >> "/tmp/aa-mic-err.log"; close("/tmp/aa-mic-err.log") }' 3>&- >/dev/null 2>&1; } 3>&1
+  RVAL=$(cat "$RCF" 2>/dev/null || echo 1)
+  rm -f "$RCF"
+  return "$RVAL"
+}
+
 rm -f /tmp/aa-mic-err.log
-{ arecord -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 - 2>&1 1>&3 3>&- \
-  | awk '!/pcm\.c:24/ && ++n <= 80 { print substr($0, 1, 200) >> "/tmp/aa-mic-err.log"; close("/tmp/aa-mic-err.log") }' 3>&- >/dev/null 2>&1; } 3>&1
+T0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+run_rec "$DEV"
+RC=$?
+T1=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+DT=$((T1 - T0))
+
+if [ "$RC" -ne 0 ] && [ "$DT" -le 2 ] && [ "$DEV" = "plughw:0,0" ]; then
+  echo "[aa-mic] plughw:0,0 failed (rc=$RC dt=${DT}s), trying fallback plughw:1,0" >> /tmp/aa-mic-err.log 2>/dev/null
+  run_rec "plughw:1,0"
+  RC=$?
+fi
+exit "$RC"

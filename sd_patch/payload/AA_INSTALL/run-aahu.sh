@@ -36,6 +36,50 @@ done
 export GST_PLUGIN_SYSTEM_PATH="$GST_DIR"
 export LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-emgd}
 
+# Pre-warm GStreamer plugin cache + probe HW vaapidecode/vaapidownload & ffdec_h264 ONCE at startup
+if command -v gst-inspect-0.10 >/dev/null 2>&1; then
+  DEC_OPT=""
+  if gst-inspect-0.10 ffdec_h264 2>/dev/null | grep -q 'max-threads'; then
+    DEC_OPT="max-threads=2"
+  fi
+  printf '%s' "$DEC_OPT" > /tmp/aa-gst-dec.opt 2>/dev/null
+  if gst-inspect-0.10 vaapidecode >/dev/null 2>&1 && gst-inspect-0.10 vaapidownload >/dev/null 2>&1; then
+    : > /tmp/aa-has-vaapi 2>/dev/null
+    echo "gst probe: vaapidecode+vaapidownload present (Mode B eligible), dec_opt='$DEC_OPT'" >&2
+  else
+    rm -f /tmp/aa-has-vaapi
+    echo "no_vaapi_plugin" > /tmp/aa-hwdec-failed 2>/dev/null
+    echo "no_vaapi_plugin" > /tmp/aa-res-480p 2>/dev/null
+    echo "gst probe: no vaapidecode/vaapidownload -> direct Mode A (480p), dec_opt='$DEC_OPT'" >&2
+  fi
+else
+  # Fallback when gst-inspect-0.10 binary is absent: check .so presence directly
+  if ls "$GST_DIR"/libgst*vaapi*.so >/dev/null 2>&1; then
+    : > /tmp/aa-has-vaapi 2>/dev/null
+    echo "gst probe: gst-inspect absent, vaapi .so present (Mode B eligible)" >&2
+  else
+    rm -f /tmp/aa-has-vaapi
+    echo "no_vaapi_so" > /tmp/aa-hwdec-failed 2>/dev/null
+    echo "no_vaapi_so" > /tmp/aa-res-480p 2>/dev/null
+    echo "gst probe: gst-inspect absent & no vaapi .so -> direct Mode A (480p)" >&2
+  fi
+fi
+
+# Capture full ALSA card 0 & card 1 mixer inventory once at boot (background, non-blocking)
+if [ ! -f /tmp/aa-audio-hw.txt ]; then
+  (
+    {
+      echo "=== /etc/asound.conf ==="; cat /etc/asound.conf 2>/dev/null || true
+      echo "=== arecord -l ==="; arecord -l 2>/dev/null || true
+      echo "=== aplay -l ==="; aplay -l 2>/dev/null || true
+      echo "=== amixer -c 0 scontrols ==="; amixer -c 0 scontrols 2>/dev/null || true
+      echo "=== amixer -c 0 contents ==="; amixer -c 0 contents 2>/dev/null | head -n 120 || true
+      echo "=== amixer -c 1 scontrols ==="; amixer -c 1 scontrols 2>/dev/null || true
+      echo "=== amixer -c 1 contents ==="; amixer -c 1 contents 2>/dev/null | head -n 80 || true
+    } > /tmp/aa-audio-hw.tmp 2>/dev/null && mv -f /tmp/aa-audio-hw.tmp /tmp/aa-audio-hw.txt 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+fi
+
 EV=${AAHU_TOUCH:-$(awk '
   /^N: Name=/{n=($0 ~ /[Tt]ablet|[Tt]ouch|[Mm]xt|[Aa]tmel|TRAIS|[Tt]rais|_ts/); ev=""; has_abs=0}
   /^H: Handlers=/{if(match($0, /event[0-9]+/)) ev=substr($0, RSTART, RLENGTH)}

@@ -1,6 +1,6 @@
 # 설정 바꾸기: 이 파일을 aahu.conf 로 복사해서 고치면 run-aahu.sh 가 읽어요 (/rw_data/aahu/aahu.conf).
-# 터치 패널: 로그(/rw_data/aahu/aahu.log)의 장치 목록에서 이름을 보고 eventN 을 적어요
-#AAHU_TOUCH=event2
+# 터치 패널: 로그(/rw_data/aahu/aahu.log)의 장치 목록에서 이름을 보고 eventN 을 적어요 (event1/event2는 DIS 하드키/조그이므로 지정 금지)
+#AAHU_TOUCH=event0
 # 화면 크기 (터치 좌표 환산)
 #AAHU_SCREEN=1280x720
 # 안내 음성 소리 장치

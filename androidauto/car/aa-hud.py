@@ -168,13 +168,29 @@ def hud_disabled():
 
 def log(msg):
     try:
-        mode = 'a'
         if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 262144:
+            rotated = False
             try:
                 os.rename(LOG_PATH, LOG_PATH + '.old')
+                rotated = True
             except Exception:
-                mode = 'w'
-        f = open(LOG_PATH, mode)
+                rotated = False
+            if not rotated:
+                # Fallback when uid=500 cannot rename inside root-owned dir: keep last 32KB in-place
+                try:
+                    rf = open(LOG_PATH, 'rb')
+                    rf.seek(-32768, os.SEEK_END)
+                    tail = rf.read()
+                    rf.close()
+                    nl = tail.find('\n')
+                    if nl >= 0:
+                        tail = tail[nl + 1:]
+                    wf = open(LOG_PATH, 'wb')
+                    wf.write(tail)
+                    wf.close()
+                except Exception:
+                    pass
+        f = open(LOG_PATH, 'a')
         f.write('[aa-hud %.2f] %s\n' % (time.time(), msg))
         f.close()
     except Exception:
@@ -281,13 +297,14 @@ def join_ui_session():
         if env.get('DBUS_SESSION_BUS_ADDRESS'):
             os.environ['DBUS_SESSION_BUS_ADDRESS'] = env['DBUS_SESSION_BUS_ADDRESS']
         if os.getuid() == 0 and st.st_uid != 0:
-            try:
-                if not os.path.exists(LOG_PATH):
-                    open(LOG_PATH, 'a').close()
-                os.chown(LOG_PATH, st.st_uid, st.st_gid)
-                os.chmod(LOG_PATH, 0x1b6)
-            except Exception:
-                pass
+            for lp in (LOG_PATH, LOG_PATH + '.old'):
+                try:
+                    if not os.path.exists(lp):
+                        open(lp, 'a').close()
+                    os.chown(lp, st.st_uid, st.st_gid)
+                    os.chmod(lp, 0x1b6)
+                except Exception:
+                    pass
             try:
                 os.setgroups([])
             except Exception:
@@ -317,9 +334,6 @@ class HudTransmitter(object):
         self.idle_08_count = 0
         self.tx_active = False
         self.last_tx_log_ts = 0.0
-        self.last_road_sent = u''
-        self.last_road_ts = 0.0
-        self.last_mtype_sent = -1
 
         if hud_disabled():
             log('HUD TX disabled (kill-switch or AAHU_HUD_TX=0); observe-only mode')
@@ -458,13 +472,11 @@ class HudTransmitter(object):
         d_val, b6, b7 = encode_dh_dist_0115(meters, bar_pct)
         f_0115 = struct.pack('>BHBHBB', tbt_type, 0, tbt_dir, d_val, b6, b7)
 
-        if meters <= 0:
-            d10, u123 = 0xFFFF, 0x0F
-        else:
-            d10 = min(65534, int(meters // 10))
-            u123 = 0x01 if d10 > 0 else 0x0F
+        # Verified from BIN/APPNAVI 0x082dec8b..0x082dee14:
+        # 0x0123 Byte 3 = 0x40 forces Tollgate Fee mode (Bytes 4..5 = fee/10, Byte 6 = 0x01 KRW).
+        # Normal TBT guidance MUST keep Byte 3=0x00, Bytes 4..5=0xFFFF, Byte 6=0x0F, Byte 7=bar_pct (1..100).
         b123 = max(1, min(100, int(bar_pct)))
-        f_0123 = struct.pack('>BBBBHBB', 0x00, 0x00, 0x00, 0x40, d10, u123, b123)
+        f_0123 = struct.pack('>BBBBHBB', 0x00, 0x00, 0x00, 0x00, 0xFFFF, 0x0F, b123)
 
         if not self.can_tx_allowed():
             return
@@ -521,7 +533,7 @@ def main():
         os.nice(5)
     except Exception:
         pass
-    log('starting aa-hud.py Phase-2 v7.1 (tx_enabled=%d)' % (0 if hud_disabled() else 1))
+    log('starting aa-hud.py Phase-2 v7.4 (tx_enabled=%d)' % (0 if hud_disabled() else 1))
     tx = HudTransmitter()
     nav_stopped = False
     have_turn = False

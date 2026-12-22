@@ -92,6 +92,7 @@ except Exception:
     pass
 
 mix_on = False
+deferred_off = False
 stock_mix_on = False
 stock_mix_ts = 0.0
 in_buf = ''
@@ -103,19 +104,21 @@ def stock_active():
     return stock_mix_on and ((time.time() - stock_mix_ts) < 30.0)
 
 def flush_mon_msg():
-    global stock_mix_on, stock_mix_ts
-    if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] == NAVI_MIX:
+    global stock_mix_on, stock_mix_ts, deferred_off
+    if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] in (NAVI_MIX, 0):
         if cur_sender and cur_sender != my_unique:
-            on_val = (cur_ints[2] != 0)
+            on_val = (cur_ints[1] == NAVI_MIX) and (cur_ints[2] != 0)
             stock_mix_on = on_val
             stock_mix_ts = time.time() if on_val else 0.0
-            log('peer %s 0x70 mix -> %s (aa_mix=%d)' % (cur_sender, 'on' if on_val else 'off', 1 if mix_on else 0))
+            log('peer %s 0x%02x mix -> %s (aa_mix=%d)' % (cur_sender, cur_ints[1], 'on' if on_val else 'off', 1 if mix_on else 0))
             if (not on_val) and mix_on and call is not None:
                 try:
                     call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(1))
                     log('re-asserted AA 0x70 mix on after peer closed')
                 except Exception:
                     pass
+            elif (not on_val) and deferred_off and (not mix_on):
+                deferred_off = False
 
 try:
     while True:
@@ -126,6 +129,14 @@ try:
             r, _, _ = select.select(rlist, [], [], 2.0)
         except select.error:
             continue
+
+        if deferred_off and (not mix_on) and (not stock_active()) and call is not None:
+            deferred_off = False
+            try:
+                call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(0))
+                log('navigation mix deferred off sent after stock holdoff expired')
+            except Exception:
+                pass
 
         if mon_fd >= 0 and (mon_fd in r):
             try:
@@ -171,11 +182,13 @@ try:
                     log('mix %s (not sent)' % p[0]); continue
                 if (not on) and stock_active():
                     mix_on = False
+                    deferred_off = True
                     log('deferred AA mix off (stock 0x70 still active)')
                     continue
                 try:
                     call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
                     mix_on = bool(on)
+                    deferred_off = False
                     log('navigation mix %s sent' % p[0])
                 except Exception:
                     log('mix %s failed: %s' % (p[0], sys.exc_info()[1]))
