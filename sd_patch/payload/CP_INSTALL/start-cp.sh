@@ -37,31 +37,73 @@ has_carlinkit() {
   done
   return 1
 }
+same_alive() {
+  _tok="$1"
+  _p=${_tok%%:*}; _st=${_tok#*:}
+  [ -n "$_p" ] && [ -r "/proc/$_p/stat" ] || return 1
+  if [ -n "$_st" ] && [ "$_st" != "$_p" ]; then
+    _cur=$(awk 'BEGIN{f=ARGV[1]; if((getline l < f)>0){i=0; pos=1; rem=l; while((k=index(rem,") "))>0){i=pos+k-1; pos=i+2; rem=substr(l,pos)} if(i>0){split(rem,a," "); print a[20]}} close(f); ARGC=1}' "/proc/$_p/stat" 2>/dev/null)
+    [ "$_cur" = "$_st" ] || return 1
+  fi
+  kill -0 "$_p" 2>/dev/null
+}
+sig_if_same() {
+  same_alive "$1" && kill -"$2" "${1%%:*}" 2>/dev/null
+}
 kill_tree() {
   ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
-  ALL="$ROOT_PID"; QUEUE="$ROOT_PID"
-  while [ -n "$QUEUE" ]; do
-    NEXT=""
-    for pp in $QUEUE; do
-      for st in /proc/[0-9]*/stat; do
-        [ -r "$st" ] || continue
-        cpid=${st#/proc/}; cpid=${cpid%/stat}
-        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
-        if [ "$par" = "$pp" ]; then ALL="$cpid $ALL"; NEXT="$NEXT $cpid"; fi
-      done
-    done
-    QUEUE="$NEXT"
-  done
-  for p in $ALL; do kill "$p" 2>/dev/null; done
+  # BEGIN getline/close prevents Wheezy mawk abort on vanished /proc/<pid>/stat;
+  # pid:starttime (field 22) prevents delayed SIGKILL from hitting a reused PID.
+  ALL=$(awk -v root="$ROOT_PID" '
+    BEGIN {
+      for (idx = 1; idx < ARGC; idx++) {
+        f = ARGV[idx]
+        if ((getline line < f) > 0) {
+          i = 0; pos = 1; rem = line
+          while ((k = index(rem, ") ")) > 0) {
+            i = pos + k - 1; pos = i + 2; rem = substr(line, pos)
+          }
+          if (i > 0) {
+            sp = index(line, " ")
+            if (sp > 1) {
+              p = substr(line, 1, sp - 1) + 0
+              split(rem, a, " ")
+              pp[p] = a[2] + 0
+              st[p] = a[20]
+            }
+          }
+        }
+        close(f)
+      }
+      ARGC = 1
+      out = ""
+      if (root in st) out = root ":" st[root]
+      q[1] = root; qh = 1; qt = 1
+      while (qh <= qt) {
+        cur = q[qh++]
+        for (p in pp) {
+          if (pp[p] == cur && !(p in seen)) {
+            seen[p] = 1
+            q[++qt] = p
+            tok = p ":" st[p]
+            out = (out == "" ? tok : tok " " out)
+          }
+        }
+      }
+      print out
+    }
+  ' /proc/[0-9]*/stat 2>/dev/null)
+  [ -n "$ALL" ] || ALL="$ROOT_PID:"
+  for tok in $ALL; do sig_if_same "$tok" TERM; done
   w=0
   while [ $w -lt 6 ]; do
     alive=0
-    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    for tok in $ALL; do same_alive "$tok" && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
-  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+  for tok in $ALL; do sig_if_same "$tok" KILL; done
 }
 cleanup() {
   [ -n "$CPID" ] && kill_tree "$CPID"

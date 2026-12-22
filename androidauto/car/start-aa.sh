@@ -23,17 +23,40 @@ rm -f "$PIDF"
 echo $$ > "$PIDF"
 APID=""
 mono_sec() { cut -d. -f1 /proc/uptime 2>/dev/null || date +%s; }
+cap_voice_err() {
+  if [ -f /tmp/aa-voice-err.log ] && [ "$(wc -c < /tmp/aa-voice-err.log 2>/dev/null)" -gt 32768 ]; then
+    tail -n 40 /tmp/aa-voice-err.log > /tmp/aa-voice-err.tail 2>/dev/null || true
+    cp /dev/null /tmp/aa-voice-err.log 2>/dev/null || true
+  fi
+}
+check_navi_paused() {
+  [ -s /tmp/dh-navi-paused ] || return 0
+  read np up < /tmp/dh-navi-paused 2>/dev/null || return 0
+  case "$np" in ''|*[!0-9]*) rm -f /tmp/dh-navi-paused; return 0 ;; esac
+  case "$up" in ''|*[!0-9]*) rm -f /tmp/dh-navi-paused; return 0 ;; esac
+  if ! kill -0 "$up" 2>/dev/null; then
+    kill -CONT "$np" 2>/dev/null
+    rm -f /tmp/dh-navi-paused
+  fi
+}
+resume_recorded_navi() {
+  [ -s /tmp/dh-navi-paused ] || return 0
+  read np up < /tmp/dh-navi-paused 2>/dev/null || true
+  case "${np:-}" in ''|*[!0-9]*) ;; *) kill -CONT "$np" 2>/dev/null ;; esac
+  rm -f /tmp/dh-navi-paused
+}
 rotate_live() {
   if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null)" -gt 1000000 ]; then
-    cp -f "$LOG" "$LOG.old" 2>/dev/null && : > "$LOG"
+    cp -f "$LOG" "$LOG.old" 2>/dev/null && cp /dev/null "$LOG" 2>/dev/null
   fi
   if [ -f "$D/hud.log" ] && [ "$(wc -c < "$D/hud.log" 2>/dev/null)" -gt 262144 ]; then
     if cp -f "$D/hud.log" "$D/hud.log.old" 2>/dev/null; then
-      : > "$D/hud.log"
+      cp /dev/null "$D/hud.log" 2>/dev/null
       chown 500:500 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
       chmod 666 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
     fi
   fi
+  cap_voice_err
 }
 cp_alive() {
   [ -x /rw_data/dhcp/dhcp ] || return 1
@@ -64,53 +87,80 @@ should_yield() {
   im_active && return 0
   return 1
 }
+same_alive() {
+  _tok="$1"
+  _p=${_tok%%:*}; _st=${_tok#*:}
+  [ -n "$_p" ] && [ -r "/proc/$_p/stat" ] || return 1
+  if [ -n "$_st" ] && [ "$_st" != "$_p" ]; then
+    _cur=$(awk 'BEGIN{f=ARGV[1]; if((getline l < f)>0){i=0; pos=1; rem=l; while((k=index(rem,") "))>0){i=pos+k-1; pos=i+2; rem=substr(l,pos)} if(i>0){split(rem,a," "); print a[20]}} close(f); ARGC=1}' "/proc/$_p/stat" 2>/dev/null)
+    [ "$_cur" = "$_st" ] || return 1
+  fi
+  kill -0 "$_p" 2>/dev/null
+}
+sig_if_same() {
+  same_alive "$1" && kill -"$2" "${1%%:*}" 2>/dev/null
+}
 kill_tree() {
   ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
-  # Single-pass /proc/*/stat walk in awk (cuts yield time from ~14s to <0.5s!)
+  # BEGIN getline/close prevents Wheezy mawk abort on vanished /proc/<pid>/stat;
+  # pid:starttime (field 22) prevents delayed SIGKILL from hitting a reused PID.
   ALL=$(awk -v root="$ROOT_PID" '
-    {
-      i = index($0, ") ")
-      if (i > 0) {
-        p = $1 + 0
-        s = substr($0, i + 2)
-        split(s, a, " ")
-        pp[p] = a[2] + 0
+    BEGIN {
+      for (idx = 1; idx < ARGC; idx++) {
+        f = ARGV[idx]
+        if ((getline line < f) > 0) {
+          i = 0; pos = 1; rem = line
+          while ((k = index(rem, ") ")) > 0) {
+            i = pos + k - 1; pos = i + 2; rem = substr(line, pos)
+          }
+          if (i > 0) {
+            sp = index(line, " ")
+            if (sp > 1) {
+              p = substr(line, 1, sp - 1) + 0
+              split(rem, a, " ")
+              pp[p] = a[2] + 0
+              st[p] = a[20]
+            }
+          }
+        }
+        close(f)
       }
-    }
-    END {
-      out = root; q[1] = root; qh = 1; qt = 1
+      ARGC = 1
+      out = ""
+      if (root in st) out = root ":" st[root]
+      q[1] = root; qh = 1; qt = 1
       while (qh <= qt) {
         cur = q[qh++]
         for (p in pp) {
           if (pp[p] == cur && !(p in seen)) {
             seen[p] = 1
             q[++qt] = p
-            out = p " " out
+            tok = p ":" st[p]
+            out = (out == "" ? tok : tok " " out)
           }
         }
       }
       print out
     }
   ' /proc/[0-9]*/stat 2>/dev/null)
-  [ -n "$ALL" ] || ALL="$ROOT_PID"
-  for p in $ALL; do kill "$p" 2>/dev/null; done
+  [ -n "$ALL" ] || ALL="$ROOT_PID:"
+  for tok in $ALL; do sig_if_same "$tok" TERM; done
   w=0
   while [ $w -lt 4 ]; do
     alive=0
-    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    for tok in $ALL; do same_alive "$tok" && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
-  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
-  # Belt-and-suspenders: never leave stock AppNavi stopped!
-  for np in $(pidof AppNavi 2>/dev/null); do kill -CONT "$np" 2>/dev/null; done
+  for tok in $ALL; do sig_if_same "$tok" KILL; done
+  resume_recorded_navi
   rm -rf /tmp/aa-voice.lock 2>/dev/null
 }
 cleanup() {
   [ -n "$APID" ] && kill_tree "$APID"
   [ -n "${OPLOG_PID:-}" ] && kill "$OPLOG_PID" 2>/dev/null
-  for np in $(pidof AppNavi 2>/dev/null); do kill -CONT "$np" 2>/dev/null; done
+  resume_recorded_navi
   rm -f "$PIDF"
 }
 trap 'exit 0' INT TERM
@@ -241,7 +291,9 @@ dump_oplog() {
 }
 
 fails=0
+VERR_TICK=0
 while ! off; do
+  check_navi_paused
   if should_yield; then
     OPLOG_TICK=$((OPLOG_TICK + 1))
     if [ $OPLOG_TICK -ge 90 ]; then OPLOG_TICK=0; rotate_live; dump_oplog; fi
@@ -254,6 +306,9 @@ while ! off; do
   APID=$!
   stopped_by_us=0
   while kill -0 "$APID" 2>/dev/null; do
+    check_navi_paused
+    VERR_TICK=$((VERR_TICK + 1))
+    if [ $VERR_TICK -ge 5 ]; then VERR_TICK=0; cap_voice_err; fi
     OPLOG_TICK=$((OPLOG_TICK + 1))
     if [ $OPLOG_TICK -ge 90 ]; then OPLOG_TICK=0; rotate_live; dump_oplog; fi
     if off; then
@@ -275,6 +330,7 @@ while ! off; do
   done
   wait "$APID" 2>/dev/null
   APID=""
+  check_navi_paused
   dump_oplog
   t1=$(mono_sec)
   if [ $stopped_by_us -eq 0 ] && [ $((t1 - t0)) -lt 30 ]; then

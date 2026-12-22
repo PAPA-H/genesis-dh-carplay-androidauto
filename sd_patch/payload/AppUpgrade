@@ -31,46 +31,73 @@ log_raw() {
   printf '%s\n' "$1" >> /rw_data/cp-appupgrade.log 2>/dev/null
 }
 
-# Kill a process and all its descendants in a single awk /proc/*/stat pass
+same_alive() {
+  _tok="$1"
+  _p=${_tok%%:*}; _st=${_tok#*:}
+  [ -n "$_p" ] && [ -r "/proc/$_p/stat" ] || return 1
+  if [ -n "$_st" ] && [ "$_st" != "$_p" ]; then
+    _cur=$(awk 'BEGIN{f=ARGV[1]; if((getline l < f)>0){i=0; pos=1; rem=l; while((k=index(rem,") "))>0){i=pos+k-1; pos=i+2; rem=substr(l,pos)} if(i>0){split(rem,a," "); print a[20]}} close(f); ARGC=1}' "/proc/$_p/stat" 2>/dev/null)
+    [ "$_cur" = "$_st" ] || return 1
+  fi
+  kill -0 "$_p" 2>/dev/null
+}
+sig_if_same() {
+  same_alive "$1" && kill -"$2" "${1%%:*}" 2>/dev/null
+}
+# Kill a process and all its descendants safely in Wheezy mawk (BEGIN getline/close + starttime check)
 kill_tree() {
   ROOT_PID="$1"
   [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
   ALL=$(awk -v root="$ROOT_PID" '
-    {
-      i = index($0, ") ")
-      if (i > 0) {
-        p = $1 + 0
-        s = substr($0, i + 2)
-        split(s, a, " ")
-        pp[p] = a[2] + 0
+    BEGIN {
+      for (idx = 1; idx < ARGC; idx++) {
+        f = ARGV[idx]
+        if ((getline line < f) > 0) {
+          i = 0; pos = 1; rem = line
+          while ((k = index(rem, ") ")) > 0) {
+            i = pos + k - 1; pos = i + 2; rem = substr(line, pos)
+          }
+          if (i > 0) {
+            sp = index(line, " ")
+            if (sp > 1) {
+              p = substr(line, 1, sp - 1) + 0
+              split(rem, a, " ")
+              pp[p] = a[2] + 0
+              st[p] = a[20]
+            }
+          }
+        }
+        close(f)
       }
-    }
-    END {
-      out = root; q[1] = root; qh = 1; qt = 1
+      ARGC = 1
+      out = ""
+      if (root in st) out = root ":" st[root]
+      q[1] = root; qh = 1; qt = 1
       while (qh <= qt) {
         cur = q[qh++]
         for (p in pp) {
           if (pp[p] == cur && !(p in seen)) {
             seen[p] = 1
             q[++qt] = p
-            out = p " " out
+            tok = p ":" st[p]
+            out = (out == "" ? tok : tok " " out)
           }
         }
       }
       print out
     }
   ' /proc/[0-9]*/stat 2>/dev/null)
-  [ -n "$ALL" ] || ALL="$ROOT_PID"
-  for p in $ALL; do kill "$p" 2>/dev/null; done
+  [ -n "$ALL" ] || ALL="$ROOT_PID:"
+  for tok in $ALL; do sig_if_same "$tok" TERM; done
   w=0
   while [ $w -lt 4 ]; do
     alive=0
-    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    for tok in $ALL; do same_alive "$tok" && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
-  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+  for tok in $ALL; do sig_if_same "$tok" KILL; done
 }
 
 # Safely stop verified supervisor PID file (checks /proc/$P/cmdline before killing)
@@ -96,10 +123,16 @@ stop_existing() {
       kill_tree "$pid"
     done
   done
-  # Belt-and-suspenders: ensure stock AppNavi / AppMediaPlayer are never left stopped
-  for app in AppNavi AppMediaPlayer; do
-    for ap in $(pidof "$app" 2>/dev/null); do kill -CONT "$ap" 2>/dev/null; done
-  done
+  # Resume only a PID explicitly recorded by opt-in AppNavi pause, and remove any stale RAM udev rule
+  if [ -s /tmp/dh-navi-paused ]; then
+    read np up < /tmp/dh-navi-paused 2>/dev/null || true
+    case "${np:-}" in ''|*[!0-9]*) ;; *) kill -CONT "$np" 2>/dev/null ;; esac
+    rm -f /tmp/dh-navi-paused
+  fi
+  if [ -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules ]; then
+    rm -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules 2>/dev/null
+    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+  fi
   rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
 }
 
@@ -110,6 +143,22 @@ fi
 
 SDROOT=$(find_sdroot) || { echo "[AppUpgrade/DH] CP_INSTALL/AA_INSTALL not found; doing nothing"; exit 0; }
 MOUNT_BEFORE=$(mount 2>/dev/null | grep -E 'navi|rw_data|media')
+WAS_RO=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^ro(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+RESTORE_RO_DONE=0
+restore_sd_ro() {
+  [ "$RESTORE_RO_DONE" = 1 ] && return 0
+  RESTORE_RO_DONE=1
+  LOGSD=""
+  sync
+  if [ "$WAS_RO" = 1 ]; then
+    mount -o remount,ro "$SDROOT" 2>/dev/null || true
+    STILL_RW=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^rw(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+    if [ "$STILL_RW" = 1 ]; then
+      echo "$(date 2>/dev/null) WARN: $SDROOT remained rw after remount,ro" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
+    fi
+  fi
+}
+trap 'restore_sd_ro' EXIT INT TERM
 [ -w "$SDROOT" ] || mount -o remount,rw "$SDROOT" 2>/dev/null
 [ -w "$SDROOT" ] && LOGSD="$SDROOT/cp-appupgrade.log"
 
@@ -216,6 +265,9 @@ if [ "$INSTALLED" -eq 0 ]; then
   log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
   FAIL=1
 fi
+
+# Close SD logging & restore original RO mount BEFORE launching background supervisors
+restore_sd_ro
 
 # Launch whichever supervisors are installed (detached with nohup so exit of AppUpgrade does not HUP them)
 launch_bg() {
@@ -360,19 +412,17 @@ PYEOF
 if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
-  : > /rw_data/home/meego/upgrade_pass 2>/dev/null
+  touch /rw_data/home/meego/upgrade_pass 2>/dev/null || true
   VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-22 oem-v7.5-beta")
   log "done"
-  sync
-  mount -o remount,ro "$SDROOT" 2>/dev/null || true
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (HD/480 + NaviPause + Anti-iPod)"
+  restore_sd_ro
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.5-beta HD/480 + iMirror v1.1)"
   exit 0
 else
   log "one or more bundles FAILED"
   rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null
-  : > /rw_data/home/meego/upgrade_fail 2>/dev/null
-  sync
-  mount -o remount,ro "$SDROOT" 2>/dev/null || true
+  touch /rw_data/home/meego/upgrade_fail 2>/dev/null || true
+  restore_sd_ro
   show_banner 0 "DH PATCH FAILED - CHECK SD cp-appupgrade.log" "Please safely eject SD, re-verify, and retry Update"
   exit 1
 fi

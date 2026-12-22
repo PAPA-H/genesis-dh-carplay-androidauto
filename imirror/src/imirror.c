@@ -220,20 +220,24 @@ static int write_fd_timeout(int fd, const uint8_t *p, size_t n, int timeout_ms)
 }
 
 #define VWR_SLOTS 3
-typedef struct { uint8_t *buf; size_t len; } vwr_item_t;
+typedef struct { uint8_t *buf; size_t len; unsigned gen; } vwr_item_t;
+static volatile int shown = 1;
 static pthread_mutex_t vwr_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vwr_not_empty = PTHREAD_COND_INITIALIZER;
 static vwr_item_t vwr_q[VWR_SLOTS];
 static int vwr_head, vwr_tail, vwr_cnt, vwr_busy, vwr_reset_req, vwr_started;
+static int vwr_hidden = 0;
 static pid_t vwr_active_pid = -1;
 static unsigned vwr_gen = 0;
 static pthread_t vwr_th;
 static unsigned long v_wr_sum_ms, v_wr_max_ms, v_wr_cnt;
 
-static void vwr_close_mode(int immediate_kill)
+static void vwr_close_mode_ex(int immediate_kill, int hide_val)
 {
     pid_t kill_pid = -1;
     pthread_mutex_lock(&vwr_lock);
+    if (hide_val >= 0) vwr_hidden = hide_val;
     if (immediate_kill) {
         while (vwr_cnt > 0) {
             free(vwr_q[vwr_head].buf);
@@ -252,7 +256,8 @@ static void vwr_close_mode(int immediate_kill)
     }
 }
 
-static void vwr_flush_and_close(void) { vwr_close_mode(1); }
+static void vwr_close_mode(int immediate_kill) { vwr_close_mode_ex(immediate_kill, -1); }
+static void vwr_flush_and_close(void) { vwr_close_mode_ex(1, -1); }
 
 static unsigned vwr_get_gen(void)
 {
@@ -278,11 +283,16 @@ static int vwr_is_idle(void)
     return idle;
 }
 
-/* Non-blocking enqueue: returns 1 if queued, 0 if full (caller drops to next IDR) */
+/* Non-blocking enqueue: returns 1 if queued, 0 if full or hidden (caller drops to next IDR) */
 static int vwr_try_enqueue(uint8_t *owned_buf, size_t len)
 {
     if (!video_cmd || !vwr_started) { free(owned_buf); return 1; }
     pthread_mutex_lock(&vwr_lock);
+    if (vwr_hidden || (host_app && !shown)) {
+        pthread_mutex_unlock(&vwr_lock);
+        free(owned_buf);
+        return 0;
+    }
     if (vwr_cnt >= VWR_SLOTS) {
         pthread_mutex_unlock(&vwr_lock);
         free(owned_buf);
@@ -290,6 +300,7 @@ static int vwr_try_enqueue(uint8_t *owned_buf, size_t len)
     }
     vwr_q[vwr_tail].buf = owned_buf;
     vwr_q[vwr_tail].len = len;
+    vwr_q[vwr_tail].gen = vwr_gen;
     vwr_tail = (vwr_tail + 1) % VWR_SLOTS;
     vwr_cnt++;
     pthread_cond_signal(&vwr_not_empty);
@@ -320,20 +331,36 @@ static void *vwr_thread(void *arg)
         vwr_q[vwr_head].buf = NULL;
         vwr_head = (vwr_head + 1) % VWR_SLOTS;
         vwr_cnt--;
-        vwr_busy = 1;
+        int drop_stale = (vwr_hidden || it.gen != vwr_gen);
+        if (!drop_stale) vwr_busy = 1;
         pthread_mutex_unlock(&vwr_lock);
 
-        if (!video_cmd) {
+        if (drop_stale || !video_cmd) {
             free(it.buf);
-            pthread_mutex_lock(&vwr_lock); vwr_busy = 0; pthread_mutex_unlock(&vwr_lock);
+            if (!drop_stale) { pthread_mutex_lock(&vwr_lock); vwr_busy = 0; pthread_mutex_unlock(&vwr_lock); }
             continue;
         }
         if (vfd < 0) {
+            pthread_mutex_lock(&vwr_lock);
+            int cancel_spawn = (vwr_hidden || vwr_reset_req || it.gen != vwr_gen);
+            if (cancel_spawn) vwr_busy = 0;
+            pthread_mutex_unlock(&vwr_lock);
+            if (cancel_spawn) { free(it.buf); continue; }
             int fd = -1;
             int pid = spawn_sink_pg(video_cmd, &fd);
             if (pid > 0 && fd >= 0) {
+                pthread_mutex_lock(&vwr_lock);
+                int abort_new = (vwr_hidden || vwr_reset_req || it.gen != vwr_gen);
+                if (!abort_new) vwr_active_pid = (pid_t)pid;
+                else vwr_busy = 0;
+                pthread_mutex_unlock(&vwr_lock);
+                if (abort_new) {
+                    close(fd);
+                    reap_child_pg((pid_t)pid, 0);
+                    free(it.buf);
+                    continue;
+                }
                 vfd = fd; vpid = (pid_t)pid;
-                pthread_mutex_lock(&vwr_lock); vwr_active_pid = vpid; pthread_mutex_unlock(&vwr_lock);
                 lg("video sink started: %s (pid=%d)", video_cmd, pid);
             } else {
                 lg("video sink spawn FAILED");
@@ -369,17 +396,21 @@ static void *vwr_thread(void *arg)
 }
 
 /* ---------- X11 visibility & AppCamera safety monitor ---------- */
-static volatile int shown = 1;
 static volatile int want_active = 0;   /* 1 when user tapped [ iPhone Mirror ] or -1 test mode */
 static volatile int session_abort = 0;
 
 static void set_shown(int on)
 {
     if (shown == on) return;
-    shown = on;
     if (!on) {
-        /* Immediately release video decoder when hidden or AppCamera opens */
-        vwr_flush_and_close();
+        shown = 0;
+        /* Immediately release video decoder & mark hidden atomically when AppCamera opens */
+        vwr_close_mode_ex(1, 1);
+    } else {
+        pthread_mutex_lock(&vwr_lock);
+        vwr_hidden = 0;
+        pthread_mutex_unlock(&vwr_lock);
+        shown = 1;
     }
     lg("mirror screen %s", on ? "shown" : "hidden (decoder released)");
 }
@@ -477,8 +508,10 @@ static void *xwin_thread(void *arg)
         set_shown(want);
         was_want = want;
         if (cam_up && want_active) {
+            pthread_mutex_lock(&ctrl_lock);
             want_active = 0;
             session_abort = 1;
+            pthread_mutex_unlock(&ctrl_lock);
             lg("AppCamera detected -> stopping iPhone mirror immediately");
         }
         usleep(100000);
@@ -522,12 +555,16 @@ static void *fifo_thread(void *arg)
         char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
         if (strcmp(line, "start") == 0) {
             lg("FIFO: start requested");
+            pthread_mutex_lock(&ctrl_lock);
             session_abort = 0;
             want_active = 1;
+            pthread_mutex_unlock(&ctrl_lock);
         } else if (strcmp(line, "stop") == 0) {
             lg("FIFO: stop requested");
+            pthread_mutex_lock(&ctrl_lock);
             want_active = 0;
             session_abort = 1;
+            pthread_mutex_unlock(&ctrl_lock);
             vwr_flush_and_close();
         } else if (strcmp(line, "forget") == 0) {
             forget_all_pairings();
@@ -591,6 +628,7 @@ static struct {
     int (*set_configuration)(libusb_device_handle *, int);
     int (*kernel_driver_active)(libusb_device_handle *, int);
     int (*detach_kernel_driver)(libusb_device_handle *, int);
+    int (*attach_kernel_driver)(libusb_device_handle *, int);
     int (*claim_interface)(libusb_device_handle *, int);
     int (*release_interface)(libusb_device_handle *, int);
     int (*clear_halt)(libusb_device_handle *, uint8_t);
@@ -618,6 +656,7 @@ static int usb_load(void)
     SYM(clear_halt); SYM(control_transfer); SYM(bulk_transfer); SYM(get_string_descriptor_ascii);
     SYM(reset_device); SYM(get_device);
     #undef SYM
+    U.attach_kernel_driver = dlsym(so, "libusb_attach_kernel_driver");
     if (U.init(&uctx) != 0) { lg("libusb_init failed"); dlclose(so); uctx = NULL; return -1; }
     U.so = so;
     return 0;
@@ -1835,7 +1874,7 @@ static int cmio_dispatch(cmio_t *c, const uint8_t *d, size_t n)
     return 0;
 }
 
-static int run_cmio_loop(xport_t *qt_xp)
+static int run_cmio_loop(xport_t *qt_xp, int enforce_want_active)
 {
     cmio_t c;
     memset(&c, 0, sizeof c);
@@ -1848,7 +1887,7 @@ static int run_cmio_loop(xport_t *qt_xp)
     uint64_t last_rx_ms = mono_ms();
     int rc = 0;
 
-    while (running && !session_abort) {
+    while (running && !session_abort && (!enforce_want_active || want_active)) {
         if (c.need_pending && c.have_video_clk && vwr_get_qlen() < VWR_SLOTS - 1) {
             uint8_t nbuf[20];
             size_t nlen = build_asyn_simple(nbuf, c.dev_video_clk, M_NEED);
@@ -1906,7 +1945,8 @@ done:
 
 /* ---------- USB Apple Device Discovery, Mode Switch & Session ---------- */
 static int find_apple_device(libusb_device_handle **out_h, char udid_out[64],
-                             apple_cfg_t *out_qt_cfg, apple_cfg_t *out_mux_cfg)
+                             apple_cfg_t *out_qt_cfg, apple_cfg_t *out_mux_cfg,
+                             const char *match_udid)
 {
     libusb_device **list = NULL;
     ssize_t cnt = U.get_device_list(uctx, &list);
@@ -1926,6 +1966,10 @@ static int find_apple_device(libusb_device_handle **out_h, char udid_out[64],
         if (dd.iSerialNumber)
             U.get_string_descriptor_ascii(h, dd.iSerialNumber, (uint8_t *)udid_out, 63);
         if (!udid_out[0]) snprintf(udid_out, 64, "apple-%04x", dd.idProduct);
+        if (match_udid && match_udid[0] && strcmp(udid_out, match_udid) != 0) {
+            U.close(h);
+            continue;
+        }
 
         int active_cfg = -1;
         U.get_configuration(h, &active_cfg);
@@ -1991,7 +2035,13 @@ static int send_apple_mode_switch(libusb_device_handle *h, uint16_t mode_idx)
     return -1;
 }
 
-static void detach_all_active_ifaces(libusb_device_handle *h)
+static void record_detached_if(int ifn, int *det_ifs, int *ndet, int max_det)
+{
+    for (int i = 0; i < *ndet; i++) if (det_ifs[i] == ifn) return;
+    if (*ndet < max_det) det_ifs[(*ndet)++] = ifn;
+}
+
+static void detach_all_active_ifaces(libusb_device_handle *h, int *det_ifs, int *ndet, int max_det)
 {
     int max_if = 16;
     struct libusb_config_descriptor *acfg = NULL;
@@ -2004,42 +2054,48 @@ static void detach_all_active_ifaces(libusb_device_handle *h)
                 if (U.kernel_driver_active(h, ifn) == 1) {
                     int dr = U.detach_kernel_driver(h, ifn);
                     lg("detached kernel driver on if=%d (rc=%d)", ifn, dr);
+                    if (dr == 0) record_detached_if(ifn, det_ifs, ndet, max_det);
                 }
             }
         }
         U.free_config_descriptor(acfg);
     }
     for (int ifn = 0; ifn < max_if; ifn++) {
-        if (U.kernel_driver_active(h, ifn) == 1) U.detach_kernel_driver(h, ifn);
+        if (U.kernel_driver_active(h, ifn) == 1) {
+            if (U.detach_kernel_driver(h, ifn) == 0)
+                record_detached_if(ifn, det_ifs, ndet, max_det);
+        }
     }
 }
 
-static int switch_usb_config(libusb_device_handle *h, int want_cfg)
+static void reattach_ifaces(libusb_device_handle *h, const int *det_ifs, int ndet)
+{
+    if (!h || !U.attach_kernel_driver || ndet <= 0) return;
+    for (int i = 0; i < ndet; i++) {
+        U.attach_kernel_driver(h, det_ifs[i]);
+    }
+}
+
+static int switch_usb_config(libusb_device_handle *h, int want_cfg, int *det_ifs, int *ndet, int max_det)
 {
     int cur_cfg = -1;
     if (U.get_configuration(h, &cur_cfg) == 0 && cur_cfg == want_cfg) return 0;
-    /* Detach OEM kernel drivers (usbhid / snd-usb-audio / ipheth) on ALL active interfaces */
-    detach_all_active_ifaces(h);
+    /* Detach OEM kernel drivers ONLY after user tapped Mirror; abort cleanly on -EBUSY (never reset!) */
+    detach_all_active_ifaces(h, det_ifs, ndet, max_det);
     int r = U.set_configuration(h, want_cfg);
-    if (r == -6 /* LIBUSB_ERROR_BUSY */) {
-        lg("libusb_set_configuration(%d) returned -6 (BUSY) -> resetting USB once & retrying", want_cfg);
-        U.reset_device(h);
-        usleep(350000);
-        detach_all_active_ifaces(h);
-        r = U.set_configuration(h, want_cfg);
-    }
     if (r != 0) {
-        lg("libusb_set_configuration(%d) failed (%d) - OEM may hold device; aborting safely", want_cfg, r);
+        lg("libusb_set_configuration(%d) failed (%d) - OEM may hold device; aborting cleanly without USB reset", want_cfg, r);
         return -1;
     }
     return 0;
 }
 
-static int claim_if_safe(libusb_device_handle *h, int iface)
+static int claim_if_safe(libusb_device_handle *h, int iface, int *det_ifs, int *ndet, int max_det)
 {
     if (iface < 0) return -1;
     if (U.kernel_driver_active(h, iface) == 1) {
-        U.detach_kernel_driver(h, iface);
+        if (U.detach_kernel_driver(h, iface) == 0)
+            record_detached_if(iface, det_ifs, ndet, max_det);
     }
     return U.claim_interface(h, iface);
 }
@@ -2049,15 +2105,23 @@ static int run_usb_session(void)
     if (usb_load() != 0) return -1;
     libusb_device_handle *h = NULL;
     char udid[64] = { 0 };
+    char target_udid[64] = { 0 };
     apple_cfg_t qt_cfg, mux_cfg;
+    int det_ifs[16];
+    int ndet = 0;
+    int orig_cfg = -1;
+    int cfg_changed = 0;
+    int switched_mode = 0;
+    int claimed_qt = -1, claimed_mux = -1;
+    int rc = -1;
 
     set_status("CONNECTING");
-    if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg) != 0) {
+    if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg, NULL) != 0) {
         set_status("IDLE");
         return -1;
     }
-    char mudid[32]; mask_udid(udid, mudid, sizeof mudid);
-    int orig_cfg = -1;
+    snprintf(target_udid, sizeof target_udid, "%s", udid);
+    char mudid[32]; mask_udid(target_udid, mudid, sizeof mudid);
     U.get_configuration(h, &orig_cfg);
     lg("found iPhone %s (orig_cfg=%d qt_cfg=%d qt_if=%d mux_cfg=%d mux_if=%d)",
        mudid, orig_cfg, qt_cfg.cfg_val, qt_cfg.qt_iface, mux_cfg.cfg_val, mux_cfg.mux_iface);
@@ -2068,86 +2132,103 @@ static int run_usb_session(void)
         int pair_if  = (qt_cfg.qt_iface >= 0 && qt_cfg.mux_iface >= 0) ? qt_cfg.mux_iface : mux_cfg.mux_iface;
         uint8_t min_ep = (qt_cfg.qt_iface >= 0 && qt_cfg.mux_iface >= 0) ? qt_cfg.mux_in : mux_cfg.mux_in;
         uint8_t mout_ep = (qt_cfg.qt_iface >= 0 && qt_cfg.mux_iface >= 0) ? qt_cfg.mux_out : mux_cfg.mux_out;
-        if (switch_usb_config(h, pair_cfg) != 0 || claim_if_safe(h, pair_if) != 0) {
+        if (switch_usb_config(h, pair_cfg, det_ifs, &ndet, 16) != 0 ||
+            claim_if_safe(h, pair_if, det_ifs, &ndet, 16) != 0) {
             lg("cannot access usbmux interface (cfg=%d if=%d) - aborting cleanly", pair_cfg, pair_if);
             set_status("ERROR USB_BUSY");
-            want_active = 0;
-            if (orig_cfg > 0) U.set_configuration(h, orig_cfg);
-            U.close(h);
-            return -1;
+            pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
+            goto teardown;
         }
+        if (pair_cfg != orig_cfg) cfg_changed = 1;
+        claimed_mux = pair_if;
         U.clear_halt(h, min_ep); U.clear_halt(h, mout_ep);
         xport_t mxp = { -1, h, min_ep, mout_ep };
-        int prc = ensure_iphone_paired(&mxp, udid);
-        U.release_interface(h, pair_if);
-        if (prc != 0) {
-            /* Restore original USB config so kernel re-binds OEM iPod audio on cancel/failure */
-            if (orig_cfg > 0) U.set_configuration(h, orig_cfg);
-            U.close(h);
-            return -1;
+        int prc = ensure_iphone_paired(&mxp, target_udid);
+        U.release_interface(h, claimed_mux); claimed_mux = -1;
+        if (prc != 0 || !want_active || session_abort || !running) {
+            goto teardown;
         }
     }
 
     /* Step 2: If hidden Valeria FF:2A interface is not exposed yet, trigger 0x52 mode=2 once */
-    int switched_mode = 0;
     if (qt_cfg.qt_iface < 0) {
         if (send_apple_mode_switch(h, 2) != 0) {
             set_status("ERROR MODE_SWITCH");
-            want_active = 0;
-            if (orig_cfg > 0) U.set_configuration(h, orig_cfg);
-            U.close(h);
-            return -1;
+            pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
+            goto teardown;
         }
         switched_mode = 1;
-        /* Some iOS builds expose FF:2A in-place or after re-enumeration: poll up to 10s */
+        ndet = 0; /* device re-enumerates after 0x52 */
         U.close(h); h = NULL;
         uint64_t end_ms = mono_ms() + 10000;
-        while (mono_ms() < end_ms && running && !session_abort) {
+        while (mono_ms() < end_ms && running && !session_abort && want_active) {
             usleep(100000);
-            if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg) == 0) {
+            if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg, target_udid) == 0) {
                 if (qt_cfg.qt_iface >= 0) break;
                 U.close(h); h = NULL;
             }
         }
+        if (!want_active || session_abort || !running) {
+            goto teardown;
+        }
         if (!h || qt_cfg.qt_iface < 0) {
             lg("iPhone %s did not expose Valeria FF:2A after mode switch", mudid);
             set_status("ERROR NO_VALERIA");
-            want_active = 0;
-            if (h) { send_apple_mode_switch(h, 0); U.close(h); }
-            return -1;
+            pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
+            goto teardown;
         }
     }
 
     /* Step 3: Select Valeria config, claim FF:2A (+ FF:FE if present), stream CMIO */
-    if (switch_usb_config(h, qt_cfg.cfg_val) != 0) {
-        if (switched_mode) send_apple_mode_switch(h, 0);
+    if (switch_usb_config(h, qt_cfg.cfg_val, det_ifs, &ndet, 16) != 0) {
         set_status("ERROR USB_BUSY");
-        want_active = 0;
-        U.close(h);
-        return -1;
+        pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
+        goto teardown;
     }
-    if (claim_if_safe(h, qt_cfg.qt_iface) != 0) {
+    if (qt_cfg.cfg_val != orig_cfg) cfg_changed = 1;
+    if (claim_if_safe(h, qt_cfg.qt_iface, det_ifs, &ndet, 16) != 0) {
         lg("cannot claim Valeria interface %d", qt_cfg.qt_iface);
-        if (switched_mode) send_apple_mode_switch(h, 0);
         set_status("ERROR USB_BUSY");
-        want_active = 0;
-        U.close(h);
-        return -1;
+        pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
+        goto teardown;
     }
-    int claimed_mux = (qt_cfg.mux_iface >= 0 && claim_if_safe(h, qt_cfg.mux_iface) == 0);
+    claimed_qt = qt_cfg.qt_iface;
+    if (qt_cfg.mux_iface >= 0 && claim_if_safe(h, qt_cfg.mux_iface, det_ifs, &ndet, 16) == 0) {
+        claimed_mux = qt_cfg.mux_iface;
+    }
     U.clear_halt(h, qt_cfg.qt_in);
     U.clear_halt(h, qt_cfg.qt_out);
 
     lg("Valeria streaming started on cfg=%d if=%d ep_in=0x%02x ep_out=0x%02x",
        qt_cfg.cfg_val, qt_cfg.qt_iface, qt_cfg.qt_in, qt_cfg.qt_out);
     xport_t qxp = { -1, h, qt_cfg.qt_in, qt_cfg.qt_out };
-    int rc = run_cmio_loop(&qxp);
+    rc = run_cmio_loop(&qxp, 1);
 
-    if (claimed_mux) U.release_interface(h, qt_cfg.mux_iface);
-    U.release_interface(h, qt_cfg.qt_iface);
-    /* Always hand iPhone cleanly back to stock mode (wIndex=0) on stop, exit, or SIGTERM */
-    if (switched_mode || !want_active || !running) send_apple_mode_switch(h, 0);
-    U.close(h);
+teardown:
+    if (h) {
+        if (claimed_mux >= 0) { U.release_interface(h, claimed_mux); claimed_mux = -1; }
+        if (claimed_qt >= 0) { U.release_interface(h, claimed_qt); claimed_qt = -1; }
+    }
+    /* Bounded mode-0 rollback on cancel/timeout/exit whenever we triggered 0x52 */
+    if (switched_mode || (h && (!want_active || !running))) {
+        if (!h && switched_mode && target_udid[0]) {
+            uint64_t rb_end = mono_ms() + 1500;
+            while (!h && mono_ms() < rb_end) {
+                if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg, target_udid) == 0) break;
+                usleep(100000);
+            }
+        }
+        if (h) {
+            send_apple_mode_switch(h, 0);
+            U.close(h);
+            h = NULL;
+        }
+    } else if (h) {
+        if (cfg_changed && orig_cfg > 0) U.set_configuration(h, orig_cfg);
+        reattach_ifaces(h, det_ifs, ndet);
+        U.close(h);
+        h = NULL;
+    }
     if (want_active && running) set_status("IDLE");
     return rc;
 }
@@ -2207,6 +2288,7 @@ int main(int argc, char **argv)
     pthread_t th;
     if (host_app) {
         shown = 0;
+        vwr_hidden = 1;
         if (pthread_create(&th, NULL, xwin_thread, NULL) == 0) pthread_detach(th);
     }
     if (ctrl_fifo) {
@@ -2232,7 +2314,7 @@ int main(int argc, char **argv)
             int qfd = tcp_connect_host(tcp_qt);
             if (qfd < 0) { lg("TCP qt connect failed"); return 1; }
             xport_t qxp = { qfd, NULL, 0, 0 };
-            int rc = run_cmio_loop(&qxp);
+            int rc = run_cmio_loop(&qxp, 0);
             close(qfd);
             /* Let video sink drain remaining queued AU in test mode */
             for (int i = 0; i < 30 && !vwr_is_idle(); i++) usleep(20000);
@@ -2248,11 +2330,14 @@ int main(int argc, char **argv)
     }
 
     while (running) {
-        if (!want_active) {
+        pthread_mutex_lock(&ctrl_lock);
+        int go = want_active;
+        if (go) session_abort = 0;
+        pthread_mutex_unlock(&ctrl_lock);
+        if (!go) {
             usleep(200000);
             continue;
         }
-        session_abort = 0;
         run_usb_session();
         if (once) break;
         if (want_active && running) usleep(1000000);

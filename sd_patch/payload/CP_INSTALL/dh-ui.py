@@ -469,7 +469,8 @@ state = {
 }
 
 _navi_lock = threading.Lock()
-navi_state = {'paused_pid': 0, 'disabled': False}
+NAVI_PAUSE_FILE = '/tmp/dh-navi-paused'
+navi_state = {'paused_pid': 0, 'disabled': False, 'last': 0.0, 'hold': 0.0}
 
 def find_verified_pid(proc_name):
     try:
@@ -488,14 +489,33 @@ def find_verified_pid(proc_name):
         pass
     return 0
 
-def _navi_pause_disabled():
-    return os.path.exists('/rw_data/aahu/disable-navi-pause') or os.path.exists('/navi/AA_INSTALL/disable-navi-pause')
+def _navi_pause_enabled():
+    # Strictly OPT-IN until bench-proven against AppCamera D-Bus path!
+    if os.path.exists('/rw_data/aahu/disable-navi-pause') or os.path.exists('/navi/AA_INSTALL/disable-navi-pause'):
+        return False
+    return os.path.exists('/rw_data/aahu/enable-navi-pause')
 
-def _renice_pid_safe(pid, nice_val):
+def _forced_res():
+    if os.path.exists('/navi/AA_INSTALL/force-480p') or os.path.exists('/rw_data/aahu/force-480p'):
+        return '480'
+    if os.path.exists('/navi/AA_INSTALL/force-720p') or os.path.exists('/rw_data/aahu/force-720p'):
+        return '720'
+    return ''
+
+def _write_navi_paused_file(navi_pid):
+    tmp = NAVI_PAUSE_FILE + '.tmp'
     try:
-        p = subprocess.Popen(['renice', '-n', str(nice_val), '-p', str(pid)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
-        p.communicate()
+        f = open(tmp, 'w')
+        f.write('%d %d\n' % (navi_pid, os.getpid()))
+        f.close()
+        os.rename(tmp, NAVI_PAUSE_FILE)
+    except Exception:
+        pass
+
+def _unlink_navi_paused_file():
+    try:
+        if os.path.exists(NAVI_PAUSE_FILE):
+            os.unlink(NAVI_PAUSE_FILE)
     except Exception:
         pass
 
@@ -505,44 +525,64 @@ def resume_appnavi(reason):
     with _navi_lock:
         ppid = navi_state['paused_pid']
         navi_state['paused_pid'] = 0
-    cur_pid = find_verified_pid('AppNavi')
-    for target in set([ppid, cur_pid]):
-        if target > 0 and (ppid > 0 or target == ppid):
-            try:
-                os.kill(target, signal.SIGCONT)
-            except Exception:
-                pass
-            _renice_pid_safe(target, 0)
+        navi_state['hold'] = time.time() + 5.0
     if ppid > 0:
+        try:
+            os.kill(ppid, signal.SIGCONT)
+        except Exception:
+            pass
+        _unlink_navi_paused_file()
         log('AppNavi resumed (SIGCONT pid=%d, reason=%s)' % (ppid, reason))
 
 def pause_appnavi():
-    if MODE != 'aa' or _navi_pause_disabled():
+    if MODE != 'aa' or (not _navi_pause_enabled()):
         return
+    now = time.time()
+    with _navi_lock:
+        if navi_state['disabled'] or now < navi_state['hold']:
+            return
+        if 0.0 <= now - navi_state['last'] < 2.0:
+            return
+        navi_state['last'] = now
     pid = find_verified_pid('AppNavi')
     if pid <= 0:
         return
     with _navi_lock:
+        if navi_state['disabled'] or time.time() < navi_state['hold']:
+            return
         prev = navi_state['paused_pid']
         if prev == pid:
             return
         if prev > 0 and prev != pid:
-            # UIStateManagerDaemon respawned AppNavi while paused -> disable SIGSTOP for this boot, renice only!
             navi_state['disabled'] = True
             navi_state['paused_pid'] = 0
-            log('AppNavi respawned (%d -> %d); disabling SIGSTOP for this boot, applying renice +19 only' % (prev, pid))
-            _renice_pid_safe(pid, 19)
-            return
-        if navi_state['disabled']:
-            _renice_pid_safe(pid, 19)
+            _unlink_navi_paused_file()
+            log('AppNavi respawned (%d -> %d); disabling opt-in SIGSTOP for this boot' % (prev, pid))
             return
         try:
-            _renice_pid_safe(pid, 19)
             os.kill(pid, signal.SIGSTOP)
-            navi_state['paused_pid'] = pid
-            log('AppNavi paused (SIGSTOP pid=%d) for 720p/audio CPU headroom' % pid)
         except Exception:
             log('AppNavi SIGSTOP failed for pid=%d: %s' % (pid, sys.exc_info()[1]))
+            return
+        # Never leave AppNavi frozen while holding an open ALSA PCM substream!
+        held_pcm = False
+        for lpath in glob.glob('/proc/%d/fd/*' % pid):
+            try:
+                if '/dev/snd/pcm' in os.readlink(lpath):
+                    held_pcm = True
+                    break
+            except Exception:
+                continue
+        if held_pcm:
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except Exception:
+                pass
+            log('AppNavi holds /dev/snd/pcm; aborted SIGSTOP for pid=%d' % pid)
+            return
+        _write_navi_paused_file(pid)
+        navi_state['paused_pid'] = pid
+        log('AppNavi paused (opt-in SIGSTOP pid=%d)' % pid)
 
 # Nonblocking self-pipe wakes touch_loop in <1ms on AppCamera/visibility changes (eliminates 100ms grab lag!)
 _wake_r, _wake_w = -1, -1
@@ -565,16 +605,10 @@ def set_ui_shown(val):
     val = bool(val)
     if state['ui_shown'] != val:
         state['ui_shown'] = val
-        if not val:
-            resume_appnavi('ui_hidden')
         wake_touch()
 
 def _on_sig(signum, frame):
     state['running'] = False
-    try:
-        resume_appnavi('signal %d' % signum)
-    except Exception:
-        pass
     wake_touch()
 
 signal.signal(signal.SIGTERM, _on_sig)
@@ -952,10 +986,9 @@ def touch_loop():
     st_rx, st_ry = init_x, init_y
     st_down = False
     press_in_btn = False
-    press_in_nvol = False
-    nvol_press_pt = None
-    press_in_res = False
-    res_press_pt = None
+    pill_owner = None      # None, 'res', 'nvol', or 'cancelled'
+    pill_slot = None
+    pill_pt = None
     dis_held_keys = set()
     last_drag_ts = 0.0
     pend_move = None       # list of (slot_id, px, py) waiting for 8ms coalesced deadline
@@ -1002,6 +1035,13 @@ def touch_loop():
         return (MODE == 'aa') and state['res_visible'] and (RES_X <= px < (RES_X + RES_W)) and (RES_Y <= py < (RES_Y + RES_H))
 
     def handle_res_tap(px, py):
+        forced = _forced_res()
+        if forced:
+            log('resolution pill tap ignored (forced=%sp)' % forced)
+            if state['aa_res'] != forced:
+                state['aa_res'] = forced
+                state['aa_res_dirty'] = True
+            return
         now_rt = time.time()
         if now_rt - state['last_res_tap_ts'] < 1.5:
             return
@@ -1098,10 +1138,9 @@ def touch_loop():
                     grabbed = set_grab(True)
             elif (not want_grab) and grabbed:
                 pend_move = None
-                press_in_nvol = False
-                nvol_press_pt = None
-                press_in_res = False
-                res_press_pt = None
+                pill_owner = None
+                pill_slot = None
+                pill_pt = None
                 if dis_held_keys:
                     for hk in list(dis_held_keys):
                         writer.send('k %d 0\n' % hk)
@@ -1164,11 +1203,18 @@ def touch_loop():
                                         dis_held_keys.discard(aa_kc)
                                         writer.send('k %d 0\n' % aa_kc)
                                 elif ocode == 37 and oval == 1 and (state['ui_shown'] or state['user_active']):
-                                    resume_appnavi('DIS HOME key')
+                                    state['last_dis_input_ts'] = 0.0
                                     state['deactivate_reason'] = 'DIS HOME key'
                                     state['trigger_deactivate'] = True
+                                    resume_appnavi('DIS HOME key')
+                                elif ocode == 33 and oval == 1 and (state['ui_shown'] or state['user_active']):
+                                    state['last_dis_input_ts'] = 0.0
+                                    state['deactivate_reason'] = 'DIS MAP/NAVI key'
+                                    state['trigger_deactivate'] = True
+                                    resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Any non-AA hard key (MAP/NAVI 33, DISP 27, fascia 59, etc.) wakes AppNavi immediately (<1ms)!
+                                    # Any non-AA hard key clears the 1.8s DIS guard and wakes opt-in AppNavi immediately
+                                    state['last_dis_input_ts'] = 0.0
                                     resume_appnavi('DIS key %d' % ocode)
 
             # CRITICAL (C5): if wake pipe fired (AppCamera/hide), drain & restart loop immediately
@@ -1221,6 +1267,9 @@ def touch_loop():
                             resynced = False
                     if not resynced:
                         slots.clear()
+                        pill_owner = None
+                        pill_slot = None
+                        pill_pt = None
                         if state['ui_shown'] and grabbed and prev_active:
                             unwind_active(prev_active)
                         prev_active = []
@@ -1296,36 +1345,43 @@ def touch_loop():
                         sample_logs += 1
 
                     if state['ui_shown'] and grabbed:
-                        # Intercept taps on the floating [ HD ] / [ 480 ] resolution toggle cleanly
-                        if press_in_res:
-                            if cur_active:
-                                res_press_pt = (cur_active[0][1], cur_active[0][2])
+                        # Single gesture owner for floating [ HD ]/[ 480 ] and AA Navi Volume pills
+                        if pill_owner is not None:
+                            if len(cur_active) == 1 and cur_active[0][0] == pill_slot:
+                                pt = (cur_active[0][1], cur_active[0][2])
+                                if pill_owner == 'res' and (not in_res(pt[0], pt[1])):
+                                    pill_owner = 'cancelled'
+                                    pill_pt = None
+                                elif pill_owner == 'nvol' and (not in_nvol(pt[0], pt[1])):
+                                    pill_owner = 'cancelled'
+                                    pill_pt = None
+                                elif pill_owner in ('res', 'nvol'):
+                                    pill_pt = pt
+                            elif len(cur_active) == 0:
+                                if pill_owner == 'res' and pill_pt and in_res(pill_pt[0], pill_pt[1]):
+                                    handle_res_tap(pill_pt[0], pill_pt[1])
+                                elif pill_owner == 'nvol' and pill_pt and in_nvol(pill_pt[0], pill_pt[1]):
+                                    handle_nvol_tap(pill_pt[0], pill_pt[1])
+                                pill_owner = None
+                                pill_slot = None
+                                pill_pt = None
                             else:
-                                if res_press_pt and in_res(res_press_pt[0], res_press_pt[1]):
-                                    handle_res_tap(res_press_pt[0], res_press_pt[1])
-                                press_in_res = False
-                                res_press_pt = None
+                                pill_owner = 'cancelled'
+                                pill_pt = None
                             continue
-                        if (not prev_active) and len(cur_active) == 1 and in_res(cur_active[0][1], cur_active[0][2]):
-                            press_in_res = True
-                            res_press_pt = (cur_active[0][1], cur_active[0][2])
-                            pend_move = None
-                            continue
-                        # Intercept taps on the floating AA Navi Volume pill cleanly without polluting prev_active
-                        if press_in_nvol:
-                            if cur_active:
-                                nvol_press_pt = (cur_active[0][1], cur_active[0][2])
-                            else:
-                                if nvol_press_pt and in_nvol(nvol_press_pt[0], nvol_press_pt[1]):
-                                    handle_nvol_tap(nvol_press_pt[0], nvol_press_pt[1])
-                                press_in_nvol = False
-                                nvol_press_pt = None
-                            continue
-                        if (not prev_active) and len(cur_active) == 1 and in_nvol(cur_active[0][1], cur_active[0][2]):
-                            press_in_nvol = True
-                            nvol_press_pt = (cur_active[0][1], cur_active[0][2])
-                            pend_move = None
-                            continue
+                        if (not prev_active) and len(cur_active) == 1:
+                            if in_res(cur_active[0][1], cur_active[0][2]):
+                                pill_owner = 'res'
+                                pill_slot = cur_active[0][0]
+                                pill_pt = (cur_active[0][1], cur_active[0][2])
+                                pend_move = None
+                                continue
+                            elif in_nvol(cur_active[0][1], cur_active[0][2]):
+                                pill_owner = 'nvol'
+                                pill_slot = cur_active[0][0]
+                                pill_pt = (cur_active[0][1], cur_active[0][2])
+                                pend_move = None
+                                continue
                         if prev_active and cur_active:
                             prev_ids_n = set(p[0] for p in prev_active)
                             cur_active = [p for p in cur_active if (p[0] in prev_ids_n) or ((not in_nvol(p[1], p[2])) and (not in_res(p[1], p[2])))]
@@ -1727,6 +1783,7 @@ def main():
     last_btn_raise_ts = 0.0
     last_vol_raise_ts = 0.0
     last_vid_resize_ts = 0.0
+    last_active_res_check_ts = 0.0
     prev_real_video = 0
     KNOWN_STOCK_CLASSES = set([
         'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
@@ -1800,8 +1857,7 @@ def main():
             return True
         return False
 
-    def deactivate(reason):
-        resume_appnavi(reason)
+    def deactivate(reason, resume_now=True):
         if user_active or host_mapped or init_mapped or marker_mapped:
             log('deactivate: %s' % reason)
         set_ui_shown(False)
@@ -1814,7 +1870,10 @@ def main():
         state['res_visible'] = False
         if host_mapped: libx.XUnmapWindow(dpy, host_win)
         if marker_mapped: libx.XUnmapWindow(dpy, marker_win)
-        return False, False, set_init(False), False, False, time.time()
+        init_res = set_init(False)
+        if resume_now:
+            resume_appnavi(reason)
+        return False, False, init_res, False, False, time.time()
 
     try:
         while state['running'] and parent_alive():
@@ -1997,10 +2056,10 @@ def main():
             home_up = (top_stock_cls == 'AppHomeMenu')
             prev_real_video = real_video
 
-            # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera),
-            # and remember to auto-return to Android Auto once reversing finishes!
+            # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera):
+            # drop touch grab + unmap ALL overlays + XSync FIRST, THEN resume opt-in AppNavi!
             if camera_up:
-                resume_appnavi('AppCamera active')
+                set_ui_shown(False)
                 camera_resume_at = 0.0
                 if not was_camera_up:
                     recent_sw = (0.0 <= time.time() - last_stock_switch_ts <= 1.5) and (not aa_manual_exit)
@@ -2011,7 +2070,7 @@ def main():
                 if real_video and real_video_viewable:
                     libx.XUnmapWindow(dpy, real_video)
                 if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or res_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
-                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('AppCamera active')
+                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('AppCamera active', resume_now=False)
                     vr_intercept_active = False
                     btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
@@ -2019,6 +2078,7 @@ def main():
                     state['trigger_activate'] = False
                     state['trigger_deactivate'] = False
                     libx.XSync(dpy, 0)
+                resume_appnavi('AppCamera active')
                 time.sleep(0.25)
                 continue
 
@@ -2131,9 +2191,9 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                elif stock_changed and MODE == 'aa' and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
-                    # DIS jog click/back/tilt also reached hidden background stock screen (even AppHomeMenu!):
-                    # keep AA on top (explicit DIS HOME key=37 is handled separately via trigger_deactivate!).
+                elif stock_changed and MODE == 'aa' and (top_stock_cls not in ('AppPhone', 'AppBluetooth')) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
+                    # DIS jog click/back/tilt also reached hidden background stock screen:
+                    # keep AA on top, except ALWAYS yield to AppPhone/AppBluetooth and explicit OEM hard keys!
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
@@ -2226,11 +2286,23 @@ def main():
                 init_pulse_resume_at = 0.0
                 btn_mapped, last_btn_raise_ts = set_btn(True, top_view_win)
 
-            # Floating AA Navi Volume Pill + [ HD ]/[ 480 ] Pill + AppNavi pause + Live Right-Side Volume OSD
+            # Floating AA Navi Volume Pill + [ HD ]/[ 480 ] Pill + opt-in AppNavi pause + Live Right-Side Volume OSD
             if state['ui_shown']:
                 now_v = time.time()
                 if MODE == 'aa' and (not camera_up):
                     pause_appnavi()
+                    if 0.0 <= now_v - last_active_res_check_ts >= 1.0 or now_v < last_active_res_check_ts:
+                        last_active_res_check_ts = now_v
+                        try:
+                            rf_act = open('/tmp/aa-active-res', 'r')
+                            ar_txt = rf_act.read().strip()
+                            rf_act.close()
+                            conf_res = '480' if ar_txt.startswith('480') else ('720' if ar_txt.startswith('720') else '')
+                            if conf_res and conf_res != state['aa_res'] and (now_v - state['last_res_tap_ts'] >= 4.0):
+                                state['aa_res'] = conf_res
+                                state['aa_res_dirty'] = True
+                        except Exception:
+                            pass
                 nvol_mapped, last_nvol_raise_ts = set_nvol(True, top_view_win)
                 res_mapped, last_res_raise_ts = set_res(True, top_view_win)
                 if state['aa_res_dirty']:

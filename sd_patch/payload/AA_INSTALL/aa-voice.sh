@@ -17,4 +17,4 @@ ERR=/tmp/aa-voice-err.log
 if [ -f "$ERR" ] && [ "$(wc -c < "$ERR" 2>/dev/null)" -gt 16384 ]; then
   tail -n 20 "$ERR" > "$ERR.tmp" 2>/dev/null && mv -f "$ERR.tmp" "$ERR" 2>/dev/null
 fi
-exec nice -n -10 aplay -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 --buffer-time=320000 --period-time=40000 - 2>>"$ERR"
+exec aplay -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 --buffer-time=320000 --period-time=40000 - 2>>"$ERR"

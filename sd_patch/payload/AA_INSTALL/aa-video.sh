@@ -52,7 +52,8 @@ if [ "$ACT_RES" = "720p" ] \
     exit 0
   fi
   echo "hwdec_exit rc=$RC dt=$DT" > /tmp/aa-hwdec-failed 2>/dev/null
-  echo "$(date 2>/dev/null) VA-API failed (rc=$RC dt=${DT}s) -> staying in 720p SW ffdec_h264" >> "$VLOG" 2>/dev/null
+  echo "$(date 2>/dev/null) VA-API failed (rc=$RC dt=${DT}s) -> exiting so aahu restarts clean 720p SW from SPS/PPS+IDR" >> "$VLOG" 2>/dev/null
+  exit 1
 fi
 
 echo "$(date 2>/dev/null) running SW ($ACT_RES): ffdec_h264 $DEC_OPT ! xvimagesink (nice=0, force-aspect-ratio=false)" >> "$VLOG" 2>/dev/null

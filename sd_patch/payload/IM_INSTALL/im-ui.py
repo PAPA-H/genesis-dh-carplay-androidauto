@@ -32,6 +32,8 @@ BTN_X, BTN_Y, BTN_W, BTN_H = 160, 22, 148, 48
 EXIT_X, EXIT_Y, EXIT_W, EXIT_H = 1116, 14, 148, 48
 BAN_X, BAN_Y, BAN_W, BAN_H = 260, 290, 760, 120
 
+state_lock = threading.Lock()
+
 state = {
     'running': True,
     'ui_shown': False,
@@ -45,55 +47,6 @@ state = {
     'user_active': False,
     'pending_start': False,
 }
-
-_oem_lock = threading.Lock()
-_oem_ipod = {'paused_pid': 0}
-
-def _allow_ipod():
-    return os.path.exists('/rw_data/imirror/allow-ipod') or os.path.exists('/navi/IM_INSTALL/allow-ipod')
-
-def _find_verified_pid(name):
-    try:
-        for p in os.listdir('/proc'):
-            if not p.isdigit():
-                continue
-            try:
-                argv0 = open('/proc/%s/cmdline' % p, 'r').read().split('\0')[0]
-                if argv0 == name or argv0.endswith('/' + name):
-                    return int(p)
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return 0
-
-def resume_oem_ipod(reason):
-    with _oem_lock:
-        ppid = _oem_ipod['paused_pid']
-        _oem_ipod['paused_pid'] = 0
-    if ppid > 0:
-        cur_pid = _find_verified_pid('AppMediaPlayer')
-        for tgt in set([ppid, cur_pid]):
-            if tgt > 0:
-                try: os.kill(tgt, signal.SIGCONT)
-                except Exception: pass
-        log('AppMediaPlayer resumed (SIGCONT pid=%d, reason=%s)' % (ppid, reason))
-
-def pause_oem_ipod():
-    if _allow_ipod():
-        return
-    pid = _find_verified_pid('AppMediaPlayer')
-    if pid <= 0:
-        return
-    with _oem_lock:
-        if _oem_ipod['paused_pid'] == pid:
-            return
-        try:
-            os.kill(pid, signal.SIGSTOP)
-            _oem_ipod['paused_pid'] = pid
-            log('AppMediaPlayer paused (SIGSTOP pid=%d) to block iPod hijack' % pid)
-        except Exception:
-            log('AppMediaPlayer SIGSTOP failed: %s' % sys.exc_info()[1])
 
 _wake_r, _wake_w = -1, -1
 try:
@@ -117,8 +70,6 @@ def set_ui_shown(val):
 
 def _on_sig(s, f):
     state['running'] = False
-    try: resume_oem_ipod('signal %d' % s)
-    except Exception: pass
     wake_touch()
 
 signal.signal(signal.SIGTERM, _on_sig)
@@ -197,8 +148,9 @@ def read_status():
     except Exception:
         return ''
 
-def send_fifo(line):
-    for _ in range(5):
+def send_fifo(line, retries=5):
+    tries = max(1, retries)
+    for i in range(tries):
         try:
             fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
             try:
@@ -207,7 +159,8 @@ def send_fifo(line):
             finally:
                 os.close(fd)
         except Exception:
-            time.sleep(0.05)
+            if i + 1 < tries:
+                time.sleep(0.05)
     return False
 
 # ---------- X11 bindings (pure ctypes, c_void_p for XFree safety) ----------
@@ -440,11 +393,13 @@ def touch_loop():
                 while koff + 16 <= len(kdata):
                     _, _, kt, kc, kv = EVENT_STRUCT.unpack_from(kdata, koff)
                     koff += 16
-                    if kt == EV_KEY and kv == 1 and kc in (36, 37, 38) and (state['user_active'] or state['pending_start']):
-                        lbl = 'HOME' if kc == 37 else ('BACK' if kc == 36 else 'MENU')
-                        resume_oem_ipod('DIS %s key' % lbl)
-                        state['stop_reason'] = 'DIS %s key' % lbl
-                        state['trigger_stop'] = True
+                    if kt == EV_KEY and kv == 1 and kc in (36, 37, 38):
+                        with state_lock:
+                            if state['user_active'] or state['pending_start']:
+                                lbl = 'HOME' if kc == 37 else ('BACK' if kc == 36 else 'MENU')
+                                state['stop_reason'] = 'DIS %s key' % lbl
+                                state['trigger_stop'] = True
+                                state['trigger_start'] = False
 
             if _wake_r >= 0 and (_wake_r in r):
                 try: os.read(_wake_r, 64)
@@ -498,8 +453,10 @@ def touch_loop():
                         now_t = time.time()
                         if state['ui_shown']:
                             if state['exit_visible'] and in_rect(px, py, EXIT_X, EXIT_Y, EXIT_W, EXIT_H) and in_rect(rx, ry, EXIT_X, EXIT_Y, EXIT_W, EXIT_H):
-                                state['stop_reason'] = '[X Exit] tapped'
-                                state['trigger_stop'] = True
+                                with state_lock:
+                                    state['stop_reason'] = '[X Exit] tapped'
+                                    state['trigger_stop'] = True
+                                    state['trigger_start'] = False
                             else:
                                 # Reveal 3-second [ X Exit ] overlay on any screen tap
                                 state['exit_until'] = now_t + 3.0
@@ -507,7 +464,8 @@ def touch_loop():
                             if now_t - state['last_tap_ts'] >= 0.8:
                                 state['last_tap_ts'] = now_t
                                 log('[iPhone Mirror] button tapped')
-                                state['trigger_start'] = True
+                                with state_lock:
+                                    state['trigger_start'] = True
                     was_down = bool(cur_pt)
     finally:
         if key_fd >= 0:
@@ -646,18 +604,21 @@ def main():
         if ban_mapped: libx.XUnmapWindow(dpy, ban_win)
         return False, False
 
-    def stop_mirror(reason):
-        resume_oem_ipod(reason)
-        if state['user_active'] or state['pending_start'] or host_mapped or marker_mapped:
-            log('stop mirror: %s' % reason)
-        state['user_active'] = False
-        state['pending_start'] = False
+    def stop_mirror(reason, fast_camera=False):
+        with state_lock:
+            was_act = state['user_active'] or state['pending_start']
+            state['user_active'] = False
+            state['pending_start'] = False
         set_ui_shown(False)
-        send_fifo('stop\n')
-        set_active_flag(False)
         if host_mapped: libx.XUnmapWindow(dpy, host_win)
         if marker_mapped: libx.XUnmapWindow(dpy, marker_win)
         em, bm = hide_overlays()
+        if fast_camera:
+            libx.XSync(dpy, 0)
+        if was_act or host_mapped or marker_mapped:
+            log('stop mirror: %s' % reason)
+        send_fifo('stop\n', retries=(1 if fast_camera else 5))
+        set_active_flag(False)
         return False, False, em, bm
 
     try:
@@ -673,7 +634,8 @@ def main():
                 if ev.window == btn_win:
                     if ev.type == 12: draw_btn()
                     elif ev.type == 5 and state['btn_visible']:
-                        state['trigger_start'] = True
+                        with state_lock:
+                            state['trigger_start'] = True
                 elif ev.window == exit_win and ev.type == 12 and exit_mapped:
                     draw_exit()
                 elif ev.window == ban_win and ev.type == 12 and ban_mapped:
@@ -715,6 +677,7 @@ def main():
             cur_stock_classes = {}
             seen_marker = False
             stock_above_marker = False
+            stock_above_marker_clss = set()
             top_view = 0
 
             for w in wins:
@@ -746,67 +709,96 @@ def main():
                     # Only OEM windows with non-empty WM_CLASS count as stock fullscreen (never early classless gst-launch!)
                     cur_stock_full.append(w)
                     cur_stock_classes[w] = (c1 or c2)
-                    if seen_marker: stock_above_marker = True
+                    if seen_marker:
+                        stock_above_marker = True
+                        stock_above_marker_clss.add(c1 or c2)
 
-            # SAFETY-CRITICAL: Immediate AppCamera preemption (never blocked by AA yield wait!)
+            # SAFETY-CRITICAL: Immediate AppCamera preemption (XUnmap + XSync FIRST, zero blocking FIFO wait!)
             if camera_up:
                 pending_start_ts = 0.0
-                state['pending_start'] = False
-                if state['user_active'] and real_video and real_video_viewable:
+                set_ui_shown(False)
+                if real_video and real_video_viewable:
                     libx.XUnmapWindow(dpy, real_video)
-                if state['user_active'] or btn_mapped or host_mapped or exit_mapped or ban_mapped:
-                    host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('AppCamera active')
-                    if btn_mapped: libx.XUnmapWindow(dpy, btn_win); btn_mapped = False
-                    state['btn_visible'] = False
+                if btn_mapped:
+                    libx.XUnmapWindow(dpy, btn_win)
+                    btn_mapped = False
+                state['btn_visible'] = False
+                with state_lock:
                     state['trigger_start'] = False
                     state['trigger_stop'] = False
+                if state['user_active'] or state['pending_start'] or host_mapped or exit_mapped or ban_mapped:
+                    host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('AppCamera active', fast_camera=True)
+                else:
                     libx.XSync(dpy, 0)
                 time.sleep(0.2)
                 continue
 
-            if state['trigger_stop']:
+            with state_lock:
+                do_stop = state['trigger_stop']
+                stop_rsn = state['stop_reason']
                 state['trigger_stop'] = False
+                state['stop_reason'] = ''
+                if do_stop:
+                    state['trigger_start'] = False
+            if do_stop:
                 pending_start_ts = 0.0
-                state['pending_start'] = False
-                host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror(state['stop_reason'] or 'user exit')
+                host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror(stop_rsn or 'user exit')
 
             # Non-blocking activation state machine (keeps 40ms AppCamera detection alive while aahu yields!)
-            if state['trigger_start']:
+            with state_lock:
+                do_start = state['trigger_start']
                 state['trigger_start'] = False
-                if (not state['user_active']) and pending_start_ts <= 0.0:
-                    log('user activated iPhone Mirror -> claiming /tmp/im-active (non-blocking aahu yield)')
-                    set_active_flag(True)
-                    if btn_mapped: libx.XUnmapWindow(dpy, btn_win); btn_mapped = False
-                    state['btn_visible'] = False
-                    pending_start_ts = now
+                if do_start and (not state['user_active']) and pending_start_ts <= 0.0:
                     state['pending_start'] = True
-                    ban_lines = ['iPhone Mirror: Preparing display...', 'Waiting for background service to yield (HOME to cancel)']
-                    libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True
+                    claimed_start = True
+                else:
+                    claimed_start = False
+            if claimed_start:
+                log('user activated iPhone Mirror -> claiming /tmp/im-active (non-blocking aahu yield)')
+                set_active_flag(True)
+                if btn_mapped: libx.XUnmapWindow(dpy, btn_win); btn_mapped = False
+                state['btn_visible'] = False
+                pending_start_ts = now
+                ban_lines = ['iPhone Mirror: Preparing display...', 'Waiting for background service to yield (HOME to cancel)']
+                libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True
 
             if pending_start_ts > 0.0:
                 if not has_proc_named('aahu'):
+                    with state_lock:
+                        if state['trigger_stop'] or (not state['pending_start']) or (not state['running']):
+                            cancelled = True
+                            state['pending_start'] = False
+                            state['trigger_stop'] = False
+                            cancel_rsn = state['stop_reason'] or 'cancelled during yield'
+                            state['stop_reason'] = ''
+                        else:
+                            cancelled = False
+                            state['pending_start'] = False
+                            state['user_active'] = True
                     pending_start_ts = 0.0
-                    state['pending_start'] = False
-                    state['user_active'] = True
-                    activate_grace_until = time.time() + 0.35
-                    bg_stock_wins = set(cur_stock_full)
-                    if cur_stock_full:
-                        libx.XMapWindow(dpy, marker_win)
-                        wc = XWinChanges(); wc.sibling = cur_stock_full[-1]; wc.stack_mode = 0
-                        libx.XConfigureWindow(dpy, marker_win, (1 << 5) | (1 << 6), ctypes.byref(wc))
-                        marker_mapped = True
-                    libx.XMapRaised(dpy, host_win); host_mapped = True
-                    libx.XSync(dpy, 0)
-                    state['exit_until'] = time.time() + 4.0
-                    pause_oem_ipod()
-                    if not send_fifo('start\n'):
-                        log('ERROR: failed to write start to %s -> aborting mirror safely' % FIFO_PATH)
-                        host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('fifo start failed')
+                    if cancelled:
+                        log('mirror start cancelled before FIFO start (%s)' % cancel_rsn)
+                        set_active_flag(False)
+                        if ban_mapped: libx.XUnmapWindow(dpy, ban_win); ban_mapped = False
+                    else:
+                        activate_grace_until = time.time() + 0.35
+                        bg_stock_wins = set(cur_stock_full)
+                        if cur_stock_full:
+                            libx.XMapWindow(dpy, marker_win)
+                            wc = XWinChanges(); wc.sibling = cur_stock_full[-1]; wc.stack_mode = 0
+                            libx.XConfigureWindow(dpy, marker_win, (1 << 5) | (1 << 6), ctypes.byref(wc))
+                            marker_mapped = True
+                        libx.XMapRaised(dpy, host_win); host_mapped = True
+                        libx.XSync(dpy, 0)
+                        state['exit_until'] = time.time() + 4.0
+                        if not send_fifo('start\n'):
+                            log('ERROR: failed to write start to %s -> aborting mirror safely' % FIFO_PATH)
+                            host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('fifo start failed')
                 elif now - pending_start_ts >= 20.0:
                     log('timeout waiting for aahu to yield -> aborting mirror start safely')
                     pending_start_ts = 0.0
-                    state['pending_start'] = False
-                    resume_oem_ipod('aahu yield timeout')
+                    with state_lock:
+                        state['pending_start'] = False
                     set_active_flag(False)
                     if ban_mapped: libx.XUnmapWindow(dpy, ban_win); ban_mapped = False
 
@@ -817,10 +809,12 @@ def main():
                     bg_stock_wins = cur_s
                     st_chg = False
                 if st_chg and (not real_video_viewable):
-                    # Do NOT self-abort if OEM AppMediaPlayer pops up during 0x52 iPod re-enumeration!
+                    # Do NOT self-abort if OEM AppMediaPlayer pops up or re-raises during connect/re-enum!
                     new_wins = cur_s - bg_stock_wins
                     new_clss = set(cur_stock_classes.get(xw, '') for xw in new_wins)
-                    if new_wins and new_clss.issubset(set(['AppMediaPlayer'])):
+                    is_media_new = bool(new_wins and new_clss.issubset(set(['AppMediaPlayer'])))
+                    is_media_raise = bool((not new_wins) and stock_above_marker and stock_above_marker_clss == set(['AppMediaPlayer']))
+                    if is_media_new or is_media_raise:
                         log('absorbed OEM AppMediaPlayer iPod popup during connect/re-enum')
                         bg_stock_wins = cur_s
                         if cur_stock_full:
@@ -897,7 +891,8 @@ def main():
                                 now_x = time.time()
                                 if now_x - state['last_tap_ts'] >= 0.8:
                                     state['last_tap_ts'] = now_x
-                                    state['trigger_start'] = True
+                                    with state_lock:
+                                        state['trigger_start'] = True
                                     ext = True
                         elif ev.window == exit_win and ev.type == 12 and exit_mapped: draw_exit()
                         elif ev.window == ban_win and ev.type == 12 and ban_mapped: draw_ban()
@@ -908,9 +903,8 @@ def main():
                 time.sleep(0.15)
     finally:
         state['running'] = False
-        resume_oem_ipod('finally exit')
         set_ui_shown(False)
-        send_fifo('stop\n')
+        send_fifo('stop\n', retries=2)
         set_active_flag(False)
         for w in (btn_win, exit_win, ban_win, host_win, marker_win):
             try: libx.XUnmapWindow(dpy, w)

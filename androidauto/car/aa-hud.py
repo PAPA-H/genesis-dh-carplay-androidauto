@@ -528,6 +528,38 @@ class HudTransmitter(object):
             self.send_cantp_049b(0xF0, '\x00\x00')
             self.send_cantp_049b(0xF4, '\x00\x00')
 
+def reset_dist_state(st):
+    st['init_m'] = 0
+    st['last_m'] = -1
+    st['prev_m'] = -1
+    st['pending_base'] = -1
+    st['pending_m'] = -1
+    st['pending_cnt'] = 0
+
+def update_dist_baseline(st, meters):
+    # Preserve pre-jump reference through confirmation so BOTH 1-sample dips
+    # (4600->4500->1100->4400->4350) AND real new-turn resets (200->20->1000->990->500) work!
+    if st['init_m'] <= 0:
+        st['init_m'] = meters
+        st['pending_cnt'] = 0
+    elif st['pending_cnt'] >= 1:
+        thr = st['pending_base'] + max(120, int(st['pending_base'] * 0.5))
+        if meters > thr and meters <= st['pending_m'] + max(250, int(st['pending_m'] * 0.35)):
+            st['init_m'] = max(st['pending_m'], meters)
+        st['pending_cnt'] = 0
+    elif st['last_m'] >= 0:
+        ref = max(st['last_m'], st['prev_m']) if st['prev_m'] >= 0 else st['last_m']
+        if meters > ref + max(120, int(ref * 0.5)):
+            st['pending_base'] = ref
+            st['pending_m'] = meters
+            st['pending_cnt'] = 1
+    pct = 0 if meters <= 0 else (int(100 * meters / st['init_m']) if st['init_m'] > 0 else 100)
+    if pct > 100: pct = 100
+    if pct < 0: pct = 0
+    st['prev_m'] = st['last_m']
+    st['last_m'] = meters
+    return pct
+
 def main():
     try:
         os.nice(5)
@@ -540,10 +572,8 @@ def main():
     stopped_ts = 0.0
     cur_mtype = 36
     cur_road = u''
-    init_meters = 0
-    last_meters = -1
-    pending_jump_m = -1
-    pending_jump_cnt = 0
+    dist_st = {}
+    reset_dist_state(dist_st)
     last_event_ts = 0.0
 
     stdin_fd = sys.stdin.fileno()
@@ -564,8 +594,7 @@ def main():
                 have_turn = False
                 cur_mtype = 36
                 cur_road = u''
-                init_meters = 0
-                last_meters = -1
+                reset_dist_state(dist_st)
                 last_event_ts = 0.0
             if stdin_fd not in r:
                 continue
@@ -591,10 +620,7 @@ def main():
                         stopped_ts = 0.0
                         cur_mtype = 36
                         cur_road = u''
-                        init_meters = 0
-                        last_meters = -1
-                        pending_jump_m = -1
-                        pending_jump_cnt = 0
+                        reset_dist_state(dist_st)
                         last_event_ts = 0.0
                         continue
 
@@ -610,10 +636,7 @@ def main():
                             stopped_ts = now
                             cur_mtype = 36
                             cur_road = u''
-                            init_meters = 0
-                            last_meters = -1
-                            pending_jump_m = -1
-                            pending_jump_cnt = 0
+                            reset_dist_state(dist_st)
                         else:
                             if st == 3:
                                 # Rerouting: clear stale maneuver & distance until fresh turn arrives
@@ -622,10 +645,7 @@ def main():
                                 have_turn = False
                                 cur_mtype = 36
                                 cur_road = u''
-                                init_meters = 0
-                                last_meters = -1
-                                pending_jump_m = -1
-                                pending_jump_cnt = 0
+                                reset_dist_state(dist_st)
                             last_event_ts = now
 
                     elif cmd == 'mturn' and len(parts) >= 7:
@@ -644,10 +664,7 @@ def main():
                         # made the HUD countdown bar jump back to 100% continuously.
                         if (not have_turn) or (mtype != cur_mtype):
                             cur_mtype = mtype
-                            init_meters = 0
-                            last_meters = -1
-                            pending_jump_m = -1
-                            pending_jump_cnt = 0
+                            reset_dist_state(dist_st)
                             log('mturn type=%d road_len=%d' % (mtype, len(road)))
                         cur_road = road
                         have_turn = True
@@ -659,24 +676,7 @@ def main():
                         meters = int(parts[1])
                         if meters < 0 or meters >= 0x80000000:
                             meters = 0
-                        # Require 2 consecutive distance jumps (+120m/+50%) before resetting init_meters
-                        # so 1-sample TMAP waypoint dips (e.g. 4600->1100->4400m) never snap bar to 100%!
-                        if init_meters <= 0:
-                            init_meters = meters
-                            pending_jump_cnt = 0
-                        elif last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5)):
-                            if pending_jump_cnt >= 1 and abs(meters - pending_jump_m) <= max(250, int(meters * 0.35)):
-                                init_meters = meters
-                                pending_jump_cnt = 0
-                            else:
-                                pending_jump_m = meters
-                                pending_jump_cnt = 1
-                        else:
-                            pending_jump_cnt = 0
-                        pct = 0 if meters <= 0 else (int(100 * meters / init_meters) if init_meters > 0 else 100)
-                        if pct > 100: pct = 100
-                        if pct < 0: pct = 0
-                        last_meters = meters
+                        pct = update_dist_baseline(dist_st, meters)
                         last_event_ts = now
                         pending_tx = (cur_mtype, meters, pct, cur_road)
 
@@ -691,10 +691,7 @@ def main():
                         mtype = legacy_to_mtype(ev, side)
                         if (not have_turn) or (mtype != cur_mtype):
                             cur_mtype = mtype
-                            init_meters = 0
-                            last_meters = -1
-                            pending_jump_m = -1
-                            pending_jump_cnt = 0
+                            reset_dist_state(dist_st)
                             log('lturn ev=%d side=%d -> mtype=%d road_len=%d' % (ev, side, mtype, len(road)))
                         cur_road = road
                         have_turn = True
@@ -706,22 +703,7 @@ def main():
                         meters = int(parts[1])
                         if meters < 0 or meters >= 0x80000000:
                             meters = 0
-                        if init_meters <= 0:
-                            init_meters = meters
-                            pending_jump_cnt = 0
-                        elif last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5)):
-                            if pending_jump_cnt >= 1 and abs(meters - pending_jump_m) <= max(250, int(meters * 0.35)):
-                                init_meters = meters
-                                pending_jump_cnt = 0
-                            else:
-                                pending_jump_m = meters
-                                pending_jump_cnt = 1
-                        else:
-                            pending_jump_cnt = 0
-                        pct = 0 if meters <= 0 else (int(100 * meters / init_meters) if init_meters > 0 else 100)
-                        if pct > 100: pct = 100
-                        if pct < 0: pct = 0
-                        last_meters = meters
+                        pct = update_dist_baseline(dist_st, meters)
                         last_event_ts = now
                         pending_tx = (cur_mtype, meters, pct, cur_road)
                 except Exception:

@@ -54,101 +54,85 @@ has_iphone() {
   done
   return 1
 }
+same_alive() {
+  _tok="$1"
+  _p=${_tok%%:*}; _st=${_tok#*:}
+  [ -n "$_p" ] && [ -r "/proc/$_p/stat" ] || return 1
+  if [ -n "$_st" ] && [ "$_st" != "$_p" ]; then
+    _cur=$(awk 'BEGIN{f=ARGV[1]; if((getline l < f)>0){i=0; pos=1; rem=l; while((k=index(rem,") "))>0){i=pos+k-1; pos=i+2; rem=substr(l,pos)} if(i>0){split(rem,a," "); print a[20]}} close(f); ARGC=1}' "/proc/$_p/stat" 2>/dev/null)
+    [ "$_cur" = "$_st" ] || return 1
+  fi
+  kill -0 "$_p" 2>/dev/null
+}
+sig_if_same() {
+  same_alive "$1" && kill -"$2" "${1%%:*}" 2>/dev/null
+}
 kill_tree() {
   ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
+  # BEGIN getline/close prevents Wheezy mawk abort on vanished /proc/<pid>/stat;
+  # pid:starttime (field 22) prevents delayed SIGKILL from hitting a reused PID.
   ALL=$(awk -v root="$ROOT_PID" '
-    {
-      i = index($0, ") ")
-      if (i > 0) {
-        p = $1 + 0
-        s = substr($0, i + 2)
-        split(s, a, " ")
-        pp[p] = a[2] + 0
+    BEGIN {
+      for (idx = 1; idx < ARGC; idx++) {
+        f = ARGV[idx]
+        if ((getline line < f) > 0) {
+          i = 0; pos = 1; rem = line
+          while ((k = index(rem, ") ")) > 0) {
+            i = pos + k - 1; pos = i + 2; rem = substr(line, pos)
+          }
+          if (i > 0) {
+            sp = index(line, " ")
+            if (sp > 1) {
+              p = substr(line, 1, sp - 1) + 0
+              split(rem, a, " ")
+              pp[p] = a[2] + 0
+              st[p] = a[20]
+            }
+          }
+        }
+        close(f)
       }
-    }
-    END {
-      out = root; q[1] = root; qh = 1; qt = 1
+      ARGC = 1
+      out = ""
+      if (root in st) out = root ":" st[root]
+      q[1] = root; qh = 1; qt = 1
       while (qh <= qt) {
         cur = q[qh++]
         for (p in pp) {
           if (pp[p] == cur && !(p in seen)) {
             seen[p] = 1
             q[++qt] = p
-            out = p " " out
+            tok = p ":" st[p]
+            out = (out == "" ? tok : tok " " out)
           }
         }
       }
       print out
     }
   ' /proc/[0-9]*/stat 2>/dev/null)
-  [ -n "$ALL" ] || ALL="$ROOT_PID"
-  for p in $ALL; do kill "$p" 2>/dev/null; done
+  [ -n "$ALL" ] || ALL="$ROOT_PID:"
+  for tok in $ALL; do sig_if_same "$tok" TERM; done
   w=0
   while [ $w -lt 4 ]; do
     alive=0
-    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    for tok in $ALL; do same_alive "$tok" && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
-  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
-  for mp in $(pidof AppMediaPlayer 2>/dev/null); do kill -CONT "$mp" 2>/dev/null; done
+  for tok in $ALL; do sig_if_same "$tok" KILL; done
   rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
 }
-allow_ipod() { [ -e "$D/allow-ipod" ] || [ -e /navi/IM_INSTALL/allow-ipod ]; }
 UDEV_RULE=/dev/.udev/rules.d/10-dh-imirror-noipod.rules
-install_noipod_rule() {
-  allow_ipod && return 0
-  [ -d /dev/.udev ] || return 0
-  mkdir -p /dev/.udev/rules.d 2>/dev/null || return 0
-  cat > "$UDEV_RULE.tmp" <<'EOF'
-# Temporary RAM-only rule: prevent OEM iPod/HID/audio drivers from hijacking iPhone while imirror is active
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="129*|12a*", OPTIONS+="ignore_device"
-ACTION=="add", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="129*|12a*", OPTIONS+="ignore_device"
-EOF
-  mv -f "$UDEV_RULE.tmp" "$UDEV_RULE" 2>/dev/null || rm -f "$UDEV_RULE.tmp"
-  command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
-}
-remove_noipod_rule() {
+cleanup_stale_noipod_rule() {
   if [ -f "$UDEV_RULE" ]; then
     rm -f "$UDEV_RULE" 2>/dev/null
     command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
   fi
 }
-unbind_apple_ipod_drivers() {
-  allow_ipod && return 0
-  for vf in /sys/bus/usb/devices/*/idVendor; do
-    [ -r "$vf" ] || continue
-    v=""
-    read v < "$vf" 2>/dev/null || continue
-    [ "$v" = "05ac" ] || continue
-    devdir=$(dirname "$vf")
-    devname=$(basename "$devdir")
-    p=""
-    read p < "$devdir/idProduct" 2>/dev/null || continue
-    case "$p" in
-      129[0-9a-fA-F]|12a[0-9a-fA-F])
-        for ifd in "$devdir"/"$devname":*; do
-          [ -L "$ifd/driver" ] || continue
-          drv=$(basename "$(readlink "$ifd/driver" 2>/dev/null)" 2>/dev/null)
-          case "$drv" in
-            usbhid|snd-usb-audio|ipheth)
-              ifname=$(basename "$ifd")
-              if [ -w "$ifd/driver/unbind" ]; then
-                echo "$ifname" > "$ifd/driver/unbind" 2>/dev/null && \
-                  echo "$(date) start-im: unbound OEM iPod driver $drv from $ifname" >> "$LOG"
-              fi
-              ;;
-          esac
-        done
-        ;;
-    esac
-  done
-}
 cleanup() {
   [ -n "$IPID" ] && kill_tree "$IPID"
-  for mp in $(pidof AppMediaPlayer 2>/dev/null); do kill -CONT "$mp" 2>/dev/null; done
-  off && remove_noipod_rule
+  cleanup_stale_noipod_rule
   rm -f "$PIDF" /tmp/im-active 2>/dev/null
 }
 trap 'exit 0' INT TERM
@@ -172,7 +156,7 @@ if [ -z "${IMIRROR_SELF_UPDATED:-}" ] && [ -f /navi/IM_INSTALL/MD5SUMS ] && [ -f
   fi
 fi
 echo "$(date) start-im: ready (passive until direct iPhone 05ac + user tap; yields to CarLinkit/AA)" >> "$LOG"
-install_noipod_rule
+cleanup_stale_noipod_rule
 
 fails=0
 while ! off; do
@@ -181,7 +165,6 @@ while ! off; do
     continue
   fi
   rotate_live
-  unbind_apple_ipod_drivers
   echo "$(date) start-im: iPhone detected (05ac), launching standby mirror UI" >> "$LOG"
   t0=$(mono_sec)
   "$D/run-imirror.sh" &
@@ -221,5 +204,5 @@ while ! off; do
   if [ $fails -ge 10 ]; then echo "$(date) start-im: imirror keeps exiting, stopped" >> "$LOG"; exit 1; fi
   sleep 3
 done
-remove_noipod_rule
+cleanup_stale_noipod_rule
 echo "$(date) start-im: switched off" >> "$LOG"
