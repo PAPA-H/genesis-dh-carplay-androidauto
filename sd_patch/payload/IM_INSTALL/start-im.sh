@@ -57,32 +57,98 @@ has_iphone() {
 kill_tree() {
   ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
-  ALL="$ROOT_PID"; QUEUE="$ROOT_PID"
-  while [ -n "$QUEUE" ]; do
-    NEXT=""
-    for pp in $QUEUE; do
-      for st in /proc/[0-9]*/stat; do
-        [ -r "$st" ] || continue
-        cpid=${st#/proc/}; cpid=${cpid%/stat}
-        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
-        if [ "$par" = "$pp" ]; then ALL="$cpid $ALL"; NEXT="$NEXT $cpid"; fi
-      done
-    done
-    QUEUE="$NEXT"
-  done
+  ALL=$(awk -v root="$ROOT_PID" '
+    {
+      i = index($0, ") ")
+      if (i > 0) {
+        p = $1 + 0
+        s = substr($0, i + 2)
+        split(s, a, " ")
+        pp[p] = a[2] + 0
+      }
+    }
+    END {
+      out = root; q[1] = root; qh = 1; qt = 1
+      while (qh <= qt) {
+        cur = q[qh++]
+        for (p in pp) {
+          if (pp[p] == cur && !(p in seen)) {
+            seen[p] = 1
+            q[++qt] = p
+            out = p " " out
+          }
+        }
+      }
+      print out
+    }
+  ' /proc/[0-9]*/stat 2>/dev/null)
+  [ -n "$ALL" ] || ALL="$ROOT_PID"
   for p in $ALL; do kill "$p" 2>/dev/null; done
   w=0
-  while [ $w -lt 5 ]; do
+  while [ $w -lt 4 ]; do
     alive=0
     for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
   for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+  for mp in $(pidof AppMediaPlayer 2>/dev/null); do kill -CONT "$mp" 2>/dev/null; done
   rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
+}
+allow_ipod() { [ -e "$D/allow-ipod" ] || [ -e /navi/IM_INSTALL/allow-ipod ]; }
+UDEV_RULE=/dev/.udev/rules.d/10-dh-imirror-noipod.rules
+install_noipod_rule() {
+  allow_ipod && return 0
+  [ -d /dev/.udev ] || return 0
+  mkdir -p /dev/.udev/rules.d 2>/dev/null || return 0
+  cat > "$UDEV_RULE.tmp" <<'EOF'
+# Temporary RAM-only rule: prevent OEM iPod/HID/audio drivers from hijacking iPhone while imirror is active
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="129*|12a*", OPTIONS+="ignore_device"
+ACTION=="add", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="129*|12a*", OPTIONS+="ignore_device"
+EOF
+  mv -f "$UDEV_RULE.tmp" "$UDEV_RULE" 2>/dev/null || rm -f "$UDEV_RULE.tmp"
+  command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+}
+remove_noipod_rule() {
+  if [ -f "$UDEV_RULE" ]; then
+    rm -f "$UDEV_RULE" 2>/dev/null
+    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+  fi
+}
+unbind_apple_ipod_drivers() {
+  allow_ipod && return 0
+  for vf in /sys/bus/usb/devices/*/idVendor; do
+    [ -r "$vf" ] || continue
+    v=""
+    read v < "$vf" 2>/dev/null || continue
+    [ "$v" = "05ac" ] || continue
+    devdir=$(dirname "$vf")
+    devname=$(basename "$devdir")
+    p=""
+    read p < "$devdir/idProduct" 2>/dev/null || continue
+    case "$p" in
+      129[0-9a-fA-F]|12a[0-9a-fA-F])
+        for ifd in "$devdir"/"$devname":*; do
+          [ -L "$ifd/driver" ] || continue
+          drv=$(basename "$(readlink "$ifd/driver" 2>/dev/null)" 2>/dev/null)
+          case "$drv" in
+            usbhid|snd-usb-audio|ipheth)
+              ifname=$(basename "$ifd")
+              if [ -w "$ifd/driver/unbind" ]; then
+                echo "$ifname" > "$ifd/driver/unbind" 2>/dev/null && \
+                  echo "$(date) start-im: unbound OEM iPod driver $drv from $ifname" >> "$LOG"
+              fi
+              ;;
+          esac
+        done
+        ;;
+    esac
+  done
 }
 cleanup() {
   [ -n "$IPID" ] && kill_tree "$IPID"
+  for mp in $(pidof AppMediaPlayer 2>/dev/null); do kill -CONT "$mp" 2>/dev/null; done
+  off && remove_noipod_rule
   rm -f "$PIDF" /tmp/im-active 2>/dev/null
 }
 trap 'exit 0' INT TERM
@@ -106,6 +172,7 @@ if [ -z "${IMIRROR_SELF_UPDATED:-}" ] && [ -f /navi/IM_INSTALL/MD5SUMS ] && [ -f
   fi
 fi
 echo "$(date) start-im: ready (passive until direct iPhone 05ac + user tap; yields to CarLinkit/AA)" >> "$LOG"
+install_noipod_rule
 
 fails=0
 while ! off; do
@@ -114,6 +181,7 @@ while ! off; do
     continue
   fi
   rotate_live
+  unbind_apple_ipod_drivers
   echo "$(date) start-im: iPhone detected (05ac), launching standby mirror UI" >> "$LOG"
   t0=$(mono_sec)
   "$D/run-imirror.sh" &
@@ -153,4 +221,5 @@ while ! off; do
   if [ $fails -ge 10 ]; then echo "$(date) start-im: imirror keeps exiting, stopped" >> "$LOG"; exit 1; fi
   sleep 3
 done
+remove_noipod_rule
 echo "$(date) start-im: switched off" >> "$LOG"

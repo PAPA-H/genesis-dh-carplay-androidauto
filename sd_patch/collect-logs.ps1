@@ -101,7 +101,8 @@ $candidates = @(
     "dh-hwinfo.log",
     "diag-logs.txt",
     "AA_INSTALL\VERSION",
-    "CP_INSTALL\VERSION"
+    "CP_INSTALL\VERSION",
+    "IM_INSTALL\VERSION"
 )
 
 $copied = 0

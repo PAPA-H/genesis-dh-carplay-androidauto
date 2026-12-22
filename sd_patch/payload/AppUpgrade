@@ -31,31 +31,40 @@ log_raw() {
   printf '%s\n' "$1" >> /rw_data/cp-appupgrade.log 2>/dev/null
 }
 
-# Kill a process and all its descendants by walking /proc/*/stat (no pkill dependency)
+# Kill a process and all its descendants in a single awk /proc/*/stat pass
 kill_tree() {
   ROOT_PID="$1"
   [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
-  ALL="$ROOT_PID"
-  QUEUE="$ROOT_PID"
-  while [ -n "$QUEUE" ]; do
-    NEXT=""
-    for pp in $QUEUE; do
-      for st in /proc/[0-9]*/stat; do
-        [ -r "$st" ] || continue
-        cpid=${st#/proc/}; cpid=${cpid%/stat}
-        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
-        if [ "$par" = "$pp" ]; then
-          ALL="$cpid $ALL"
-          NEXT="$NEXT $cpid"
-        fi
-      done
-    done
-    QUEUE="$NEXT"
-  done
+  ALL=$(awk -v root="$ROOT_PID" '
+    {
+      i = index($0, ") ")
+      if (i > 0) {
+        p = $1 + 0
+        s = substr($0, i + 2)
+        split(s, a, " ")
+        pp[p] = a[2] + 0
+      }
+    }
+    END {
+      out = root; q[1] = root; qh = 1; qt = 1
+      while (qh <= qt) {
+        cur = q[qh++]
+        for (p in pp) {
+          if (pp[p] == cur && !(p in seen)) {
+            seen[p] = 1
+            q[++qt] = p
+            out = p " " out
+          }
+        }
+      }
+      print out
+    }
+  ' /proc/[0-9]*/stat 2>/dev/null)
+  [ -n "$ALL" ] || ALL="$ROOT_PID"
   for p in $ALL; do kill "$p" 2>/dev/null; done
   w=0
-  while [ $w -lt 5 ]; do
+  while [ $w -lt 4 ]; do
     alive=0
     for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ "$alive" = 0 ] && break
@@ -87,6 +96,10 @@ stop_existing() {
       kill_tree "$pid"
     done
   done
+  # Belt-and-suspenders: ensure stock AppNavi / AppMediaPlayer are never left stopped
+  for app in AppNavi AppMediaPlayer; do
+    for ap in $(pidof "$app" 2>/dev/null); do kill -CONT "$ap" 2>/dev/null; done
+  done
   rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
 }
 
@@ -114,8 +127,9 @@ fi
 
 # Append existing car logs & state to SD card (rotated at 512KB) so we always see exact car status
 if [ -n "$LOGSD" ]; then
-  if [ -f /rw_data/aahu/op-latest.log ] && mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
-    cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
+  if mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
+    [ -f /rw_data/aahu/op-latest.log ] && cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
+    [ -f /rw_data/aahu/op-prev.log ] && cp -f /rw_data/aahu/op-prev.log "$SDROOT/DH_LOGS/op-prev.log" 2>/dev/null
   fi
   DLOG="$SDROOT/diag-logs.txt"
   if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
@@ -129,9 +143,9 @@ if [ -n "$LOGSD" ]; then
     echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
     echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/imirror ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
-    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|oom|killed|segfault' | tail -n 80
+    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' | tail -n 80
     echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
-    for tf in /tmp/aa-video-mode.log /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt; do
+    for tf in /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /rw_data/aahu/res-mode /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt; do
       [ -f "$tf" ] || continue
       echo "--- $tf ---"
       tail -n 120 "$tf" 2>/dev/null
@@ -347,16 +361,18 @@ if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
   : > /rw_data/home/meego/upgrade_pass 2>/dev/null
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-22 oem-v7.4")
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-22 oem-v7.5-beta")
   log "done"
   sync
-  show_banner 1 "DH CarPlay + Android Auto PATCH INSTALLED OK!" "Build: $VER (HUD + Voice + Vol + DIS + B->A)"
+  mount -o remount,ro "$SDROOT" 2>/dev/null || true
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (HD/480 + NaviPause + Anti-iPod)"
   exit 0
 else
   log "one or more bundles FAILED"
   rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null
   : > /rw_data/home/meego/upgrade_fail 2>/dev/null
   sync
+  mount -o remount,ro "$SDROOT" 2>/dev/null || true
   show_banner 0 "DH PATCH FAILED - CHECK SD cp-appupgrade.log" "Please safely eject SD, re-verify, and retry Update"
   exit 1
 fi

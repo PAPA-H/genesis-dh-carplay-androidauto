@@ -533,7 +533,7 @@ def main():
         os.nice(5)
     except Exception:
         pass
-    log('starting aa-hud.py Phase-2 v7.4 (tx_enabled=%d)' % (0 if hud_disabled() else 1))
+    log('starting aa-hud.py Phase-2 v7.5-beta (tx_enabled=%d)' % (0 if hud_disabled() else 1))
     tx = HudTransmitter()
     nav_stopped = False
     have_turn = False
@@ -542,6 +542,8 @@ def main():
     cur_road = u''
     init_meters = 0
     last_meters = -1
+    pending_jump_m = -1
+    pending_jump_cnt = 0
     last_event_ts = 0.0
 
     stdin_fd = sys.stdin.fileno()
@@ -591,6 +593,8 @@ def main():
                         cur_road = u''
                         init_meters = 0
                         last_meters = -1
+                        pending_jump_m = -1
+                        pending_jump_cnt = 0
                         last_event_ts = 0.0
                         continue
 
@@ -608,6 +612,8 @@ def main():
                             cur_road = u''
                             init_meters = 0
                             last_meters = -1
+                            pending_jump_m = -1
+                            pending_jump_cnt = 0
                         else:
                             if st == 3:
                                 # Rerouting: clear stale maneuver & distance until fresh turn arrives
@@ -618,6 +624,8 @@ def main():
                                 cur_road = u''
                                 init_meters = 0
                                 last_meters = -1
+                                pending_jump_m = -1
+                                pending_jump_cnt = 0
                             last_event_ts = now
 
                     elif cmd == 'mturn' and len(parts) >= 7:
@@ -638,6 +646,8 @@ def main():
                             cur_mtype = mtype
                             init_meters = 0
                             last_meters = -1
+                            pending_jump_m = -1
+                            pending_jump_cnt = 0
                             log('mturn type=%d road_len=%d' % (mtype, len(road)))
                         cur_road = road
                         have_turn = True
@@ -649,9 +659,20 @@ def main():
                         meters = int(parts[1])
                         if meters < 0 or meters >= 0x80000000:
                             meters = 0
-                        # Start baseline on first sample or on a clear new-turn distance jump (+120m/+50%)
-                        if init_meters <= 0 or (last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5))):
+                        # Require 2 consecutive distance jumps (+120m/+50%) before resetting init_meters
+                        # so 1-sample TMAP waypoint dips (e.g. 4600->1100->4400m) never snap bar to 100%!
+                        if init_meters <= 0:
                             init_meters = meters
+                            pending_jump_cnt = 0
+                        elif last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5)):
+                            if pending_jump_cnt >= 1 and abs(meters - pending_jump_m) <= max(250, int(meters * 0.35)):
+                                init_meters = meters
+                                pending_jump_cnt = 0
+                            else:
+                                pending_jump_m = meters
+                                pending_jump_cnt = 1
+                        else:
+                            pending_jump_cnt = 0
                         pct = 0 if meters <= 0 else (int(100 * meters / init_meters) if init_meters > 0 else 100)
                         if pct > 100: pct = 100
                         if pct < 0: pct = 0
@@ -672,6 +693,8 @@ def main():
                             cur_mtype = mtype
                             init_meters = 0
                             last_meters = -1
+                            pending_jump_m = -1
+                            pending_jump_cnt = 0
                             log('lturn ev=%d side=%d -> mtype=%d road_len=%d' % (ev, side, mtype, len(road)))
                         cur_road = road
                         have_turn = True
@@ -683,8 +706,18 @@ def main():
                         meters = int(parts[1])
                         if meters < 0 or meters >= 0x80000000:
                             meters = 0
-                        if init_meters <= 0 or (last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5))):
+                        if init_meters <= 0:
                             init_meters = meters
+                            pending_jump_cnt = 0
+                        elif last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5)):
+                            if pending_jump_cnt >= 1 and abs(meters - pending_jump_m) <= max(250, int(meters * 0.35)):
+                                init_meters = meters
+                                pending_jump_cnt = 0
+                            else:
+                                pending_jump_m = meters
+                                pending_jump_cnt = 1
+                        else:
+                            pending_jump_cnt = 0
                         pct = 0 if meters <= 0 else (int(100 * meters / init_meters) if init_meters > 0 else 100)
                         if pct > 100: pct = 100
                         if pct < 0: pct = 0

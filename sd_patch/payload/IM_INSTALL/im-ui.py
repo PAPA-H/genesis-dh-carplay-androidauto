@@ -43,7 +43,57 @@ state = {
     'stop_reason': '',
     'last_tap_ts': 0.0,
     'user_active': False,
+    'pending_start': False,
 }
+
+_oem_lock = threading.Lock()
+_oem_ipod = {'paused_pid': 0}
+
+def _allow_ipod():
+    return os.path.exists('/rw_data/imirror/allow-ipod') or os.path.exists('/navi/IM_INSTALL/allow-ipod')
+
+def _find_verified_pid(name):
+    try:
+        for p in os.listdir('/proc'):
+            if not p.isdigit():
+                continue
+            try:
+                argv0 = open('/proc/%s/cmdline' % p, 'r').read().split('\0')[0]
+                if argv0 == name or argv0.endswith('/' + name):
+                    return int(p)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0
+
+def resume_oem_ipod(reason):
+    with _oem_lock:
+        ppid = _oem_ipod['paused_pid']
+        _oem_ipod['paused_pid'] = 0
+    if ppid > 0:
+        cur_pid = _find_verified_pid('AppMediaPlayer')
+        for tgt in set([ppid, cur_pid]):
+            if tgt > 0:
+                try: os.kill(tgt, signal.SIGCONT)
+                except Exception: pass
+        log('AppMediaPlayer resumed (SIGCONT pid=%d, reason=%s)' % (ppid, reason))
+
+def pause_oem_ipod():
+    if _allow_ipod():
+        return
+    pid = _find_verified_pid('AppMediaPlayer')
+    if pid <= 0:
+        return
+    with _oem_lock:
+        if _oem_ipod['paused_pid'] == pid:
+            return
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            _oem_ipod['paused_pid'] = pid
+            log('AppMediaPlayer paused (SIGSTOP pid=%d) to block iPod hijack' % pid)
+        except Exception:
+            log('AppMediaPlayer SIGSTOP failed: %s' % sys.exc_info()[1])
 
 _wake_r, _wake_w = -1, -1
 try:
@@ -67,6 +117,8 @@ def set_ui_shown(val):
 
 def _on_sig(s, f):
     state['running'] = False
+    try: resume_oem_ipod('signal %d' % s)
+    except Exception: pass
     wake_touch()
 
 signal.signal(signal.SIGTERM, _on_sig)
@@ -388,8 +440,10 @@ def touch_loop():
                 while koff + 16 <= len(kdata):
                     _, _, kt, kc, kv = EVENT_STRUCT.unpack_from(kdata, koff)
                     koff += 16
-                    if kt == EV_KEY and kv == 1 and kc in (36, 37) and state['user_active']:
-                        state['stop_reason'] = 'DIS %s key' % ('HOME' if kc == 37 else 'BACK')
+                    if kt == EV_KEY and kv == 1 and kc in (36, 37, 38) and (state['user_active'] or state['pending_start']):
+                        lbl = 'HOME' if kc == 37 else ('BACK' if kc == 36 else 'MENU')
+                        resume_oem_ipod('DIS %s key' % lbl)
+                        state['stop_reason'] = 'DIS %s key' % lbl
                         state['trigger_stop'] = True
 
             if _wake_r >= 0 and (_wake_r in r):
@@ -593,9 +647,11 @@ def main():
         return False, False
 
     def stop_mirror(reason):
-        if state['user_active'] or host_mapped or marker_mapped:
+        resume_oem_ipod(reason)
+        if state['user_active'] or state['pending_start'] or host_mapped or marker_mapped:
             log('stop mirror: %s' % reason)
         state['user_active'] = False
+        state['pending_start'] = False
         set_ui_shown(False)
         send_fifo('stop\n')
         set_active_flag(False)
@@ -656,6 +712,7 @@ def main():
             real_video = 0
             real_video_viewable = False
             cur_stock_full = []
+            cur_stock_classes = {}
             seen_marker = False
             stock_above_marker = False
             top_view = 0
@@ -688,11 +745,13 @@ def main():
                 elif viewable and (c1 or c2) and wa.width >= SCR_W and wa.height >= SCR_H:
                     # Only OEM windows with non-empty WM_CLASS count as stock fullscreen (never early classless gst-launch!)
                     cur_stock_full.append(w)
+                    cur_stock_classes[w] = (c1 or c2)
                     if seen_marker: stock_above_marker = True
 
             # SAFETY-CRITICAL: Immediate AppCamera preemption (never blocked by AA yield wait!)
             if camera_up:
                 pending_start_ts = 0.0
+                state['pending_start'] = False
                 if state['user_active'] and real_video and real_video_viewable:
                     libx.XUnmapWindow(dpy, real_video)
                 if state['user_active'] or btn_mapped or host_mapped or exit_mapped or ban_mapped:
@@ -708,6 +767,7 @@ def main():
             if state['trigger_stop']:
                 state['trigger_stop'] = False
                 pending_start_ts = 0.0
+                state['pending_start'] = False
                 host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror(state['stop_reason'] or 'user exit')
 
             # Non-blocking activation state machine (keeps 40ms AppCamera detection alive while aahu yields!)
@@ -719,12 +779,14 @@ def main():
                     if btn_mapped: libx.XUnmapWindow(dpy, btn_win); btn_mapped = False
                     state['btn_visible'] = False
                     pending_start_ts = now
+                    state['pending_start'] = True
                     ban_lines = ['iPhone Mirror: Preparing display...', 'Waiting for background service to yield (HOME to cancel)']
                     libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True
 
             if pending_start_ts > 0.0:
                 if not has_proc_named('aahu'):
                     pending_start_ts = 0.0
+                    state['pending_start'] = False
                     state['user_active'] = True
                     activate_grace_until = time.time() + 0.35
                     bg_stock_wins = set(cur_stock_full)
@@ -736,10 +798,15 @@ def main():
                     libx.XMapRaised(dpy, host_win); host_mapped = True
                     libx.XSync(dpy, 0)
                     state['exit_until'] = time.time() + 4.0
-                    send_fifo('start\n')
+                    pause_oem_ipod()
+                    if not send_fifo('start\n'):
+                        log('ERROR: failed to write start to %s -> aborting mirror safely' % FIFO_PATH)
+                        host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('fifo start failed')
                 elif now - pending_start_ts >= 20.0:
                     log('timeout waiting for aahu to yield -> aborting mirror start safely')
                     pending_start_ts = 0.0
+                    state['pending_start'] = False
+                    resume_oem_ipod('aahu yield timeout')
                     set_active_flag(False)
                     if ban_mapped: libx.XUnmapWindow(dpy, ban_win); ban_mapped = False
 
@@ -749,6 +816,21 @@ def main():
                 if st_chg and (time.time() < activate_grace_until):
                     bg_stock_wins = cur_s
                     st_chg = False
+                if st_chg and (not real_video_viewable):
+                    # Do NOT self-abort if OEM AppMediaPlayer pops up during 0x52 iPod re-enumeration!
+                    new_wins = cur_s - bg_stock_wins
+                    new_clss = set(cur_stock_classes.get(xw, '') for xw in new_wins)
+                    if new_wins and new_clss.issubset(set(['AppMediaPlayer'])):
+                        log('absorbed OEM AppMediaPlayer iPod popup during connect/re-enum')
+                        bg_stock_wins = cur_s
+                        if cur_stock_full:
+                            libx.XMapWindow(dpy, marker_win)
+                            wc = XWinChanges(); wc.sibling = cur_stock_full[-1]; wc.stack_mode = 0
+                            libx.XConfigureWindow(dpy, marker_win, (1 << 5) | (1 << 6), ctypes.byref(wc))
+                            marker_mapped = True
+                        libx.XMapRaised(dpy, host_win)
+                        if ban_mapped: libx.XMapRaised(dpy, ban_win)
+                        st_chg = False
                 if st_chg:
                     host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('stock UI switched')
                 elif real_video and real_video_viewable:
@@ -826,6 +908,7 @@ def main():
                 time.sleep(0.15)
     finally:
         state['running'] = False
+        resume_oem_ipod('finally exit')
         set_ui_shown(False)
         send_fifo('stop\n')
         set_active_flag(False)

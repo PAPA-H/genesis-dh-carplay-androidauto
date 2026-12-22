@@ -57,7 +57,7 @@ rm -f "$FIFO" "$STATUS"
 mkfifo -m 0600 "$FIFO" 2>/dev/null
 
 if [ -x "$D/im-ui.py" ] && [ -x /usr/bin/python ]; then
-  /usr/bin/python "$D/im-ui.py" "$$" "$FIFO" "${EV:+/dev/input/$EV}" "$SW" "$SH" "$D/im-ui.log" "$STATUS" </dev/null >>"$D/im-ui.log" 2>&1 &
+  ( /usr/bin/python "$D/im-ui.py" "$$" "$FIFO" "${EV:+/dev/input/$EV}" "$SW" "$SH" "$D/im-ui.log" "$STATUS" </dev/null >>"$D/im-ui.log" 2>&1 & )
 fi
 
 if [ -n "${IMIRROR_VIDEO:-}" ]; then

@@ -67,33 +67,50 @@ should_yield() {
 kill_tree() {
   ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
-  ALL="$ROOT_PID"; QUEUE="$ROOT_PID"
-  while [ -n "$QUEUE" ]; do
-    NEXT=""
-    for pp in $QUEUE; do
-      for st in /proc/[0-9]*/stat; do
-        [ -r "$st" ] || continue
-        cpid=${st#/proc/}; cpid=${cpid%/stat}
-        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
-        if [ "$par" = "$pp" ]; then ALL="$cpid $ALL"; NEXT="$NEXT $cpid"; fi
-      done
-    done
-    QUEUE="$NEXT"
-  done
+  # Single-pass /proc/*/stat walk in awk (cuts yield time from ~14s to <0.5s!)
+  ALL=$(awk -v root="$ROOT_PID" '
+    {
+      i = index($0, ") ")
+      if (i > 0) {
+        p = $1 + 0
+        s = substr($0, i + 2)
+        split(s, a, " ")
+        pp[p] = a[2] + 0
+      }
+    }
+    END {
+      out = root; q[1] = root; qh = 1; qt = 1
+      while (qh <= qt) {
+        cur = q[qh++]
+        for (p in pp) {
+          if (pp[p] == cur && !(p in seen)) {
+            seen[p] = 1
+            q[++qt] = p
+            out = p " " out
+          }
+        }
+      }
+      print out
+    }
+  ' /proc/[0-9]*/stat 2>/dev/null)
+  [ -n "$ALL" ] || ALL="$ROOT_PID"
   for p in $ALL; do kill "$p" 2>/dev/null; done
   w=0
-  while [ $w -lt 6 ]; do
+  while [ $w -lt 4 ]; do
     alive=0
     for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
   for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+  # Belt-and-suspenders: never leave stock AppNavi stopped!
+  for np in $(pidof AppNavi 2>/dev/null); do kill -CONT "$np" 2>/dev/null; done
   rm -rf /tmp/aa-voice.lock 2>/dev/null
 }
 cleanup() {
   [ -n "$APID" ] && kill_tree "$APID"
   [ -n "${OPLOG_PID:-}" ] && kill "$OPLOG_PID" 2>/dev/null
+  for np in $(pidof AppNavi 2>/dev/null); do kill -CONT "$np" 2>/dev/null; done
   rm -f "$PIDF"
 }
 trap 'exit 0' INT TERM
@@ -135,7 +152,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/aahu/video-mode.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -151,13 +168,20 @@ dump_oplog() {
         fi
         exit 0
       fi
+      if [ ! -f /tmp/aa-oplog-rotated ]; then
+        if [ -f /rw_data/aahu/op-latest.log ]; then
+          mv -f /rw_data/aahu/op-latest.log /rw_data/aahu/op-prev.log 2>/dev/null || true
+        fi
+        : > /tmp/aa-oplog-rotated 2>/dev/null || true
+      fi
       RTMP=/tmp/op-latest.tmp
       DMESG_ALL=/tmp/aa-dmesg.tmp
       rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw.tmp /tmp/aa-oplog.sig.tmp
       dmesg 2>/dev/null > "$DMESG_ALL"
       {
         echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d" " -f1 /proc/uptime 2>/dev/null) ==="
-        echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION 2>/dev/null
+        echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION /rw_data/imirror/VERSION 2>/dev/null
+        echo "--- res/im status ---"; printf "res-mode=%s active-res=%s im-status=%s\n" "$(cat /rw_data/aahu/res-mode 2>/dev/null || echo 720p)" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)"
         echo "--- uptime / load / mem ---"
         cat /proc/uptime /proc/loadavg 2>/dev/null
         free 2>/dev/null || head -n 5 /proc/meminfo 2>/dev/null
@@ -169,7 +193,7 @@ dump_oplog() {
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
         echo "--- video mode log (tail 40) ---"
-        tail -n 40 /tmp/aa-video-mode.log 2>/dev/null || true
+        tail -n 40 /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log 2>/dev/null || true
         echo "--- audio / mic controls ---"
         if [ ! -f /tmp/aa-audio-hw.txt ] || { [ -f /tmp/aa-mic-err.log ] && [ /tmp/aa-mic-err.log -nt /tmp/aa-audio-hw.txt ]; }; then
           {
@@ -198,7 +222,7 @@ dump_oplog() {
         echo "--- dmesg (storage/mmc/FAT/IO tail 30) ---"
         grep -iE "mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly" "$DMESG_ALL" 2>/dev/null | tail -n 30
         echo "--- dmesg (usb/audio/gfx/err tail 40) ---"
-        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|oom|killed|segfault|18d1|04e8|idVendor=1314|1314:" "$DMESG_ALL" 2>/dev/null | tail -n 40
+        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|overlay|oom|killed|segfault|05ac|18d1|04e8|idVendor=1314|1314:" "$DMESG_ALL" 2>/dev/null | tail -n 40
         echo "--- dmesg (raw tail 25) ---"
         tail -n 25 "$DMESG_ALL" 2>/dev/null
         for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do

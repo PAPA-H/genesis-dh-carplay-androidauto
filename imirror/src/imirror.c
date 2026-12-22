@@ -597,6 +597,8 @@ static struct {
     int (*control_transfer)(libusb_device_handle *, uint8_t, uint8_t, uint16_t, uint16_t, uint8_t *, uint16_t, unsigned);
     int (*bulk_transfer)(libusb_device_handle *, uint8_t, uint8_t *, int, int *, unsigned);
     int (*get_string_descriptor_ascii)(libusb_device_handle *, uint8_t, uint8_t *, int);
+    int (*reset_device)(libusb_device_handle *);
+    libusb_device *(*get_device)(libusb_device_handle *);
 } U;
 
 static libusb_context *uctx = NULL;
@@ -614,6 +616,7 @@ static int usb_load(void)
     SYM(open); SYM(close); SYM(get_configuration); SYM(set_configuration);
     SYM(kernel_driver_active); SYM(detach_kernel_driver); SYM(claim_interface); SYM(release_interface);
     SYM(clear_halt); SYM(control_transfer); SYM(bulk_transfer); SYM(get_string_descriptor_ascii);
+    SYM(reset_device); SYM(get_device);
     #undef SYM
     if (U.init(&uctx) != 0) { lg("libusb_init failed"); dlclose(so); uctx = NULL; return -1; }
     U.so = so;
@@ -1927,9 +1930,23 @@ static int find_apple_device(libusb_device_handle **out_h, char udid_out[64],
         int active_cfg = -1;
         U.get_configuration(h, &active_cfg);
 
+        char summary[256];
+        size_t slen = 0;
+        summary[0] = 0;
         for (uint8_t ci = 0; ci < dd.bNumConfigurations; ci++) {
             struct libusb_config_descriptor *cfg = NULL;
             if (U.get_config_descriptor(list[i], ci, &cfg) != 0 || !cfg) continue;
+            if (slen < sizeof summary - 32) {
+                slen += (size_t)snprintf(summary + slen, sizeof summary - slen, "%scfg%u(", ci ? " " : "", cfg->bConfigurationValue);
+                for (int ii = 0; ii < cfg->bNumInterfaces && slen < sizeof summary - 24; ii++) {
+                    if (cfg->interface[ii].num_altsetting > 0) {
+                        const struct libusb_interface_descriptor *a = &cfg->interface[ii].altsetting[0];
+                        slen += (size_t)snprintf(summary + slen, sizeof summary - slen, "%s%d:%02x/%02x/%02x",
+                            ii ? "," : "", a->bInterfaceNumber, a->bInterfaceClass, a->bInterfaceSubClass, a->bInterfaceProtocol);
+                    }
+                }
+                if (slen < sizeof summary - 4) slen += (size_t)snprintf(summary + slen, sizeof summary - slen, ")");
+            }
             apple_cfg_t ac;
             if (inspect_config(cfg, &ac)) {
                 if (ac.qt_iface >= 0 && out_qt_cfg->qt_iface < 0) *out_qt_cfg = ac;
@@ -1939,6 +1956,14 @@ static int find_apple_device(libusb_device_handle **out_h, char udid_out[64],
                 }
             }
             U.free_config_descriptor(cfg);
+        }
+        static uint16_t last_dump_pid = 0;
+        static int last_dump_cfg = -99;
+        if (dd.idProduct != last_dump_pid || active_cfg != last_dump_cfg) {
+            last_dump_pid = dd.idProduct;
+            last_dump_cfg = active_cfg;
+            lg("apple usb %04x:%04x active_cfg=%d ncfg=%u [%s]",
+               dd.idVendor, dd.idProduct, active_cfg, dd.bNumConfigurations, summary);
         }
         if (out_qt_cfg->qt_iface >= 0 || out_mux_cfg->mux_iface >= 0) {
             *out_h = h;
@@ -1966,15 +1991,43 @@ static int send_apple_mode_switch(libusb_device_handle *h, uint16_t mode_idx)
     return -1;
 }
 
+static void detach_all_active_ifaces(libusb_device_handle *h)
+{
+    int max_if = 16;
+    struct libusb_config_descriptor *acfg = NULL;
+    libusb_device *dev = U.get_device ? U.get_device(h) : NULL;
+    if (dev && U.get_active_config_descriptor(dev, &acfg) == 0 && acfg) {
+        if (acfg->bNumInterfaces > 0) max_if = acfg->bNumInterfaces;
+        for (int i = 0; i < acfg->bNumInterfaces; i++) {
+            if (acfg->interface[i].num_altsetting > 0) {
+                int ifn = acfg->interface[i].altsetting[0].bInterfaceNumber;
+                if (U.kernel_driver_active(h, ifn) == 1) {
+                    int dr = U.detach_kernel_driver(h, ifn);
+                    lg("detached kernel driver on if=%d (rc=%d)", ifn, dr);
+                }
+            }
+        }
+        U.free_config_descriptor(acfg);
+    }
+    for (int ifn = 0; ifn < max_if; ifn++) {
+        if (U.kernel_driver_active(h, ifn) == 1) U.detach_kernel_driver(h, ifn);
+    }
+}
+
 static int switch_usb_config(libusb_device_handle *h, int want_cfg)
 {
     int cur_cfg = -1;
     if (U.get_configuration(h, &cur_cfg) == 0 && cur_cfg == want_cfg) return 0;
-    /* Detach kernel drivers (e.g. usbhid/snd-usb-audio) on active interfaces only when user requested mirror */
-    for (int ifn = 0; ifn < 8; ifn++) {
-        if (U.kernel_driver_active(h, ifn) == 1) U.detach_kernel_driver(h, ifn);
-    }
+    /* Detach OEM kernel drivers (usbhid / snd-usb-audio / ipheth) on ALL active interfaces */
+    detach_all_active_ifaces(h);
     int r = U.set_configuration(h, want_cfg);
+    if (r == -6 /* LIBUSB_ERROR_BUSY */) {
+        lg("libusb_set_configuration(%d) returned -6 (BUSY) -> resetting USB once & retrying", want_cfg);
+        U.reset_device(h);
+        usleep(350000);
+        detach_all_active_ifaces(h);
+        r = U.set_configuration(h, want_cfg);
+    }
     if (r != 0) {
         lg("libusb_set_configuration(%d) failed (%d) - OEM may hold device; aborting safely", want_cfg, r);
         return -1;
@@ -2046,9 +2099,9 @@ static int run_usb_session(void)
             return -1;
         }
         switched_mode = 1;
+        /* Some iOS builds expose FF:2A in-place or after re-enumeration: poll up to 10s */
         U.close(h); h = NULL;
-        /* Poll every 100ms up to 6s for iPhone to re-enumerate with Valeria config */
-        uint64_t end_ms = mono_ms() + 6000;
+        uint64_t end_ms = mono_ms() + 10000;
         while (mono_ms() < end_ms && running && !session_abort) {
             usleep(100000);
             if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg) == 0) {

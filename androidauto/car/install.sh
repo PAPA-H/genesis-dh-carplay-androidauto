@@ -32,7 +32,7 @@ for f in $FILES; do
 done
 [ -f "$SRC/MD5SUMS" ] && { cp "$SRC/MD5SUMS" "$DST/.MD5SUMS.tmp" && mv -f "$DST/.MD5SUMS.tmp" "$DST/MD5SUMS" 2>/dev/null; }
 chmod 755 "$DST/aahu" "$DST/run-aahu.sh" "$DST/start-aa.sh" "$DST/aa-video.sh" "$DST/aa-voice.sh" "$DST/aa-mic.sh" "$DST/aa-mix.py" "$DST/aa-hud.py" "$DST/dh-ui.py" "$DST/uninstall.sh"
-rm -f "$DST/disable"
+rm -f "$DST/disable" "$DST/auto-480p" /tmp/aa-res-480p 2>/dev/null || true
 say "파일 복사: $DST ($(cat "$DST/VERSION"))"
 if [ ! -f "$M" ]; then
   printf '#!/bin/sh\n' > "$M" || fail "$M 를 만들 수 없습니다"
@@ -48,7 +48,7 @@ else
   TMPM="$DST/.myip.tmp"
   if grep -qE '^[[:space:]]*exit([[:space:]]|$)' "$M"; then
     awk '
-      !done && /^[[:space:]]*exit([[:space:]]|$)/ {
+      !done && /^[ \t]*exit([ \t]|$)/ {
         print "# >>> aahu (Android Auto): /rw_data/aahu/uninstall.sh removes this block"
         print "[ -x /rw_data/aahu/start-aa.sh ] && /rw_data/aahu/start-aa.sh </dev/null >/dev/null 2>&1 &"
         print "# <<< aahu"

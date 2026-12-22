@@ -48,7 +48,7 @@ else
   TMPM="$DST/.myip.tmp"
   if grep -qE '^[[:space:]]*exit([[:space:]]|$)' "$M"; then
     awk '
-      !done && /^[[:space:]]*exit([[:space:]]|$)/ {
+      !done && /^[ \t]*exit([ \t]|$)/ {
         print "# >>> dhcp (CarPlay): /rw_data/dhcp/uninstall.sh removes this block"
         print "[ -x /rw_data/dhcp/start-cp.sh ] && /rw_data/dhcp/start-cp.sh </dev/null >/dev/null 2>&1 &"
         print "# <<< dhcp"
