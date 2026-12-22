@@ -100,8 +100,13 @@ function Test-PayloadIntegrity {
     }
     $ok1 = Test-BundleMd5 (Join-Path $PayloadDir 'CP_INSTALL') 'payload/CP_INSTALL'
     $ok2 = Test-BundleMd5 (Join-Path $PayloadDir 'AA_INSTALL') 'payload/AA_INSTALL'
+    $okIM = $true
+    $imSrc = Join-Path $PayloadDir 'IM_INSTALL'
+    if (Test-Path -LiteralPath $imSrc -PathType Container) {
+        $okIM = Test-BundleMd5 $imSrc 'payload/IM_INSTALL'
+    }
     $ok3 = Test-NoCrlf $PayloadDir
-    if ($ok1 -and $ok2 -and $ok3) {
+    if ($ok1 -and $ok2 -and $okIM -and $ok3) {
         Write-Ok "payload/AppUpgrade LF 및 전체 번들 무결성 통과"
         return $true
     }
@@ -234,6 +239,7 @@ function Invoke-Verify([string]$Root) {
     $bakDst = Join-Path $Root 'AppUpgrade.stock.bak'
     $cpDst  = Join-Path $Root 'CP_INSTALL'
     $aaDst  = Join-Path $Root 'AA_INSTALL'
+    $imDst  = Join-Path $Root 'IM_INSTALL'
     $appSrc = Join-Path $PayloadDir 'AppUpgrade'
 
     $partOk = Test-DrivePartition $Root
@@ -294,6 +300,16 @@ function Invoke-Verify([string]$Root) {
         $ok = $false
     }
 
+    $imDst = Join-Path $Root 'IM_INSTALL'
+    if (Test-Path -LiteralPath (Join-Path $PayloadDir 'IM_INSTALL') -PathType Container) {
+        if (Test-Path -LiteralPath $imDst -PathType Container) {
+            if (-not (Test-BundleMd5 $imDst 'SD/IM_INSTALL')) { $ok = $false }
+        } else {
+            Write-Warn "IM_INSTALL 폴더 없음"
+            $ok = $false
+        }
+    }
+
     foreach ($logName in @('cp-appupgrade.log', 'dh-hwinfo.log', 'diag-logs.txt')) {
         $lp = Join-Path $Root $logName
         if (Test-Path -LiteralPath $lp -PathType Leaf) {
@@ -329,6 +345,7 @@ function Invoke-Apply([string]$Root) {
     $bakDst = Join-Path $Root 'AppUpgrade.stock.bak'
     $cpDst  = Join-Path $Root 'CP_INSTALL'
     $aaDst  = Join-Path $Root 'AA_INSTALL'
+    $imDst  = Join-Path $Root 'IM_INSTALL'
 
     Write-Host "`n[1/3] 순정 AppUpgrade 백업 처리..."
     if (Test-Path -LiteralPath $appDst -PathType Leaf) {
@@ -344,13 +361,17 @@ function Invoke-Apply([string]$Root) {
         Write-Warn "대상에 기존 AppUpgrade가 없습니다. 부트스트랩을 새로 배치합니다."
     }
 
-    Write-Host "`n[2/3] AppUpgrade, CP_INSTALL, AA_INSTALL 복사 중..."
+    Write-Host "`n[2/3] AppUpgrade, CP_INSTALL, AA_INSTALL, IM_INSTALL 복사 중..."
     Copy-Item -LiteralPath (Join-Path $PayloadDir 'AppUpgrade') -Destination $appDst -Force
     if (Test-Path -LiteralPath $cpDst) { Remove-Item -LiteralPath $cpDst -Recurse -Force }
     if (Test-Path -LiteralPath $aaDst) { Remove-Item -LiteralPath $aaDst -Recurse -Force }
+    if (Test-Path -LiteralPath $imDst) { Remove-Item -LiteralPath $imDst -Recurse -Force }
     Copy-Item -LiteralPath (Join-Path $PayloadDir 'CP_INSTALL') -Destination $cpDst -Recurse
     Copy-Item -LiteralPath (Join-Path $PayloadDir 'AA_INSTALL') -Destination $aaDst -Recurse
-    Get-ChildItem -LiteralPath $cpDst,$aaDst -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath (Join-Path $PayloadDir 'IM_INSTALL') -PathType Container) {
+        Copy-Item -LiteralPath (Join-Path $PayloadDir 'IM_INSTALL') -Destination $imDst -Recurse
+    }
+    Get-ChildItem -LiteralPath $cpDst,$aaDst,$imDst -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Write-Ok "파일 복사 완료"
 
     Write-Host "`n[3/3] 복사된 SD카드 무결성 검증..."
@@ -373,6 +394,7 @@ function Invoke-Restore([string]$Root) {
     $bakDst = Join-Path $Root 'AppUpgrade.stock.bak'
     $cpDst  = Join-Path $Root 'CP_INSTALL'
     $aaDst  = Join-Path $Root 'AA_INSTALL'
+    $imDst  = Join-Path $Root 'IM_INSTALL'
 
     Write-Host "`n[순정 복원] 대상: $Root" -ForegroundColor Cyan
     if (Test-Path -LiteralPath $bakDst -PathType Leaf) {
@@ -390,7 +412,7 @@ function Invoke-Restore([string]$Root) {
         Write-Warn "AppUpgrade.stock.bak 이 없어 AppUpgrade 는 복원하지 못했습니다."
     }
 
-    foreach ($item in @($cpDst, $aaDst, (Join-Path $Root 'cp-appupgrade.log'), (Join-Path $Root 'dh-hwinfo.log'), (Join-Path $Root 'diag-logs.txt'), (Join-Path $Root 'diag-logs.txt.old'))) {
+    foreach ($item in @($cpDst, $aaDst, $imDst, (Join-Path $Root 'cp-appupgrade.log'), (Join-Path $Root 'dh-hwinfo.log'), (Join-Path $Root 'diag-logs.txt'), (Join-Path $Root 'diag-logs.txt.old'))) {
         if (Test-Path -LiteralPath $item) {
             Remove-Item -LiteralPath $item -Recurse -Force
             Write-Ok "제거 완료: $(Split-Path $item -Leaf)"

@@ -52,9 +52,17 @@ has_carlinkit() {
   done
   return 1
 }
+im_active() {
+  [ -f /tmp/im-active ] || return 1
+  IP=$(cat /tmp/im-active 2>/dev/null)
+  case "$IP" in ''|*[!0-9]*) return 1 ;; esac
+  [ -r "/proc/$IP/cmdline" ] && tr '\0' ' ' < "/proc/$IP/cmdline" 2>/dev/null | grep -qE 'im-ui\.py|imirror'
+}
 should_yield() {
   has_carlinkit && cp_alive && return 0
-  pidof dhcp >/dev/null 2>&1
+  pidof dhcp >/dev/null 2>&1 && return 0
+  im_active && return 0
+  return 1
 }
 kill_tree() {
   ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
@@ -127,7 +135,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -157,7 +165,7 @@ dump_oplog() {
         echo "--- ps (top 15 unfiltered CPU) ---"
         (ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu 2>/dev/null || ps -eo pid,pcpu,pmem,rss,comm 2>/dev/null) | head -n 16
         echo "--- ps (AA/CP/OEM) ---"
-        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|gst-launch|start-aa|start-cp|AppNavi|AppMedia|AppVR|Overlay2|Xorg" | grep -v grep
+        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|gst-launch|start-aa|start-cp|start-im|AppNavi|AppMedia|AppVR|Overlay2|Xorg" | grep -v grep
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
         echo "--- video mode log (tail 40) ---"
@@ -193,7 +201,7 @@ dump_oplog() {
         grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|oom|killed|segfault|18d1|04e8|idVendor=1314|1314:" "$DMESG_ALL" 2>/dev/null | tail -n 40
         echo "--- dmesg (raw tail 25) ---"
         tail -n 25 "$DMESG_ALL" 2>/dev/null
-        for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
+        for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
           [ -f "$lf" ] || continue
           echo "--- $lf (tail 150) ---"
           tail -n 150 "$lf" 2>/dev/null
@@ -230,7 +238,11 @@ while ! off; do
       break
     fi
     if should_yield; then
-      echo "$(date) start-aa: CarLinkit/dhcp detected, yielding to CarPlay" >> "$LOG"
+      if im_active; then
+        echo "$(date) start-aa: iPhone Mirror active, yielding" >> "$LOG"
+      else
+        echo "$(date) start-aa: CarLinkit/dhcp detected, yielding to CarPlay" >> "$LOG"
+      fi
       stopped_by_us=1
       kill_tree "$APID"
       break

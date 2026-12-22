@@ -12,7 +12,7 @@ SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 find_sdroot() {
   for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/* "$(dirname "$SELF")"; do
     [ -d "$d" ] || continue
-    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ]; then
+    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ] || [ -f "$d/IM_INSTALL/install.sh" ]; then
       echo "$d"
       return 0
     fi
@@ -81,11 +81,13 @@ stop_pidfile() {
 stop_existing() {
   stop_pidfile /tmp/dhcp-start.pid 'start-cp\.sh'
   stop_pidfile /tmp/aahu-start.pid 'start-aa\.sh'
-  for p in dhcp aahu; do
+  stop_pidfile /tmp/imirror-start.pid 'start-im\.sh'
+  for p in dhcp aahu imirror; do
     for pid in $(pidof "$p" 2>/dev/null); do
       kill_tree "$pid"
     done
   done
+  rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
 }
 
 # Rotate /rw_data/cp-appupgrade.log if > 512KB
@@ -123,9 +125,9 @@ if [ -n "$LOGSD" ]; then
     echo "=== snapshot $(date 2>/dev/null) ==="
     echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
     echo "--- mount (after remount) ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
-    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
+    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|start-im|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
     echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
-    echo "--- ls /rw_data/aahu /rw_data/dhcp ---"; ls -la /rw_data/aahu /rw_data/dhcp 2>/dev/null
+    echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/imirror ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
     echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|oom|killed|segfault' | tail -n 80
     echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
@@ -138,7 +140,7 @@ if [ -n "$LOGSD" ]; then
       echo "--- /rw_data/aahu/mic-diag.log (tail 120) ---"
       tail -n 120 /rw_data/aahu/mic-diag.log 2>/dev/null
     fi
-    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
+    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
       [ -f "$lf" ] || continue
       echo "--- $lf (tail 160) ---"
       tail -n 160 "$lf" 2>/dev/null
@@ -194,6 +196,8 @@ install_bundle() {
 FAIL=0
 install_bundle CP_INSTALL || FAIL=1
 install_bundle AA_INSTALL || FAIL=1
+# Optional Dongle-Free iPhone Mirror bundle (never fails AA/CP install if absent or skipped)
+install_bundle IM_INSTALL || log "IM_INSTALL skipped or optional install error (non-fatal)"
 if [ "$INSTALLED" -eq 0 ]; then
   log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
   FAIL=1
@@ -211,6 +215,7 @@ launch_bg() {
 
 launch_bg /rw_data/dhcp/start-cp.sh
 launch_bg /rw_data/aahu/start-aa.sh
+launch_bg /rw_data/imirror/start-im.sh
 
 # Show a 4-second on-screen X11 confirmation banner (pure-ASCII Python 2.6, non-fatal if no X11)
 show_banner() {

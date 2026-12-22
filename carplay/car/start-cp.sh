@@ -95,10 +95,10 @@ while ! off; do
     sleep 2
     continue
   fi
-  # Wait up to 20s for aahu (and its child tree) to yield cleanly, then confirm both exit & dongle presence
+  # Wait up to 20s for aahu/imirror (and their child trees) to yield cleanly, then confirm exit & dongle presence
   w=0
-  while [ $w -lt 20 ] && pidof aahu >/dev/null 2>&1; do sleep 1; w=$((w + 1)); done
-  if pidof aahu >/dev/null 2>&1 || ! has_carlinkit; then
+  while [ $w -lt 20 ] && { pidof aahu >/dev/null 2>&1 || pidof imirror >/dev/null 2>&1; }; do sleep 1; w=$((w + 1)); done
+  if pidof aahu >/dev/null 2>&1 || pidof imirror >/dev/null 2>&1 || ! has_carlinkit; then
     sleep 2
     continue
   fi

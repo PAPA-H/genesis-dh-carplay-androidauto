@@ -1,0 +1,6 @@
+# 설정 바꾸기: 이 파일을 imirror.conf 로 복사해서 수정 (/rw_data/imirror/imirror.conf).
+# 아이폰에 요청할 목표 해상도 (기본: 1280x720; Atom CPU 부하가 크면 800x480 권장)
+#IMIRROR_DISPLAY_SIZE=800x480
+# 터치 장치 (event1/event2는 DIS 하드키/조그이므로 지정 금지)
+#IMIRROR_TOUCH=event0
+# 기능 끄기(순정 iPod USB만 사용): touch /rw_data/imirror/disable 또는 SD IM_INSTALL/disable
