@@ -128,8 +128,8 @@
 
 > 여러분이 올려주시는 **`Collect-Logs.cmd` 차량 로그**를 바탕으로 우선순위를 정해 빠르게 업데이트할 예정입니다.
 
-1. **내장 마이크(Gemini·Siri) 실차 최종 튜닝**: 차량별 `peak=`·ALSA 믹서 로그를 취합해 기본 내장 마이크 입력 경로(`card 0` vs `card 1` / Micom 제어) 자동 최적화.
-2. **DIS 조그다이얼 & 핸들 버튼 완전 연동**: 수집된 `keyobs` 원시 키코드 로그를 기반으로 조그다이얼 회전·클릭, 핸들 음성/통화 버튼으로 안드로이드 오토·카플레이 직접 조작 지원.
-3. **FPS 추가 향상 & HW 가속 검증**: 5초 주기 `video stats` 실측 로그 분석 후 VA-API(`vaapidecode ! vaapidownload ! xvimagesink`) 하드웨어 디코딩 안전성 검증 및 선택형 경량 모드(800×480) 옵션 검토.
-4. **볼륨 OSD 소스 정밀 표시**: 실차 `SetVolumeStatus` 로그 기반으로 `AUX` / `BT` / `NAVI` / `MEDIA` 소스별 정확한 라벨 및 최대 볼륨 눈금 분리 표시.
-5. **순정 HUD 아이콘 정밀 보정 & CarPlay 고도화**: 실차 주행 제보 기반 특수 분기점/IC HUD 아이콘 보정, CarPlay 멀티터치(`T_MULTITOUCH`) 및 내비 안내음성 믹싱 확장.
+1. **내장 마이크(Gemini·Siri) 실차 최종 튜닝**: `v7.4`에서 수집되는 `mic-diag.log` 및 `amixer -c 0/-c 1` 실차 덤프를 바탕으로 기본 내장 마이크 입력 경로(`plughw:0,0` vs `plughw:1,0` / Micom 마이크 라우팅) 최종 확정.
+2. **DIS 추가 하드키 & CarPlay 확장**: `v7.4` 조그(좌·우·클릭·뒤로·홈) 및 핸들 음성버튼(`AppVR` 가로채기) 실차 검증 후, 나머지 CCP 버튼(`code 33/38`, 통화·미디어 트랙) 매핑 및 CarPlay 조그·멀티터치(`T_MULTITOUCH`) 확장.
+3. **Mode B(720p HW) ↔ Mode A(480p@30) 실차 프레임 최적화**: `v7.4` 실차 `video stats`·`aa-video-mode.log` 결과를 바탕으로 `vaapidecode` 호환성 및 480p 화질·프레임 임계치 미세 튜닝.
+4. **볼륨 OSD & AA 내비 볼륨 UX 고도화**: `AUX` / `BT` / `MEDIA` / `RADIO` 소스별 세부 라벨 분화 및 `[ - | NAV | + ]` 플로팅 볼륨 바 위치·크기·자동 숨김 옵션 개선.
+5. **순정 HUD 아이콘 정밀 보정**: `0x0123` 톨게이트 고정 해결 이후 실차 주행 제보를 기반으로 특수 분기점·하이패스/IC·회전교차로 세부 HUD 아이콘 정밀 보정.
