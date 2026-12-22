@@ -31,10 +31,38 @@
 └── sd_patch/      # 차량 내비 SD카드 원클릭 패처, 검증/복구 스크립트, 최신 페이로드(v7.2), 설치설명서.html
 ```
 
-## 빠른 설치 (Windows)
+## 정상 작동 중인 순정 내비 SD카드에 패치만 적용하는 방법
 
-1. 차량 내비게이션 SD카드를 PC에 연결합니다.
-2. `sd_patch/Patch-SD.cmd`를 실행해 SD카드에 패치를 적용하고 `PASS`를 확인합니다.
-3. 자세한 설치·사용·복원 방법은 `sd_patch/설치설명서.html` 및 `sd_patch/작업기록-최종요약.md`를 참고하세요.
+이미 차량에서 잘 사용 중인 순정 내비게이션 SD카드는 **포맷하거나 지도/펌웨어(`BIN/`, `LIB/`, `DATA/`, `HU/`)를 건드릴 필요 없이** 패치 파일 3개만 추가하면 됩니다.
+
+### 방법 A. 원클릭 자동 패치 (권장 — Windows)
+
+1. 이 저장소를 다운로드(또는 `git clone`)한 뒤, 현재 차량에서 잘 쓰고 있는 **순정 내비 SD카드**를 PC에 연결합니다.
+2. `sd_patch/Patch-SD.cmd`를 더블클릭합니다.
+   * PowerShell 명령으로도 실행 가능: `sd_patch\Patch-SD.cmd -Target E -Action apply` (드라이브 문자에 맞게 `E` 변경)
+3. 메뉴에서 **`[1] 패치 적용`**을 선택합니다.
+   * 기존 지도/펌웨어 파일은 전혀 건드리지 않습니다.
+   * 순정 `AppUpgrade`는 자동으로 `AppUpgrade.stock.bak`으로 안전 백업됩니다.
+   * `AppUpgrade`, `AA_INSTALL`(14개), `CP_INSTALL`(11개)만 복사한 뒤 전체 **MD5 무결성 검증(`PASS`)**을 자동 수행합니다.
+4. Windows에서 **하드웨어 안전하게 제거** 후 SD카드를 차량 내비 슬롯에 삽입합니다.
+5. **최초 1회만** 차량에서 **`홈 > 설정 > 시스템 정보 > 업데이트`**를 실행합니다.
+   * 완료 시 화면 중앙 상단에 초록색 **`DH CarPlay + Android Auto PATCH INSTALLED OK!`** 배너가 4초간 표시됩니다.
+   * 이후 새 버전 패치(`v7.2` → 차후 버전)로 SD카드만 갱신했을 때는 시동 후 약 25초 뒤 **자동 동기화·재적용**됩니다.
+
+### 방법 B. 수동 복사만으로 패치 (스크립트 없이 직접 복사할 때)
+
+1. 순정 SD카드 루트(예: `E:\`)에 있는 기존 `AppUpgrade` 파일 이름을 **`AppUpgrade.stock.bak`**으로 변경해 백업합니다.
+2. `sd_patch/payload/` 안의 **아래 3개 항목만** SD카드 루트(`E:\`)로 그대로 복사합니다.
+   * `AppUpgrade` (파일)
+   * `AA_INSTALL` (폴더 전체 — 14개 파일 + `MD5SUMS`)
+   * `CP_INSTALL` (폴더 전체 — 11개 파일 + `MD5SUMS`)
+3. 안전 제거 후 차량에 삽입해 **`홈 > 설정 > 시스템 정보 > 업데이트`**를 1회 실행합니다.
+
+### 순정 SD카드 원복 / 임시 끄기
+
+* **1클릭 순정 복원**: `sd_patch/Patch-SD.cmd` → **`[2] 순정 복원`** (또는 `Patch-SD.cmd -Target E -Action restore`)
+  * `AppUpgrade.stock.bak`을 원래 `AppUpgrade`로 되돌리고 `AA_INSTALL`/`CP_INSTALL`을 제거합니다.
+* **일시 중지**: SD카드 안 `AA_INSTALL\disable` 또는 `CP_INSTALL\disable` 빈 파일을 만들면 해당 기능만 꺼집니다.
+* 자세한 설치·사용·트러블슈팅 안내는 `sd_patch/설치설명서.html` 및 `sd_patch/작업기록-최종요약.md`를 참고하세요.
 
 > ⚠️ **주의**: 본 저장소는 순정 서명 펌웨어 파일(`BIN/`, `LIB/`, `DATA/`, `HU/`)을 포함하지 않으며, 안전 관련 ADAS/SCC CAN ID에는 어떠한 메시지도 송신하지 않습니다.

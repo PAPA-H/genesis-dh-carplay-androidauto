@@ -17,7 +17,7 @@
 3) 자동 감지된 내비 SD카드(예: E:\)를 확인하고 [1] 패치 적용을 선택합니다.
    - MBR 파티션(Offset > 0, MbrType 11/12) 및 여유 공간을 자동 검사합니다.
    - 새 업데이트의 순정 AppUpgrade(ELF)는 AppUpgrade.stock.bak 으로 자동 백업됩니다.
-   - AppUpgrade, CP_INSTALL(11개), AA_INSTALL(12개) 복사 후 전체 MD5를 자동 검증합니다.
+   - AppUpgrade, CP_INSTALL(11개), AA_INSTALL(14개) 복사 후 전체 MD5를 자동 검증합니다.
    ※ 만약 "Superfloppy (Offset=0)" 또는 "MbrType/GPT 오류" 경고가 뜨면:
       차량이 SD카드 자체를 마운트하지 못합니다.
       정상 SD카드(또는 PC 다운로드 폴더)와 함께 [4] 또는 Compare-Fix-SD.cmd 를 실행해
