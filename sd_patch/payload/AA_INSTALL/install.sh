@@ -19,9 +19,9 @@ if command -v md5sum >/dev/null 2>&1; then
   md5sum -c MD5SUMS >/dev/null 2>&1 || { md5sum -c MD5SUMS; fail "묶음 파일이 손상됐습니다"; }
   say "파일 검사 통과"
 fi
-FILES="aahu run-aahu.sh start-aa.sh aa-video.sh aa-voice.sh aa-mic.sh aa-mix.py aa-hud.py dh-ui.py uninstall.sh use-usb aahu.conf.example VERSION"
-# room for the files + 3 MB for the log (aahu.log + aahu.log.old)
-need=$(( $(cat $FILES | wc -c) / 1024 + 3072 ))
+FILES="aahu dh-h264dec run-aahu.sh start-aa.sh aa-video.sh aa-voice.sh aa-mic.sh aa-mix.py aa-hud.py dh-ui.py uninstall.sh use-usb aahu.conf.example VERSION"
+# room for the files (rounded up KB) + 3 MB for the log (aahu.log + aahu.log.old)
+need=$(( ( $(cat $FILES | wc -c) + 1023 ) / 1024 + 3072 ))
 free=$(df -Pk "$R/rw_data" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}')
 say "/rw_data 남은 공간 ${free:-알 수 없음} KB, 필요 ${need} KB"
 [ -z "$free" ] || [ "$free" -ge "$need" ] || fail "/rw_data 공간이 부족합니다 (남은 ${free} KB, 필요 ${need} KB)"
@@ -31,8 +31,20 @@ for f in $FILES; do
   cp "$SRC/$f" "$DST/.$f.tmp" && mv -f "$DST/.$f.tmp" "$DST/$f" || fail "$f 복사 실패"
 done
 [ -f "$SRC/MD5SUMS" ] && { cp "$SRC/MD5SUMS" "$DST/.MD5SUMS.tmp" && mv -f "$DST/.MD5SUMS.tmp" "$DST/MD5SUMS" 2>/dev/null; }
-chmod 755 "$DST/aahu" "$DST/run-aahu.sh" "$DST/start-aa.sh" "$DST/aa-video.sh" "$DST/aa-voice.sh" "$DST/aa-mic.sh" "$DST/aa-mix.py" "$DST/aa-hud.py" "$DST/dh-ui.py" "$DST/uninstall.sh"
-rm -f "$DST/disable" "$DST/auto-480p" /tmp/aa-res-480p 2>/dev/null || true
+chmod 755 "$DST/aahu" "$DST/dh-h264dec" "$DST/run-aahu.sh" "$DST/start-aa.sh" "$DST/aa-video.sh" "$DST/aa-voice.sh" "$DST/aa-mic.sh" "$DST/aa-mix.py" "$DST/aa-hud.py" "$DST/dh-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
+rm -f "$DST/disable" "$DST/auto-480p" "$DST/res-mode" 2>/dev/null || true
+if [ -z "$R" ]; then
+  rm -f /tmp/aa-res-480p /tmp/aa-nativedec-failed /tmp/aa-nativedec-transient 2>/dev/null || true
+  "$DST/dh-h264dec" -b /dev/null >/dev/null 2>&1
+  DRC=$?
+  case "$DRC" in
+    0) say "dh-h264dec 실행 점검 통과" ;;
+    126|127|132)
+      say "경고: dh-h264dec 점검 rc=$DRC -> gst-launch 폴백으로 자동 전환"
+      printf 'smoke_rc=%s\n' "$DRC" > /tmp/aa-nativedec-failed 2>/dev/null || true
+      ;;
+  esac
+fi
 say "파일 복사: $DST ($(cat "$DST/VERSION"))"
 if [ ! -f "$M" ]; then
   printf '#!/bin/sh\n' > "$M" || fail "$M 를 만들 수 없습니다"

@@ -188,13 +188,13 @@ if [ -n "$LOGSD" ]; then
     echo "=== snapshot $(date 2>/dev/null) ==="
     echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
     echo "--- mount (after remount) ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
-    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|start-im|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
+    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dh-h264dec|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|start-im|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
     echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
     echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/imirror ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
     echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' | tail -n 80
     echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
-    for tf in /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /rw_data/aahu/res-mode /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt; do
+    for tf in /rw_data/aahu/video-mode.log /rw_data/imirror/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /tmp/aa-active-dec /tmp/aa-nativedec-failed /tmp/im-nativedec-failed /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt; do
       [ -f "$tf" ] || continue
       echo "--- $tf ---"
       tail -n 120 "$tf" 2>/dev/null
@@ -416,7 +416,7 @@ if [ "$FAIL" = 0 ]; then
   VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-22 oem-v7.5-beta")
   log "done"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.5-beta HD/480 + iMirror v1.1)"
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.5-beta 720p NativeDec + iMirror v1.1)"
   exit 0
 else
   log "one or more bundles FAILED"

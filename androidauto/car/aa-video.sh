@@ -1,20 +1,25 @@
 #!/bin/sh
-# Android Auto video sink wrapper (v7.5-beta: HD 720p default, user HD/480 toggle, NEVER auto-480p):
+# Android Auto video sink wrapper (v7.5-beta: VA-API -> native FFmpeg 4.4 XvShm -> legacy gst-launch):
 # 1. Closes inherited FDs 3..9 (strictly < 10 for POSIX dash safety).
 # 2. force-aspect-ratio=false so 800x480 stretches cleanly to 1280x720 with 0px touch offset.
-# 3. Persists diagnostics to /rw_data/aahu/video-mode.log (survives reboot, rotated at 32KB).
-# 4. Runs gst-launch-0.10 at nice -n 0 so audio (nice -n -10) and touch (-5) ALWAYS preempt video!
-# 5. On 720p HD, tries VA-API (vaapidecode ! vaapidownload ! xvimagesink) first; if it fails (<5s
-#    or non-zero), sets ONLY /tmp/aa-hwdec-failed and stays in 720p SW ffdec_h264 (never drops to 480p!).
+# 3. Writes /tmp/aa-active-dec (vaapi|native|gst) so aahu.c routes stalls/errors accurately.
+# 4. Persists diagnostics to /rw_data/aahu/video-mode.log (rotated at 32KB).
+# 5. Native dh-h264dec kill-switch: /rw_data/aahu/disable-nativedec or /navi/AA_INSTALL/disable-nativedec.
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
+D=$(cd "$(dirname "$0")" && pwd)
 for fd in /proc/$$/fd/*; do
   f=${fd##*/}
   case "$f" in ''|*[!0-9]*) continue ;; esac
   [ "$f" -gt 2 ] && [ "$f" -lt 10 ] && eval "exec $f>&-" 2>/dev/null
 done
 if [ -n "${AAHU_VIDEO_CUSTOM:-}" ]; then
+  printf 'custom\n' > /tmp/aa-active-dec.tmp 2>/dev/null && mv -f /tmp/aa-active-dec.tmp /tmp/aa-active-dec 2>/dev/null || true
   exec sh -c "$AAHU_VIDEO_CUSTOM"
 fi
+
+set_active_dec() {
+  printf '%s\n' "$1" > /tmp/aa-active-dec.tmp 2>/dev/null && mv -f /tmp/aa-active-dec.tmp /tmp/aa-active-dec 2>/dev/null || true
+}
 
 VLOG=/rw_data/aahu/video-mode.log
 if [ -f "$VLOG" ] && [ "$(wc -c < "$VLOG" 2>/dev/null)" -gt 32768 ]; then
@@ -27,22 +32,14 @@ if [ -r /tmp/aa-active-res ]; then
   case "$R" in 480*) ACT_RES=480p ;; *) ACT_RES=720p ;; esac
 fi
 
-DEC_OPT=""
-if [ -r /tmp/aa-gst-dec.opt ]; then
-  DEC_OPT=$(cat /tmp/aa-gst-dec.opt 2>/dev/null)
-elif command -v gst-inspect-0.10 >/dev/null 2>&1; then
-  INS=$(gst-inspect-0.10 ffdec_h264 2>/dev/null || true)
-  printf '%s\n' "$INS" | grep -q 'max-threads' && DEC_OPT="max-threads=2"
-  printf '%s\n' "$INS" | grep -q 'direct-rendering' && DEC_OPT="${DEC_OPT:+$DEC_OPT }direct-rendering=true"
-fi
-
-# Try VA-API HW decode on 720p HD unless disabled or already failed this boot
+# 1. Try VA-API HW decode on 720p HD unless disabled or already failed this boot
 if [ "$ACT_RES" = "720p" ] \
    && [ -f /tmp/aa-has-vaapi ] \
    && [ ! -f /tmp/aa-hwdec-failed ] \
    && [ ! -e /rw_data/aahu/disable-hwdec ] \
    && [ ! -e /navi/AA_INSTALL/disable-hwdec ]; then
   T0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+  set_active_dec vaapi
   echo "$(date 2>/dev/null) trying 720p VA-API: vaapidecode ! vaapidownload ! xvimagesink" >> "$VLOG" 2>/dev/null
   nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! vaapidecode ! vaapidownload ! xvimagesink sync=false qos=false force-aspect-ratio=false 2>>"$VLOG"
   RC=$?
@@ -52,10 +49,56 @@ if [ "$ACT_RES" = "720p" ] \
     exit 0
   fi
   echo "hwdec_exit rc=$RC dt=$DT" > /tmp/aa-hwdec-failed 2>/dev/null
-  echo "$(date 2>/dev/null) VA-API failed (rc=$RC dt=${DT}s) -> exiting so aahu restarts clean 720p SW from SPS/PPS+IDR" >> "$VLOG" 2>/dev/null
+  echo "$(date 2>/dev/null) VA-API failed (rc=$RC dt=${DT}s) -> exiting so aahu restarts clean SW from SPS/PPS+IDR" >> "$VLOG" 2>/dev/null
   exit 1
 fi
 
-echo "$(date 2>/dev/null) running SW ($ACT_RES): ffdec_h264 $DEC_OPT ! xvimagesink (nice=0, force-aspect-ratio=false)" >> "$VLOG" 2>/dev/null
+# 2. Try standalone native FFmpeg 4.4.9 SSSE3 + XvShm decoder (BOTH 720p and 480p)
+if [ -x "$D/dh-h264dec" ] \
+   && [ ! -f /tmp/aa-nativedec-failed ] \
+   && [ ! -e /rw_data/aahu/disable-nativedec ] \
+   && [ ! -e /navi/AA_INSTALL/disable-nativedec ]; then
+  set_active_dec native
+  echo "$(date 2>/dev/null) running native ($ACT_RES): dh-h264dec -w 1280 -h 720 -t 1 -l default (nice=0)" >> "$VLOG" 2>/dev/null
+  nice -n 0 "$D/dh-h264dec" -w 1280 -h 720 -t 1 -l default 2>>"$VLOG"
+  RC=$?
+  case "$RC" in
+    0|143|130)
+      rm -f /tmp/aa-nativedec-transient 2>/dev/null || true
+      exit 0
+      ;;
+    31)
+      echo "$(date 2>/dev/null) dh-h264dec transient restart (rc=31) -> keeping native enabled" >> "$VLOG" 2>/dev/null
+      exit 1
+      ;;
+    21|23|30)
+      if [ -f /tmp/aa-nativedec-transient ]; then
+        printf 'native_rc=%s_twice\n' "$RC" > /tmp/aa-nativedec-failed.tmp 2>/dev/null && mv -f /tmp/aa-nativedec-failed.tmp /tmp/aa-nativedec-failed 2>/dev/null || true
+        echo "$(date 2>/dev/null) dh-h264dec transient rc=$RC twice -> disabled for boot, restarting into gst-launch" >> "$VLOG" 2>/dev/null
+      else
+        : > /tmp/aa-nativedec-transient 2>/dev/null || true
+        echo "$(date 2>/dev/null) dh-h264dec transient rc=$RC (1st strike) -> retrying native" >> "$VLOG" 2>/dev/null
+      fi
+      exit 1
+      ;;
+    *)
+      printf 'native_rc=%s\n' "$RC" > /tmp/aa-nativedec-failed.tmp 2>/dev/null && mv -f /tmp/aa-nativedec-failed.tmp /tmp/aa-nativedec-failed 2>/dev/null || true
+      echo "$(date 2>/dev/null) dh-h264dec failed (rc=$RC) -> disabled for boot, restarting into gst-launch" >> "$VLOG" 2>/dev/null
+      exit 1
+      ;;
+  esac
+fi
+
+# 3. Legacy gst-launch-0.10 fallback (ffdec_h264 -> xvimagesink -> ximagesink)
+DEC_OPT=""
+if [ -r /tmp/aa-gst-dec.opt ]; then
+  DEC_OPT=$(cat /tmp/aa-gst-dec.opt 2>/dev/null)
+elif command -v gst-inspect-0.10 >/dev/null 2>&1; then
+  INS=$(gst-inspect-0.10 ffdec_h264 2>/dev/null || true)
+  printf '%s\n' "$INS" | grep -q 'max-threads' && DEC_OPT="max-threads=2"
+  printf '%s\n' "$INS" | grep -q 'direct-rendering' && DEC_OPT="${DEC_OPT:+$DEC_OPT }direct-rendering=true"
+fi
+set_active_dec gst
+echo "$(date 2>/dev/null) running legacy SW ($ACT_RES): ffdec_h264 $DEC_OPT ! xvimagesink (nice=0, force-aspect-ratio=false)" >> "$VLOG" 2>/dev/null
 nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 $DEC_OPT ! xvimagesink sync=false qos=false force-aspect-ratio=false \
   || exec nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 $DEC_OPT ! ffmpegcolorspace ! videoscale ! ximagesink sync=false qos=false force-aspect-ratio=false

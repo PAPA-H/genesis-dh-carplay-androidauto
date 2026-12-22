@@ -1,11 +1,11 @@
 0ea9f0fc0bb71e9f98c79ea676620340  VERSION
-b22ab7ae151ed8378e4b7712152e8693  cp-audio.sh
-ff8d955e11a856603f25b155e3f99d34  cp-mic.sh
-bb6f9fd498cb28048fb4cbed1e446af1  cp-video.sh
-c266a8adbb5f9d087cf317bde3a2d37e  dh-ui.py
+d24661bc4611221196ac58a99d523c43  cp-audio.sh
+67d441cec68e12e9f73411c7ee1db3d5  cp-mic.sh
+98adf55a0fc57e8633d393f8859757a5  cp-video.sh
+e76d467cb521ad994efd2fe10f7690aa  dh-ui.py
 6363584722da203ef24b989d3d4e3dc0  dhcp
 6d4bfb8c3db3b52e44b22f680c7e72ff  dhcp.conf.example
-05882af1c3d4cc582769862e85113e78  install.sh
+f9c86371d63762e4d5b92c1e4608f66a  install.sh
 ceb0c620fdd5a7f29762b2714d9ac9f5  run-dhcp.sh
 878974bb5d357bff1d0a65408fe6acbb  start-cp.sh
 c15400cf09a12f13f97c15ae882ad042  uninstall.sh

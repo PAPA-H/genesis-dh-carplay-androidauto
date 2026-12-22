@@ -544,6 +544,7 @@ def main():
     libx.XStoreName(dpy, ban_win, b'DHIMirrorBanner')
     ban_gc = libx.XCreateGC(dpy, ban_win, 0, None)
     ban_lines = ['', '']
+    last_ban_drawn = None
     def draw_ban():
         libx.XSetForeground(dpy, ban_gc, ban_bg)
         libx.XFillRectangle(dpy, ban_win, ban_gc, 0, 0, BAN_W, BAN_H)
@@ -568,6 +569,14 @@ def main():
     libx.XStoreName(dpy, marker_win, b'DHIMStackMarker')
 
     our_wins = set([btn_win, exit_win, ban_win, host_win, marker_win])
+    win_cls_cache = {}
+    KNOWN_STOCK_CLASSES = set([
+        'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
+        'AppStandBy', 'AppPhone', 'AppBluetooth', 'AppDmb', 'AppMobileTv', 'UIStateManagerDaemon',
+        'StatusBar', 'AppStatusBar', 'AppClimate', 'AppVehicle', 'AppBlueLink', 'AppVoice', 'AppVR', 'AppSXM',
+    ])
+    last_aahu_chk_ts = 0.0
+    aahu_alive_cached = True
 
     th = threading.Thread(target=touch_loop)
     th.daemon = True
@@ -670,6 +679,10 @@ def main():
                 continue
 
             wins = query_tree()
+            win_set = set(wins)
+            for old_w in list(win_cls_cache.keys()):
+                if old_w not in win_set:
+                    del win_cls_cache[old_w]
             camera_up = False
             real_video = 0
             real_video_viewable = False
@@ -693,10 +706,30 @@ def main():
                     continue
                 viewable = (wa.map_state == 2)
                 if viewable: top_view = w
-                c1, c2 = x_get_classes(dpy, w)
-                if viewable and (c1 == 'AppCamera' or c2 == 'AppCamera'):
-                    camera_up = True
-                    continue
+                # SAFETY-CRITICAL: Never trust cached WM_CLASS on viewable fullscreen windows (a window
+                # that mutates its WM_CLASS to AppCamera must be detected immediately!), and never cache empty.
+                is_full = (wa.width >= SCR_W - 80 and wa.height >= SCR_H - 40)
+                wpair = None if (viewable and is_full) else win_cls_cache.get(w)
+                if not wpair:
+                    c1, c2 = x_get_classes(dpy, w)
+                    if c1 or c2:
+                        wpair = (c1, c2)
+                        win_cls_cache[w] = wpair
+                    else:
+                        wpair = ('', '')
+                c1, c2 = wpair
+                if c1 or c2:
+                    if (c1 in KNOWN_STOCK_CLASSES) or (c2 in KNOWN_STOCK_CLASSES):
+                        if viewable:
+                            if c1 == 'AppCamera' or c2 == 'AppCamera':
+                                camera_up = True
+                            elif wa.width >= SCR_W and wa.height >= SCR_H:
+                                cur_stock_full.append(w)
+                                cur_stock_classes[w] = (c1 or c2)
+                                if seen_marker:
+                                    stock_above_marker = True
+                                    stock_above_marker_clss.add(c1 or c2)
+                        continue
                 wname = x_fetch_name(dpy, w)
                 if wname.startswith('gst-launch') and wa.width >= 200 and wa.height >= 200:
                     real_video = w
@@ -759,11 +792,16 @@ def main():
                 if btn_mapped: libx.XUnmapWindow(dpy, btn_win); btn_mapped = False
                 state['btn_visible'] = False
                 pending_start_ts = now
+                last_aahu_chk_ts = 0.0
+                aahu_alive_cached = True
                 ban_lines = ['iPhone Mirror: Preparing display...', 'Waiting for background service to yield (HOME to cancel)']
-                libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True
+                libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True; last_ban_drawn = tuple(ban_lines)
 
             if pending_start_ts > 0.0:
-                if not has_proc_named('aahu'):
+                if (now - last_aahu_chk_ts >= 0.25) or (now < last_aahu_chk_ts):
+                    last_aahu_chk_ts = now
+                    aahu_alive_cached = has_proc_named('aahu')
+                if not aahu_alive_cached:
                     with state_lock:
                         if state['trigger_stop'] or (not state['pending_start']) or (not state['running']):
                             cancelled = True
@@ -860,9 +898,9 @@ def main():
                         terminal_err_ts = 0.0
                         host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('terminal: ' + st)
                     elif (not ban_mapped) or (top_view != ban_win and now - last_raise_ts >= 0.5):
-                        libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True; last_raise_ts = now
-                    else:
-                        draw_ban()
+                        libx.XMapRaised(dpy, ban_win); draw_ban(); ban_mapped = True; last_raise_ts = now; last_ban_drawn = tuple(ban_lines)
+                    elif tuple(ban_lines) != last_ban_drawn:
+                        draw_ban(); last_ban_drawn = tuple(ban_lines)
             elif pending_start_ts <= 0.0:
                 terminal_err_ts = 0.0
                 set_ui_shown(False)

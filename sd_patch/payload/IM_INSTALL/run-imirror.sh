@@ -22,11 +22,16 @@ mkdir -p "$GST_DIR" "$D/lockdown"
 chmod 700 "$GST_DIR" "$D/lockdown" 2>/dev/null || true
 export GST_REGISTRY="$GST_DIR/im-registry.bin"
 for p in coreelements ffmpeg ffmpegcolorspace ximagesink xvimagesink videoscale typefindfunctions videoparsersbad h264parse; do
-  [ -e "/usr/lib/gstreamer-0.10/libgst$p.so" ] && ln -sf "/usr/lib/gstreamer-0.10/libgst$p.so" "$GST_DIR/" 2>/dev/null
+  [ -e "/usr/lib/gstreamer-0.10/libgst$p.so" ] && [ ! -L "$GST_DIR/libgst$p.so" ] && ln -sf "/usr/lib/gstreamer-0.10/libgst$p.so" "$GST_DIR/" 2>/dev/null
 done
 export GST_PLUGIN_SYSTEM_PATH="$GST_DIR"
-if command -v gst-inspect-0.10 >/dev/null 2>&1 && gst-inspect-0.10 ffdec_h264 2>/dev/null | grep -q 'max-threads'; then
-  printf '%s' "max-threads=2" > /tmp/im-gst-dec.opt 2>/dev/null
+if [ ! -f /tmp/im-gst-probed ]; then
+  DEC_OPT=""
+  if command -v gst-inspect-0.10 >/dev/null 2>&1 && gst-inspect-0.10 ffdec_h264 2>/dev/null | grep -q 'max-threads'; then
+    DEC_OPT="max-threads=2"
+  fi
+  printf '%s' "$DEC_OPT" > /tmp/im-gst-dec.opt.tmp 2>/dev/null && mv -f /tmp/im-gst-dec.opt.tmp /tmp/im-gst-dec.opt 2>/dev/null
+  : > /tmp/im-gst-probed 2>/dev/null || true
 fi
 
 EV=${IMIRROR_TOUCH:-$(awk '

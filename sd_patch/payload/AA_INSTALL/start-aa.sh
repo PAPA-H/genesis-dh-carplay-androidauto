@@ -56,6 +56,9 @@ rotate_live() {
       chmod 666 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
     fi
   fi
+  if [ -f "$D/video-mode.log" ] && [ "$(wc -c < "$D/video-mode.log" 2>/dev/null)" -gt 65536 ]; then
+    cp -f "$D/video-mode.log" "$D/video-mode.log.old" 2>/dev/null && cp /dev/null "$D/video-mode.log" 2>/dev/null
+  fi
   cap_voice_err
 }
 cp_alive() {
@@ -202,7 +205,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/aahu/video-mode.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -226,12 +229,12 @@ dump_oplog() {
       fi
       RTMP=/tmp/op-latest.tmp
       DMESG_ALL=/tmp/aa-dmesg.tmp
-      rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw.tmp /tmp/aa-oplog.sig.tmp
+      rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw-op.tmp /tmp/aa-oplog.sig.tmp
       dmesg 2>/dev/null > "$DMESG_ALL"
       {
         echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d" " -f1 /proc/uptime 2>/dev/null) ==="
         echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION /rw_data/imirror/VERSION 2>/dev/null
-        echo "--- res/im status ---"; printf "res-mode=%s active-res=%s im-status=%s\n" "$(cat /rw_data/aahu/res-mode 2>/dev/null || echo 720p)" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)"
+        echo "--- res/im status ---"; printf "active-res=%s active-dec=%s nativedec-fail=%s im-nativedec-fail=%s im-status=%s\n" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/aa-active-dec 2>/dev/null || echo none)" "$(cat /tmp/aa-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)"
         echo "--- uptime / load / mem ---"
         cat /proc/uptime /proc/loadavg 2>/dev/null
         free 2>/dev/null || head -n 5 /proc/meminfo 2>/dev/null
@@ -239,7 +242,7 @@ dump_oplog() {
         echo "--- ps (top 15 unfiltered CPU) ---"
         (ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu 2>/dev/null || ps -eo pid,pcpu,pmem,rss,comm 2>/dev/null) | head -n 16
         echo "--- ps (AA/CP/OEM) ---"
-        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|gst-launch|start-aa|start-cp|start-im|AppNavi|AppMedia|AppVR|Overlay2|Xorg" | grep -v grep
+        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dh-h264dec|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|gst-launch|start-aa|start-cp|start-im|AppNavi|AppMedia|AppVR|Overlay2|Xorg" | grep -v grep
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
         echo "--- video mode log (tail 40) ---"
@@ -254,7 +257,7 @@ dump_oplog() {
             amixer -c 0 contents 2>/dev/null | head -n 120 || true
             amixer -c 1 scontrols 2>/dev/null || true
             amixer -c 1 contents 2>/dev/null | head -n 80 || true
-          } > /tmp/aa-audio-hw.tmp 2>/dev/null && mv -f /tmp/aa-audio-hw.tmp /tmp/aa-audio-hw.txt 2>/dev/null
+          } > /tmp/aa-audio-hw-op.tmp 2>/dev/null && mv -f /tmp/aa-audio-hw-op.tmp /tmp/aa-audio-hw.txt 2>/dev/null
         fi
         cat /tmp/aa-audio-hw.txt 2>/dev/null || true
         if [ -f /rw_data/aahu/mic-diag.log ]; then

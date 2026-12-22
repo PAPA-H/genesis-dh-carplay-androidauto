@@ -1,0 +1,32 @@
+FFmpeg 4.4.9 LGPL v2.1 Notice for dh-h264dec
+==============================================
+
+`dh-h264dec` statically links `libavcodec.a` and `libavutil.a` built from
+unmodified upstream FFmpeg 4.4.9 (https://ffmpeg.org/releases/ffmpeg-4.4.9.tar.xz),
+licensed under the GNU Lesser General Public License version 2.1 or later
+(LGPL v2.1+), with GPL/nonfree components disabled.
+
+Target: 2015 Genesis DH head unit (Intel Atom E6xx, i686, SSSE3 max, glibc 2.15).
+Build container: Debian Wheezy i386 (GCC 4.7.2, NASM 2.15.05).
+
+Exact FFmpeg configure command:
+  ./configure \
+    --prefix=/work/ff_install \
+    --arch=x86 --cpu=atom \
+    --extra-cflags="-O2 -march=atom -fno-pic -fno-pie" \
+    --extra-ldflags="-fno-pie" \
+    --enable-static --disable-shared \
+    --disable-autodetect --disable-programs --disable-doc \
+    --disable-everything --disable-network \
+    --disable-avdevice --disable-avformat --disable-avfilter \
+    --disable-swresample --disable-swscale --disable-postproc \
+    --enable-pthreads --enable-asm --enable-x86asm --enable-inline-asm \
+    --x86asmexe=/usr/local/bin/nasm \
+    --enable-mmx --enable-sse --enable-sse2 --enable-sse3 --enable-ssse3 \
+    --disable-sse4 --disable-sse42 --disable-avx --disable-avx2 \
+    --disable-fma3 --disable-fma4 --disable-xop --disable-aesni \
+    --enable-decoder=h264 --enable-parser=h264
+
+Corresponding source code for `dh-h264dec.c` is provided alongside this notice
+in `androidauto/src/dh-h264dec.c` so any user may rebuild or relink against an
+updated LGPL-compatible FFmpeg 4.4.x release.

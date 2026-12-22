@@ -284,7 +284,7 @@ static int vwr_is_idle(void)
 }
 
 /* Non-blocking enqueue: returns 1 if queued, 0 if full or hidden (caller drops to next IDR) */
-static int vwr_try_enqueue(uint8_t *owned_buf, size_t len)
+static int vwr_try_enqueue(uint8_t *owned_buf, size_t len, int is_idr)
 {
     if (!video_cmd || !vwr_started) { free(owned_buf); return 1; }
     pthread_mutex_lock(&vwr_lock);
@@ -294,9 +294,20 @@ static int vwr_try_enqueue(uint8_t *owned_buf, size_t len)
         return 0;
     }
     if (vwr_cnt >= VWR_SLOTS) {
-        pthread_mutex_unlock(&vwr_lock);
-        free(owned_buf);
-        return 0;
+        if (is_idr) {
+            /* Evict obsolete queued frames so a fresh IDR enters cleanly */
+            while (vwr_cnt > 0) {
+                free(vwr_q[vwr_head].buf);
+                vwr_q[vwr_head].buf = NULL;
+                vwr_head = (vwr_head + 1) % VWR_SLOTS;
+                vwr_cnt--;
+            }
+            vwr_head = vwr_tail = 0;
+        } else {
+            pthread_mutex_unlock(&vwr_lock);
+            free(owned_buf);
+            return 0;
+        }
     }
     vwr_q[vwr_tail].buf = owned_buf;
     vwr_q[vwr_tail].len = len;
@@ -365,7 +376,10 @@ static void *vwr_thread(void *arg)
             } else {
                 lg("video sink spawn FAILED");
                 free(it.buf);
-                pthread_mutex_lock(&vwr_lock); vwr_busy = 0; pthread_mutex_unlock(&vwr_lock);
+                pthread_mutex_lock(&vwr_lock);
+                vwr_gen++;
+                vwr_busy = 0;
+                pthread_mutex_unlock(&vwr_lock);
                 usleep(250000);
                 continue;
             }
@@ -433,8 +447,7 @@ static void *xwin_thread(void *arg)
     typedef struct { char *res_name, *res_class; } XCH;
     void *(*xopen)(const char *) = dlsym(lib, "XOpenDisplay");
     void *(*xseterr)(int (*)(void *, void *)) = dlsym(lib, "XSetErrorHandler");
-    XID (*xroot)(void *, int) = dlsym(lib, "XDefaultRootWindow");
-    int (*xscr)(void *) = dlsym(lib, "XDefaultScreen");
+    XID (*xroot)(void *) = dlsym(lib, "XDefaultRootWindow");
     int (*xtree)(void *, XID, XID *, XID *, XID **, unsigned *) = dlsym(lib, "XQueryTree");
     int (*xattr)(void *, XID, XWA *) = dlsym(lib, "XGetWindowAttributes");
     int (*xcls)(void *, XID, XCH *) = dlsym(lib, "XGetClassHint");
@@ -444,12 +457,12 @@ static void *xwin_thread(void *arg)
     int (*xsync)(void *, int) = dlsym(lib, "XSync");
     int (*xflush)(void *) = dlsym(lib, "XFlush");
     int (*xfree)(void *) = dlsym(lib, "XFree");
-    if (!xopen || !xtree || !xattr || !xcls || !xname || !xmapraised || !xunmap || !xsync || !xflush || !xfree) return NULL;
+    if (!xopen || !xroot || !xtree || !xattr || !xcls || !xname || !xmapraised || !xunmap || !xsync || !xflush || !xfree) return NULL;
     if (xseterr) xseterr(x_ignore_err);
     void *dpy = NULL;
     for (int i = 0; i < 40 && running && !dpy; i++) { dpy = xopen(NULL); if (!dpy) usleep(500000); }
     if (!dpy) return NULL;
-    XID root = xroot(dpy, xscr(dpy));
+    XID root = xroot(dpy);
     int was_want = 0;
     while (running) {
         if (!want_active && !was_want) {
@@ -1651,7 +1664,12 @@ static void cmio_handle_fdsc(cmio_t *c, const uint8_t *p, size_t n)
         if (d49 && vm1 == M_DICT) {
             const uint8_t *d105 = idxdict_find(d49, vl1, M_DICT, 105, &vm2, &vl2);
             if (d105 && vm2 == M_DATV && vl2 > 8) {
-                if (parse_avcc_to_annexb(d105 + 8, vl2 - 8, &c->sps_pps, &c->nal_len_bytes) == 0) {
+                buf_t tmp_sps = { 0 };
+                int tmp_nlb = 4;
+                if (parse_avcc_to_annexb(d105 + 8, vl2 - 8, &tmp_sps, &tmp_nlb) == 0) {
+                    free(c->sps_pps.p);
+                    c->sps_pps = tmp_sps;
+                    c->nal_len_bytes = tmp_nlb;
                     c->sent_sps_pps = 0;
                     if (w != c->cur_w || h != c->cur_h) {
                         lg("video format %ux%u (was %ux%u), SPS+PPS=%zuB -> clean sink reset",
@@ -1661,6 +1679,8 @@ static void cmio_handle_fdsc(cmio_t *c, const uint8_t *p, size_t n)
                         c->wait_next_idr = 1;
                         set_status("STREAMING %ux%u", w, h);
                     }
+                } else {
+                    free(tmp_sps.p);
                 }
             }
         }
@@ -1723,10 +1743,11 @@ static void cmio_handle_sdat(cmio_t *c, const uint8_t *sdat, size_t sn)
     uint8_t *au = malloc(cap);
     if (!au) return;
     size_t outn = 0;
+    int incl_sps = 0;
     if ((has_idr || !c->sent_sps_pps) && c->sps_pps.n > 0) {
         memcpy(au + outn, c->sps_pps.p, c->sps_pps.n);
         outn += c->sps_pps.n;
-        c->sent_sps_pps = 1;
+        incl_sps = 1;
     }
     off = 0;
     while (sn - off >= (size_t)nlb) {
@@ -1742,7 +1763,8 @@ static void cmio_handle_sdat(cmio_t *c, const uint8_t *sdat, size_t sn)
     if (outn == 0) { free(au); return; }
     memcpy(au + outn, aud, 6); outn += 6;
 
-    if (vwr_try_enqueue(au, outn)) {
+    if (vwr_try_enqueue(au, outn, has_idr)) {
+        if (incl_sps) c->sent_sps_pps = 1;
         if (has_idr) { c->wait_next_idr = 0; c->wait_idr_since_ms = 0; }
         c->frames++;
         c->bytes += (unsigned long)outn;
@@ -1775,6 +1797,7 @@ static void cmio_handle_feed(cmio_t *c, const uint8_t *payload, size_t plen)
     if (plen < 8 || rd_le32(payload + 4) != M_SBUF) return;
     uint32_t slen = rd_le32(payload);
     if (slen > plen) slen = (uint32_t)plen;
+    if (slen < 8) return;
     size_t off = 8;
     const uint8_t *sdat = NULL; size_t sdat_n = 0;
     while (slen - off >= 8) {
@@ -1897,6 +1920,11 @@ static int run_cmio_loop(xport_t *qt_xp, int enforce_want_active)
         int r = xp_read(qt_xp, tmp, sizeof tmp, c.need_pending ? 20 : 300);
         if (r < 0) { lg("CMIO transport read error"); rc = -1; break; }
         if (r == 0) {
+            if (c.wait_next_idr && c.wait_idr_since_ms > 0 && mono_ms() - c.wait_idr_since_ms > 3000) {
+                lg("idle wait_next_idr >3s -> requesting clean CMIO reconnect for fresh IDR");
+                rc = -1;
+                break;
+            }
             /* Static/locked iPhone sends 0 packets when HPA1 is omitted; probe USB liveness instead of killing! */
             if (mono_ms() - last_rx_ms > 5000) {
                 last_rx_ms = mono_ms();

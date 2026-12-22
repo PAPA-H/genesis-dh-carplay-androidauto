@@ -31,7 +31,7 @@ for f in $FILES; do
   cp "$SRC/$f" "$DST/.$f.tmp" && mv -f "$DST/.$f.tmp" "$DST/$f" || fail "$f 복사 실패"
 done
 [ -f "$SRC/MD5SUMS" ] && { cp "$SRC/MD5SUMS" "$DST/.MD5SUMS.tmp" && mv -f "$DST/.MD5SUMS.tmp" "$DST/MD5SUMS" 2>/dev/null; }
-chmod 755 "$DST/dhcp" "$DST/run-dhcp.sh" "$DST/start-cp.sh" "$DST/cp-video.sh" "$DST/cp-audio.sh" "$DST/cp-mic.sh" "$DST/dh-ui.py" "$DST/uninstall.sh"
+chmod 755 "$DST/dhcp" "$DST/run-dhcp.sh" "$DST/start-cp.sh" "$DST/cp-video.sh" "$DST/cp-audio.sh" "$DST/cp-mic.sh" "$DST/dh-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
 rm -f "$DST/disable"
 say "파일 복사: $DST ($(cat "$DST/VERSION"))"
 if [ ! -f "$M" ]; then

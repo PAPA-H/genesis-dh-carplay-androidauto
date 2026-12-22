@@ -403,9 +403,6 @@ BT_AUDIO   = (sys.argv[9] == '1') if len(sys.argv) > 9 else False
 
 # Empty black dead-space in dhavn_wm status bar between [Home] (8..140) and center clock (555..735)
 BTN_X, BTN_Y, BTN_W, BTN_H = 160, 22, 132, 48
-# Floating [ HD ] / [ 480 ] Resolution Toggle Pill (AA mode only, left of NAV volume pill)
-RES_X, RES_Y, RES_W, RES_H = 1002, 12, 64, 46
-RES_MODE_PATH = '/rw_data/aahu/res-mode'
 # Floating Independent AA Navigation Volume Pill (top-right corner, only shown while AA video is active)
 NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1076, 12, 188, 46
 NAVI_VOL_PATH = '/rw_data/aahu/navi-vol'
@@ -424,36 +421,16 @@ def _load_navi_vol():
         pass
     return 15
 
-def _load_res_mode():
-    for fp in ('/navi/AA_INSTALL/force-480p', '/rw_data/aahu/force-480p'):
-        if os.path.exists(fp):
-            return '480'
-    for fp in ('/navi/AA_INSTALL/force-720p', '/rw_data/aahu/force-720p'):
-        if os.path.exists(fp):
-            return '720'
-    try:
-        f = open(RES_MODE_PATH, 'r')
-        s = f.read().strip()
-        f.close()
-        if s.startswith('480'):
-            return '480'
-    except Exception:
-        pass
-    return '720'
-
 _init_nvol = _load_navi_vol()
-_init_res = _load_res_mode()
 state = {
     'ui_shown': False,
     'user_active': False,
     'btn_visible': False,
     'nvol_visible': False,
-    'res_visible': False,
     'trigger_activate': False,
     'trigger_deactivate': False,
     'deactivate_reason': '',
     'last_tap_ts': 0.0,
-    'last_res_tap_ts': 0.0,
     'last_dis_input_ts': 0.0,
     'running': True,
     'send_bt_audio': False,
@@ -462,10 +439,6 @@ state = {
     'aa_navi_prev': _init_nvol if _init_nvol > 0 else 15,
     'aa_navi_dirty': False,
     'aa_navi_sync_send': True,
-    'aa_res': _init_res,
-    'aa_res_dirty': False,
-    'aa_res_sync_send': False,
-    'aa_res_pending': '',
 }
 
 _navi_lock = threading.Lock()
@@ -494,13 +467,6 @@ def _navi_pause_enabled():
     if os.path.exists('/rw_data/aahu/disable-navi-pause') or os.path.exists('/navi/AA_INSTALL/disable-navi-pause'):
         return False
     return os.path.exists('/rw_data/aahu/enable-navi-pause')
-
-def _forced_res():
-    if os.path.exists('/navi/AA_INSTALL/force-480p') or os.path.exists('/rw_data/aahu/force-480p'):
-        return '480'
-    if os.path.exists('/navi/AA_INSTALL/force-720p') or os.path.exists('/rw_data/aahu/force-720p'):
-        return '720'
-    return ''
 
 def _write_navi_paused_file(navi_pid):
     tmp = NAVI_PAUSE_FILE + '.tmp'
@@ -986,7 +952,7 @@ def touch_loop():
     st_rx, st_ry = init_x, init_y
     st_down = False
     press_in_btn = False
-    pill_owner = None      # None, 'res', 'nvol', or 'cancelled'
+    pill_owner = None      # None, 'nvol', or 'cancelled'
     pill_slot = None
     pill_pt = None
     dis_held_keys = set()
@@ -1030,31 +996,6 @@ def touch_loop():
 
     def in_nvol(px, py):
         return (MODE == 'aa') and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
-
-    def in_res(px, py):
-        return (MODE == 'aa') and state['res_visible'] and (RES_X <= px < (RES_X + RES_W)) and (RES_Y <= py < (RES_Y + RES_H))
-
-    def handle_res_tap(px, py):
-        forced = _forced_res()
-        if forced:
-            log('resolution pill tap ignored (forced=%sp)' % forced)
-            if state['aa_res'] != forced:
-                state['aa_res'] = forced
-                state['aa_res_dirty'] = True
-            return
-        now_rt = time.time()
-        if now_rt - state['last_res_tap_ts'] < 1.5:
-            return
-        state['last_res_tap_ts'] = now_rt
-        nxt = '480' if state['aa_res'] == '720' else '720'
-        state['aa_res'] = nxt
-        state['aa_res_dirty'] = True
-        state['aa_res_pending'] = nxt
-        if not writer.send('R %s\n' % nxt):
-            state['aa_res_sync_send'] = True
-        else:
-            state['aa_res_sync_send'] = False
-        log('resolution pill tap (%d,%d) -> %sp' % (px, py, nxt))
 
     def handle_nvol_tap(px, py):
         cur = state['aa_navi_vol']
@@ -1108,20 +1049,22 @@ def touch_loop():
             working.pop()
         emit_mt(1, 0, working)
 
+    last_night_chk = 0.0
     try:
         while state['running'] and parent_alive():
             if writer.fd < 0:
                 night_sig = (0, 0)
+                last_night_chk = 0.0
                 if MODE == 'aa':
                     state['aa_navi_sync_send'] = True
             if writer.ensure():
-                night_sig, last_night_sent = sync_night(night_sig, last_night_sent)
+                now_nt = time.time()
+                if (now_nt - last_night_chk >= 1.0) or (now_nt < last_night_chk):
+                    last_night_chk = now_nt
+                    night_sig, last_night_sent = sync_night(night_sig, last_night_sent)
                 if MODE == 'aa' and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
-                if MODE == 'aa' and state['aa_res_sync_send'] and state['aa_res_pending']:
-                    if writer.send('R %s\n' % state['aa_res_pending']):
-                        state['aa_res_sync_send'] = False
                 if MODE == 'aa' and state['send_vr_key']:
                     if writer.send('k 84 1\nk 84 0\n'):
                         log('sent AA KEYCODE_SEARCH(84) for steering VR')
@@ -1345,22 +1288,17 @@ def touch_loop():
                         sample_logs += 1
 
                     if state['ui_shown'] and grabbed:
-                        # Single gesture owner for floating [ HD ]/[ 480 ] and AA Navi Volume pills
+                        # Single gesture owner for floating AA Navi Volume pill
                         if pill_owner is not None:
                             if len(cur_active) == 1 and cur_active[0][0] == pill_slot:
                                 pt = (cur_active[0][1], cur_active[0][2])
-                                if pill_owner == 'res' and (not in_res(pt[0], pt[1])):
+                                if pill_owner == 'nvol' and (not in_nvol(pt[0], pt[1])):
                                     pill_owner = 'cancelled'
                                     pill_pt = None
-                                elif pill_owner == 'nvol' and (not in_nvol(pt[0], pt[1])):
-                                    pill_owner = 'cancelled'
-                                    pill_pt = None
-                                elif pill_owner in ('res', 'nvol'):
+                                elif pill_owner == 'nvol':
                                     pill_pt = pt
                             elif len(cur_active) == 0:
-                                if pill_owner == 'res' and pill_pt and in_res(pill_pt[0], pill_pt[1]):
-                                    handle_res_tap(pill_pt[0], pill_pt[1])
-                                elif pill_owner == 'nvol' and pill_pt and in_nvol(pill_pt[0], pill_pt[1]):
+                                if pill_owner == 'nvol' and pill_pt and in_nvol(pill_pt[0], pill_pt[1]):
                                     handle_nvol_tap(pill_pt[0], pill_pt[1])
                                 pill_owner = None
                                 pill_slot = None
@@ -1370,13 +1308,7 @@ def touch_loop():
                                 pill_pt = None
                             continue
                         if (not prev_active) and len(cur_active) == 1:
-                            if in_res(cur_active[0][1], cur_active[0][2]):
-                                pill_owner = 'res'
-                                pill_slot = cur_active[0][0]
-                                pill_pt = (cur_active[0][1], cur_active[0][2])
-                                pend_move = None
-                                continue
-                            elif in_nvol(cur_active[0][1], cur_active[0][2]):
+                            if in_nvol(cur_active[0][1], cur_active[0][2]):
                                 pill_owner = 'nvol'
                                 pill_slot = cur_active[0][0]
                                 pill_pt = (cur_active[0][1], cur_active[0][2])
@@ -1384,7 +1316,7 @@ def touch_loop():
                                 continue
                         if prev_active and cur_active:
                             prev_ids_n = set(p[0] for p in prev_active)
-                            cur_active = [p for p in cur_active if (p[0] in prev_ids_n) or ((not in_nvol(p[1], p[2])) and (not in_res(p[1], p[2])))]
+                            cur_active = [p for p in cur_active if (p[0] in prev_ids_n) or (not in_nvol(p[1], p[2]))]
 
                         prev_map = dict((p[0], p) for p in prev_active)
                         cur_map = dict((p[0], p) for p in cur_active)
@@ -1685,30 +1617,6 @@ def main():
         libx.XDrawString(dpy, nvol_win, nvol_gc, tx, 28, txt, len(txt))
         libx.XFlush(dpy)
 
-    # 2c. Floating [ HD ] / [ 480 ] Resolution Toggle Pill (AA mode only, left of NAV volume pill)
-    res_bg_hd  = pack_rgb(depth, 0x00, 0x69, 0x5c)
-    res_bg_480 = pack_rgb(depth, 0xef, 0x6c, 0x00)
-    res_bdr    = pack_rgb(depth, 0x80, 0xcb, 0xc4)
-    res_win = libx.XCreateSimpleWindow(dpy, root, RES_X, RES_Y, RES_W, RES_H, 2, res_bdr, res_bg_hd)
-    libx.XChangeWindowAttributes(dpy, res_win, 1 << 9, ctypes.byref(swa))
-    libx.XSelectInput(dpy, res_win, 1 << 15)  # ExposureMask
-    libx.XStoreName(dpy, res_win, b'DHResPill')
-    res_gc = libx.XCreateGC(dpy, res_win, 0, None)
-    res_mapped = False
-    last_res_raise_ts = 0.0
-
-    def draw_res():
-        is_hd = (state['aa_res'] != '480')
-        bg_r = res_bg_hd if is_hd else res_bg_480
-        libx.XSetForeground(dpy, res_gc, bg_r)
-        libx.XFillRectangle(dpy, res_win, res_gc, 0, 0, RES_W, RES_H)
-        libx.XSetForeground(dpy, res_gc, white)
-        libx.XDrawRectangle(dpy, res_win, res_gc, 1, 1, RES_W - 3, RES_H - 3)
-        txt = b'HD' if is_hd else b'480'
-        tx = (RES_W - len(txt) * 6) // 2
-        libx.XDrawString(dpy, res_win, res_gc, tx, 28, txt, len(txt))
-        libx.XFlush(dpy)
-
     # 3. 1x1 override_redirect proxy host window (unique class per mode so stock AppMediaPlayer never fights AppCamera!)
     host_win = libx.XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, black, black)
     libx.XChangeWindowAttributes(dpy, host_win, 1 << 9, ctypes.byref(swa))
@@ -1727,7 +1635,7 @@ def main():
     libx.XChangeWindowAttributes(dpy, marker_win, 1 << 9, ctypes.byref(swa))
     libx.XStoreName(dpy, marker_win, b'DHStackMarker')
 
-    our_wins = set([btn_win, vol_win, nvol_win, res_win, host_win, init_win, marker_win])
+    our_wins = set([btn_win, vol_win, nvol_win, host_win, init_win, marker_win])
 
     def query_tree():
         r = c_ulong(0); p = c_ulong(0)
@@ -1783,7 +1691,9 @@ def main():
     last_btn_raise_ts = 0.0
     last_vol_raise_ts = 0.0
     last_vid_resize_ts = 0.0
-    last_active_res_check_ts = 0.0
+    last_gst_scan_ts = 0.0
+    gst_scan_cached = False
+    vid_lost_since = 0.0
     prev_real_video = 0
     KNOWN_STOCK_CLASSES = set([
         'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
@@ -1821,7 +1731,7 @@ def main():
         if on and MODE == 'aa':
             now_n = time.time()
             state['nvol_visible'] = True
-            if (not nvol_mapped) or (top_view_win != nvol_win and top_view_win != res_win and top_view_win != vol_win and (now_n - last_nvol_raise_ts >= 0.5)):
+            if (not nvol_mapped) or (top_view_win != nvol_win and top_view_win != vol_win and (now_n - last_nvol_raise_ts >= 0.5)):
                 libx.XMapRaised(dpy, nvol_win)
                 draw_nvol()
                 return True, now_n
@@ -1831,21 +1741,6 @@ def main():
                 libx.XUnmapWindow(dpy, nvol_win)
             state['nvol_visible'] = False
             return False, last_nvol_raise_ts
-
-    def set_res(on, top_view_win):
-        if on and MODE == 'aa':
-            now_rs = time.time()
-            state['res_visible'] = True
-            if (not res_mapped) or (top_view_win != res_win and top_view_win != nvol_win and top_view_win != vol_win and (now_rs - last_res_raise_ts >= 0.5)):
-                libx.XMapRaised(dpy, res_win)
-                draw_res()
-                return True, now_rs
-            return True, last_res_raise_ts
-        else:
-            if res_mapped:
-                libx.XUnmapWindow(dpy, res_win)
-            state['res_visible'] = False
-            return False, last_res_raise_ts
 
     def place_marker(top_stock_win):
         if top_stock_win:
@@ -1864,10 +1759,8 @@ def main():
         state['user_active'] = False
         state['send_vr_key'] = False
         state['aa_navi_dirty'] = False
-        state['aa_res_dirty'] = False
         hide_vol()
         state['nvol_visible'] = False
-        state['res_visible'] = False
         if host_mapped: libx.XUnmapWindow(dpy, host_win)
         if marker_mapped: libx.XUnmapWindow(dpy, marker_win)
         init_res = set_init(False)
@@ -1900,8 +1793,6 @@ def main():
                     draw_vol()
                 elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                     draw_nvol()
-                elif ev.window == res_win and ev.type == 12 and res_mapped:
-                    draw_res()
 
             # Tail dhcp.log for CarPlay native Exit, iPhone disconnect, & BT audio
             cp_exit_requested = False
@@ -1946,11 +1837,11 @@ def main():
 
             if not connected:
                 _usb_tuned.clear()
-                if user_active or state['ui_shown'] or btn_mapped or nvol_mapped or res_mapped or host_mapped or init_mapped or vol_state['mapped']:
+                if user_active or state['ui_shown'] or btn_mapped or nvol_mapped or host_mapped or init_mapped or vol_state['mapped']:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('USB disconnected')
+                    vid_lost_since = 0.0
                     btn_mapped, last_btn_raise_ts = set_btn(False, 0)
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, 0)
-                    res_mapped, last_res_raise_ts = set_res(False, 0)
                     state['trigger_activate'] = False
                     state['trigger_deactivate'] = False
                     stock_dismissed = False
@@ -1967,9 +1858,15 @@ def main():
                     del win_cls_cache[old_w]
 
             top_view_win = 0
-            # Only scan /proc for gst-launch when we are actually waiting to tag a brand-new video window!
+            # Only scan /proc for gst-launch at <=1Hz when waiting to tag a brand-new video window!
             need_gst_scan = (user_active or (not stock_dismissed)) and (prev_real_video == 0)
-            gst_running = has_gst_process() if need_gst_scan else False
+            if need_gst_scan:
+                if (now_usb - last_gst_scan_ts >= 1.0) or (now_usb < last_gst_scan_ts):
+                    last_gst_scan_ts = now_usb
+                    gst_scan_cached = has_gst_process()
+                gst_running = gst_scan_cached
+            else:
+                gst_running = False
 
             real_video = 0
             real_video_viewable = False
@@ -1987,7 +1884,7 @@ def main():
                         seen_marker = True
                     continue
                 if w in our_wins:
-                    if (w == btn_win and btn_mapped) or (w == vol_win and vol_state['mapped']) or (w == nvol_win and nvol_mapped) or (w == res_win and res_mapped):
+                    if (w == btn_win and btn_mapped) or (w == vol_win and vol_state['mapped']) or (w == nvol_win and nvol_mapped):
                         top_view_win = w
                     continue
                 attr = XWinAttr()
@@ -2069,12 +1966,12 @@ def main():
                     was_camera_up = True
                 if real_video and real_video_viewable:
                     libx.XUnmapWindow(dpy, real_video)
-                if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or res_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
+                if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('AppCamera active', resume_now=False)
+                    vid_lost_since = 0.0
                     vr_intercept_active = False
                     btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                    res_mapped, last_res_raise_ts = set_res(False, top_view_win)
                     state['trigger_activate'] = False
                     state['trigger_deactivate'] = False
                     libx.XSync(dpy, 0)
@@ -2114,9 +2011,9 @@ def main():
                 if user_active:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
                         state['deactivate_reason'] or 'DIS HOME key')
+                    vid_lost_since = 0.0
                     vr_intercept_active = False
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                    res_mapped, last_res_raise_ts = set_res(False, top_view_win)
                     aa_manual_exit = True
 
             # Auto-activate AA once on fresh LIVE USB plug-in (usb_miss_since == 0.0 prevents dead-bus thrashing!)
@@ -2140,6 +2037,7 @@ def main():
                     vr_intercept_active = False
                     aa_manual_exit = False
                     video_was_live = False
+                    vid_lost_since = 0.0
                     activate_ts = time.time()
                     activate_grace_until = activate_ts + 0.35
                     wait_limit = 45.0 if session_lost else 25.0
@@ -2204,27 +2102,43 @@ def main():
                 if stock_changed:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
                         'stock UI switched (cls=%s)' % (top_stock_cls or 'unknown'))
+                    vid_lost_since = 0.0
                     vr_intercept_active = False
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                    res_mapped, last_res_raise_ts = set_res(False, top_view_win)
                     last_stock_switch_ts = last_deactivate_ts
                     if home_up:
                         aa_manual_exit = True
                 elif cp_exit_requested:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('CarPlay Exit icon (C_HOSTUI=3)')
+                    vid_lost_since = 0.0
                 elif video_was_live and (not real_video_viewable):
-                    # Real AA Exit unmaps video (real_video != 0); cable drop / session reset destroys gst window (real_video == 0)
-                    lost = (MODE == 'aa' and real_video == 0)
-                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
-                        'AA session dropped' if lost else 'video unmapped (AA Exit pressed)')
-                    vr_intercept_active = False
-                    nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                    res_mapped, last_res_raise_ts = set_res(False, top_view_win)
-                    if lost:
-                        session_lost = True
-                        auto_activate_pending = True
-                    else:
+                    # Real AA Exit unmaps video (real_video != 0); decoder restart/fallback destroys window (real_video == 0).
+                    # Hold host_win + init_win for up to 3.0s on real_video == 0 so fallback recovers seamlessly!
+                    if real_video != 0:
+                        vid_lost_since = 0.0
+                        user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
+                            'video unmapped (AA Exit pressed)')
+                        vr_intercept_active = False
+                        nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
                         aa_manual_exit = True
+                    else:
+                        now_vl = time.time()
+                        if vid_lost_since <= 0.0 or now_vl < vid_lost_since:
+                            vid_lost_since = now_vl
+                            log('video window disappeared -> holding host for 3.0s decoder-recovery grace')
+                        elif now_vl - vid_lost_since >= 3.0:
+                            vid_lost_since = 0.0
+                            user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
+                                'AA session dropped')
+                            vr_intercept_active = False
+                            nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                            if MODE == 'aa':
+                                session_lost = True
+                                auto_activate_pending = True
+                            else:
+                                aa_manual_exit = True
+                elif real_video_viewable:
+                    vid_lost_since = 0.0
 
             if stock_media_up and (not user_active):
                 if cp_exit_requested or (video_was_live and not real_video_viewable):
@@ -2271,44 +2185,27 @@ def main():
 
                     if user_active and (now - activate_ts > wait_limit):
                         init_pulse_resume_at = 0.0
+                        vid_lost_since = 0.0
                         user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for video')
                         nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                        res_mapped, last_res_raise_ts = set_res(False, top_view_win)
             else:
                 set_ui_shown(False)
                 video_was_live = False
+                vid_lost_since = 0.0
                 hide_vol()
                 nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                res_mapped, last_res_raise_ts = set_res(False, top_view_win)
                 if host_mapped: libx.XUnmapWindow(dpy, host_win); host_mapped = False
                 if marker_mapped: libx.XUnmapWindow(dpy, marker_win); marker_mapped = False
                 init_mapped = set_init(False)
                 init_pulse_resume_at = 0.0
                 btn_mapped, last_btn_raise_ts = set_btn(True, top_view_win)
 
-            # Floating AA Navi Volume Pill + [ HD ]/[ 480 ] Pill + opt-in AppNavi pause + Live Right-Side Volume OSD
+            # Floating AA Navi Volume Pill + opt-in AppNavi pause + Live Right-Side Volume OSD
             if state['ui_shown']:
                 now_v = time.time()
                 if MODE == 'aa' and (not camera_up):
                     pause_appnavi()
-                    if 0.0 <= now_v - last_active_res_check_ts >= 1.0 or now_v < last_active_res_check_ts:
-                        last_active_res_check_ts = now_v
-                        try:
-                            rf_act = open('/tmp/aa-active-res', 'r')
-                            ar_txt = rf_act.read().strip()
-                            rf_act.close()
-                            conf_res = '480' if ar_txt.startswith('480') else ('720' if ar_txt.startswith('720') else '')
-                            if conf_res and conf_res != state['aa_res'] and (now_v - state['last_res_tap_ts'] >= 4.0):
-                                state['aa_res'] = conf_res
-                                state['aa_res_dirty'] = True
-                        except Exception:
-                            pass
                 nvol_mapped, last_nvol_raise_ts = set_nvol(True, top_view_win)
-                res_mapped, last_res_raise_ts = set_res(True, top_view_win)
-                if state['aa_res_dirty']:
-                    state['aa_res_dirty'] = False
-                    if res_mapped:
-                        draw_res()
                 if state['aa_navi_dirty']:
                     state['aa_navi_dirty'] = False
                     if nvol_mapped:
@@ -2351,11 +2248,8 @@ def main():
                     last_vol_raise_ts = now_v
             else:
                 state['aa_navi_dirty'] = False
-                state['aa_res_dirty'] = False
                 if nvol_mapped:
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                if res_mapped:
-                    res_mapped, last_res_raise_ts = set_res(False, top_view_win)
                 if vol_state['mapped']:
                     hide_vol()
 
@@ -2366,7 +2260,7 @@ def main():
             if x_fd >= 0:
                 end_w = time.time() + wait_s
                 while state['running']:
-                    if state['aa_navi_dirty'] or state['aa_res_dirty'] or state['trigger_deactivate'] or state['trigger_activate']:
+                    if state['aa_navi_dirty'] or state['trigger_deactivate'] or state['trigger_activate']:
                         break
                     rem = end_w - time.time()
                     if rem <= 0.0:
@@ -2398,8 +2292,6 @@ def main():
                             draw_vol()
                         elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                             draw_nvol()
-                        elif ev.window == res_win and ev.type == 12 and res_mapped:
-                            draw_res()
                         elif ev.window == root and 16 <= ev.type <= 26:
                             child_xid = ctypes.c_ulong(ev.pad[0]).value
                             if child_xid not in our_wins:
@@ -2429,7 +2321,6 @@ def main():
             libx.XUnmapWindow(dpy, btn_win)
             libx.XUnmapWindow(dpy, vol_win)
             libx.XUnmapWindow(dpy, nvol_win)
-            libx.XUnmapWindow(dpy, res_win)
             libx.XUnmapWindow(dpy, host_win)
             libx.XUnmapWindow(dpy, init_win)
             libx.XUnmapWindow(dpy, marker_win)

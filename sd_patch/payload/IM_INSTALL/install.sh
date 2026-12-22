@@ -25,8 +25,11 @@ for f in $FILES; do
   cp "$SRC/$f" "$DST/.$f.tmp" && mv -f "$DST/.$f.tmp" "$DST/$f" || fail "$f 복사 실패"
 done
 [ -f "$SRC/MD5SUMS" ] && { cp "$SRC/MD5SUMS" "$DST/.MD5SUMS.tmp" && mv -f "$DST/.MD5SUMS.tmp" "$DST/MD5SUMS" 2>/dev/null; }
-chmod 755 "$DST/imirror" "$DST/run-imirror.sh" "$DST/start-im.sh" "$DST/im-video.sh" "$DST/im-ui.py" "$DST/uninstall.sh"
+chmod 755 "$DST/imirror" "$DST/run-imirror.sh" "$DST/start-im.sh" "$DST/im-video.sh" "$DST/im-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
 rm -f "$DST/disable"
+if [ -z "$R" ]; then
+  rm -f /tmp/im-nativedec-failed /tmp/im-nativedec-transient 2>/dev/null || true
+fi
 say "파일 복사: $DST ($(cat "$DST/VERSION"))"
 if [ ! -f "$M" ]; then
   printf '#!/bin/sh\n' > "$M" || fail "$M 생성 실패"
