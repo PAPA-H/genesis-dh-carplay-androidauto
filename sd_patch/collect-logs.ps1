@@ -71,9 +71,26 @@ Write-Host "  [확인] 내비 SD카드 감지: $sdRoot" -ForegroundColor Green
 
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $stage = Join-Path $env:TEMP ("DH_Logs_" + $stamp)
-$desktop = [Environment]::GetFolderPath("Desktop")
-if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = $env:USERPROFILE }
-$zipPath = Join-Path $desktop ("DH_Logs_" + $stamp + ".zip")
+
+# 동적 바탕화면 경로 조회 (OneDrive 리디렉션 / D: 이동 / 한글 계정 모두 자동 대응; 쓰기 불가 시 현재 폴더로 폴백)
+$outDir = ""
+foreach ($cand in @(
+    [Environment]::GetFolderPath("Desktop"),
+    $PSScriptRoot,
+    $env:USERPROFILE,
+    $env:TEMP
+)) {
+    if ($cand -and (Test-Path $cand)) {
+        try {
+            $probe = Join-Path $cand (".dh_log_probe_" + $PID)
+            [System.IO.File]::WriteAllText($probe, "ok")
+            Remove-Item -Path $probe -Force -ErrorAction SilentlyContinue
+            $outDir = $cand
+            break
+        } catch {}
+    }
+}
+$zipPath = Join-Path $outDir ("DH_Logs_" + $stamp + ".zip")
 
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
@@ -139,5 +156,6 @@ Write-Host "============================================================" -Foreg
 Write-Host ""
 Write-Host "  [제출 방법]" -ForegroundColor Cyan
 Write-Host "  1) GitHub 페이지 -> [Issues] -> [New issue] -> [버그 제보 / 로그 제출]"
-Write-Host "  2) 위 ZIP 파일 1개를 글쓰기 창에 마우스로 끌어다 놓으세요!"
+Write-Host "  2) 자동으로 열린 폴더의 ZIP 파일 1개를 글쓰기 창에 마우스로 끌어다 놓으세요!"
 Write-Host ""
+try { Start-Process explorer.exe -ArgumentList "/select,`"$zipPath`"" } catch {}
