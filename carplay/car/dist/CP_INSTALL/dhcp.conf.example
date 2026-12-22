@@ -1,0 +1,22 @@
+# 설정 바꾸기: 이 파일을 dhcp.conf 로 복사해서 고치면 run-dhcp.sh 가 읽어요 (/rw_data/dhcp/dhcp.conf).
+# 터치 패널: 로그(/rw_data/dhcp/dhcp.log 또는 SD dh-hwinfo.log)를 보고 eventN 을 적어요
+#DHCP_TOUCH=event2
+# 터치 독점(-g): dhcp 는 숨김 시에도 EVIOCGRAB 을 풀지 않아 기본값 0(비독점). 필요 시만 1
+#DHCP_TOUCH_GRAB=0
+# 화면 크기
+#DHCP_SCREEN=1280x720
+# CarPlay 화면을 띄울 순정 앱 프록시 (기본: DHSwitchHostCP)
+#DHCP_APP=DHSwitchHostCP
+# 영상 재생 명령 (기본은 ffdec_h264 -> xvimagesink -> ximagesink 자동 폴백; vaapisink 금지)
+#DHCP_VIDEO="gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 ! ffmpegcolorspace ! ximagesink sync=false"
+# VA 드라이버 (Atom GPU: emgd)
+#LIBVA_DRIVER_NAME=emgd
+# 소리 장치 / 마이크 장치 (마이크 끄기: DHCP_MIC=off)
+#DHCP_AUDIO_DEV=plughw:0,0
+#DHCP_MIC_DEV=plughw:0,0
+#DHCP_MIC=off
+# 소리를 동글 대신 차 블루투스로 보내려면 1 (CarLinkit 에 audioTransferOn=22 전송)
+#DHCP_BT_AUDIO=1
+# wifi 대역 (5 또는 24), 마이크 소유 (os=차 마이크, box=동글 마이크)
+#DHCP_WIFI=5
+#DHCP_MIC_OWNER=os

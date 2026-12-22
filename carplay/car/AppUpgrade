@@ -1,0 +1,287 @@
+#!/bin/sh
+# Unified CarPlay (dhcp) + Android Auto (aahu) bootstrap for the DH head unit's update slot.
+#
+# Stock UIStateManagerDaemon copies /navi/AppUpgrade to /tmp/AppUpgrade and runs it as root
+# via `sudo /tmp/AppUpgrade -USB` (NOPASSWD in stock sudoers).
+# Touches no signed firmware: installs CP_INSTALL (/rw_data/dhcp) and/or AA_INSTALL (/rw_data/aahu)
+# and registers both USB-aware supervisors in /home/meego/myip.sh.
+
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+
+find_sdroot() {
+  for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/* "$(dirname "$SELF")"; do
+    [ -d "$d" ] || continue
+    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ]; then
+      echo "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+LOGSD=""
+log() {
+  echo "[AppUpgrade/DH] $*"
+  [ -n "$LOGSD" ] && echo "$(date 2>/dev/null) $*" >> "$LOGSD" 2>/dev/null
+  echo "$(date 2>/dev/null) $*" >> /rw_data/cp-appupgrade.log 2>/dev/null
+}
+log_raw() {
+  [ -n "$LOGSD" ] && printf '%s\n' "$1" >> "$LOGSD" 2>/dev/null
+  printf '%s\n' "$1" >> /rw_data/cp-appupgrade.log 2>/dev/null
+}
+
+# Kill a process and all its descendants by walking /proc/*/stat (no pkill dependency)
+kill_tree() {
+  ROOT_PID="$1"
+  [ -n "$ROOT_PID" ] || return 0
+  kill -0 "$ROOT_PID" 2>/dev/null || return 0
+  ALL="$ROOT_PID"
+  QUEUE="$ROOT_PID"
+  while [ -n "$QUEUE" ]; do
+    NEXT=""
+    for pp in $QUEUE; do
+      for st in /proc/[0-9]*/stat; do
+        [ -r "$st" ] || continue
+        cpid=${st#/proc/}; cpid=${cpid%/stat}
+        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
+        if [ "$par" = "$pp" ]; then
+          ALL="$cpid $ALL"
+          NEXT="$NEXT $cpid"
+        fi
+      done
+    done
+    QUEUE="$NEXT"
+  done
+  for p in $ALL; do kill "$p" 2>/dev/null; done
+  w=0
+  while [ $w -lt 5 ]; do
+    alive=0
+    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" = 0 ] && break
+    sleep 1; w=$((w + 1))
+  done
+  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+}
+
+# Safely stop verified supervisor PID file (checks /proc/$P/cmdline before killing)
+stop_pidfile() {
+  PF="$1"; PAT="$2"
+  [ -f "$PF" ] || return 0
+  P=$(cat "$PF" 2>/dev/null)
+  case "$P" in
+    ''|*[!0-9]*) rm -f "$PF"; return 0 ;;
+  esac
+  if [ -r "/proc/$P/cmdline" ] && tr '\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -q "$PAT"; then
+    kill_tree "$P"
+  fi
+  rm -f "$PF"
+}
+
+stop_existing() {
+  stop_pidfile /tmp/dhcp-start.pid 'start-cp\.sh'
+  stop_pidfile /tmp/aahu-start.pid 'start-aa\.sh'
+  for p in dhcp aahu; do
+    for pid in $(pidof "$p" 2>/dev/null); do
+      kill_tree "$pid"
+    done
+  done
+}
+
+# Rotate /rw_data/cp-appupgrade.log if > 512KB
+if [ -f /rw_data/cp-appupgrade.log ] && [ "$(wc -c < /rw_data/cp-appupgrade.log 2>/dev/null)" -gt 524288 ]; then
+  mv -f /rw_data/cp-appupgrade.log /rw_data/cp-appupgrade.log.old 2>/dev/null
+fi
+
+SDROOT=$(find_sdroot) || { echo "[AppUpgrade/DH] CP_INSTALL/AA_INSTALL not found; doing nothing"; exit 0; }
+[ -w "$SDROOT" ] || mount -o remount,rw "$SDROOT" 2>/dev/null
+[ -w "$SDROOT" ] && LOGSD="$SDROOT/cp-appupgrade.log"
+
+log "start (uid=$(id -u 2>/dev/null)); sdroot=$SDROOT arg=$1"
+
+# Dump one-time hardware inventory to SD log so touch/audio/vaapi can be diagnosed on PC without SSH
+if [ -n "$LOGSD" ] && [ ! -f "$SDROOT/dh-hwinfo.log" ]; then
+  {
+    echo "=== uname ==="; uname -a
+    echo "=== input devices ==="; grep -E '^I:|^N:|^H:|^B: ABS=' /proc/bus/input/devices 2>/dev/null
+    echo "=== asound cards/pcm ==="; cat /proc/asound/cards /proc/asound/pcm 2>/dev/null
+    echo "=== gstreamer-0.10 plugins ==="; ls /usr/lib/gstreamer-0.10/ 2>/dev/null
+  } > "$SDROOT/dh-hwinfo.log" 2>/dev/null
+fi
+
+# Append existing car logs & state to SD card (rotated at 512KB) so we always see exact car status
+if [ -n "$LOGSD" ]; then
+  DLOG="$SDROOT/diag-logs.txt"
+  if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
+    mv -f "$DLOG" "$DLOG.old" 2>/dev/null
+  fi
+  {
+    echo "=== snapshot $(date 2>/dev/null) ==="
+    echo "--- mount ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
+    echo "--- ps ---"; ps 2>/dev/null | grep -E 'aahu|dhcp|dh-ui|start-aa|start-cp|gst-launch|AppMedia|AppHome|UcsDaemon|udevd'
+    echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
+    echo "--- ls /rw_data/aahu /rw_data/dhcp ---"; ls -la /rw_data/aahu /rw_data/dhcp 2>/dev/null
+    echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
+    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|18d1|1314|vaapi|emgd|oom|killed|segfault' | tail -n 80
+    echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
+    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
+      [ -f "$lf" ] || continue
+      echo "--- $lf (tail 120) ---"
+      tail -n 120 "$lf" 2>/dev/null
+    done
+  } >> "$DLOG" 2>/dev/null
+fi
+
+# Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
+stop_existing
+
+install_bundle() {
+  NAME="$1"
+  BUNDLE="$SDROOT/$NAME"
+  [ -f "$BUNDLE/install.sh" ] || return 0
+
+  log "checking $NAME ($BUNDLE)"
+  if [ ! -f "$BUNDLE/MD5SUMS" ]; then
+    log "$NAME MD5SUMS missing - refusing to install"
+    return 1
+  fi
+  if command -v md5sum >/dev/null 2>&1; then
+    MOUT=$(cd "$BUNDLE" && md5sum -c MD5SUMS 2>&1)
+    if [ $? = 0 ]; then
+      log "$NAME MD5 OK"
+    else
+      log "$NAME MD5 FAILED - refusing to install"
+      log_raw "$MOUT"
+      return 1
+    fi
+  fi
+
+  log "running $BUNDLE/install.sh"
+  IOUT=$(sh "$BUNDLE/install.sh" 2>&1)
+  IRC=$?
+  [ -n "$IOUT" ] && log_raw "$IOUT"
+  if [ "$IRC" = 0 ]; then
+    log "$NAME install.sh OK"
+    return 0
+  else
+    log "$NAME install.sh FAILED (rc=$IRC)"
+    return 1
+  fi
+}
+
+FAIL=0
+install_bundle CP_INSTALL || FAIL=1
+install_bundle AA_INSTALL || FAIL=1
+
+# Launch whichever supervisors are installed (detached with nohup so exit of AppUpgrade does not HUP them)
+launch_bg() {
+  [ -x "$1" ] || return 0
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$1" </dev/null >/dev/null 2>&1 &
+  else
+    ( trap '' HUP; "$1" </dev/null >/dev/null 2>&1 ) &
+  fi
+}
+
+launch_bg /rw_data/dhcp/start-cp.sh
+launch_bg /rw_data/aahu/start-aa.sh
+
+# Show a 4-second on-screen X11 confirmation banner (pure-ASCII Python 2.6, non-fatal if no X11)
+show_banner() {
+  [ -x /usr/bin/python ] || return 0
+  B_OK="$1"; B_L1="$2"; B_L2="$3"
+  export DISPLAY=:0
+  for app in AppHomeMenu UIStateManagerDaemon AppStandBy; do
+    P=$(pidof "$app" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$P" ] && [ -r "/proc/$P/environ" ] || continue
+    XAUTH=$(tr '\0' '\n' < "/proc/$P/environ" 2>/dev/null | sed -n 's/^XAUTHORITY=//p' | head -n 1)
+    [ -n "$XAUTH" ] && export XAUTHORITY="$XAUTH" && break
+  done
+  [ -z "${XAUTHORITY:-}" ] && [ -r /home/meego/.Xauthority ] && export XAUTHORITY=/home/meego/.Xauthority
+  /usr/bin/python - "$B_OK" "$B_L1" "$B_L2" <<'PYEOF' >/dev/null 2>&1
+# -*- coding: utf-8 -*-
+import sys, time, ctypes
+try:
+    ok = (sys.argv[1] == '1')
+    l1 = sys.argv[2].encode('ascii', 'ignore')
+    l2 = sys.argv[3].encode('ascii', 'ignore')
+    libx = ctypes.CDLL('libX11.so.6')
+    c_ulong, c_long, c_void_p, c_int, c_char_p = ctypes.c_ulong, ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+    class XSetWinAttr(ctypes.Structure):
+        _fields_ = [
+            ('background_pixmap', c_ulong), ('background_pixel', c_ulong),
+            ('border_pixmap', c_ulong), ('border_pixel', c_ulong),
+            ('bit_gravity', c_int), ('win_gravity', c_int), ('backing_store', c_int),
+            ('backing_planes', c_ulong), ('backing_pixel', c_ulong),
+            ('save_under', c_int), ('event_mask', c_long), ('do_not_propagate_mask', c_long),
+            ('override_redirect', c_int), ('colormap', c_ulong), ('cursor', c_ulong),
+        ]
+    libx.XOpenDisplay.argtypes = [c_char_p]; libx.XOpenDisplay.restype = c_void_p
+    libx.XDefaultScreen.argtypes = [c_void_p]; libx.XDefaultScreen.restype = c_int
+    libx.XDefaultDepth.argtypes = [c_void_p, c_int]; libx.XDefaultDepth.restype = c_int
+    libx.XDefaultRootWindow.argtypes = [c_void_p]; libx.XDefaultRootWindow.restype = c_ulong
+    libx.XWhitePixel.argtypes = [c_void_p, c_int]; libx.XWhitePixel.restype = c_ulong
+    libx.XCreateSimpleWindow.argtypes = [c_void_p, c_ulong, c_int, c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, c_ulong, c_ulong]
+    libx.XCreateSimpleWindow.restype = c_ulong
+    libx.XChangeWindowAttributes.argtypes = [c_void_p, c_ulong, c_ulong, ctypes.POINTER(XSetWinAttr)]
+    libx.XCreateGC.argtypes = [c_void_p, c_ulong, c_ulong, c_void_p]; libx.XCreateGC.restype = c_void_p
+    libx.XSetForeground.argtypes = [c_void_p, c_void_p, c_ulong]
+    libx.XFillRectangle.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, ctypes.c_uint, ctypes.c_uint]
+    libx.XDrawRectangle.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, ctypes.c_uint, ctypes.c_uint]
+    libx.XDrawString.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_char_p, c_int]
+    libx.XMapRaised.argtypes = [c_void_p, c_ulong]
+    libx.XUnmapWindow.argtypes = [c_void_p, c_ulong]
+    libx.XDestroyWindow.argtypes = [c_void_p, c_ulong]
+    libx.XSync.argtypes = [c_void_p, c_int]
+    libx.XCloseDisplay.argtypes = [c_void_p]
+    dpy = libx.XOpenDisplay(None)
+    if not dpy:
+        sys.exit(0)
+    scr = libx.XDefaultScreen(dpy)
+    depth = libx.XDefaultDepth(dpy, scr)
+    root = libx.XDefaultRootWindow(dpy)
+    white = libx.XWhitePixel(dpy, scr)
+    r, g, b = (0x1b, 0x5e, 0x20) if ok else (0xb7, 0x1c, 0x1c)
+    bg = (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)) if depth <= 16 else ((r << 16) | (g << 8) | b)
+    W, H = 680, 110
+    win = libx.XCreateSimpleWindow(dpy, root, 300, 140, W, H, 3, white, bg)
+    swa = XSetWinAttr(); swa.override_redirect = 1
+    libx.XChangeWindowAttributes(dpy, win, 1 << 9, ctypes.byref(swa))
+    gc = libx.XCreateGC(dpy, win, 0, None)
+    t0 = time.time()
+    while time.time() - t0 < 4.0:
+        libx.XMapRaised(dpy, win)
+        libx.XSetForeground(dpy, gc, bg)
+        libx.XFillRectangle(dpy, win, gc, 0, 0, W, H)
+        libx.XSetForeground(dpy, gc, white)
+        libx.XDrawRectangle(dpy, win, gc, 4, 4, W - 9, H - 9)
+        libx.XDrawString(dpy, win, gc, 36, 46, l1, len(l1))
+        libx.XDrawString(dpy, win, gc, 36, 78, l2, len(l2))
+        libx.XSync(dpy, 0)
+        time.sleep(0.25)
+    libx.XUnmapWindow(dpy, win)
+    libx.XDestroyWindow(dpy, win)
+    libx.XSync(dpy, 0)
+    libx.XCloseDisplay(dpy)
+except Exception:
+    pass
+PYEOF
+}
+
+if [ "$FAIL" = 0 ]; then
+  log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
+  rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
+  : > /rw_data/home/meego/upgrade_pass 2>/dev/null
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-20 16kb-urb-v2")
+  log "done"
+  sync
+  show_banner 1 "DH CarPlay + Android Auto PATCH INSTALLED OK!" "Build: $VER (16KB-URB + AutoAA + Queue)"
+  exit 0
+else
+  log "one or more bundles FAILED"
+  rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null
+  : > /rw_data/home/meego/upgrade_fail 2>/dev/null
+  sync
+  show_banner 0 "DH PATCH FAILED - CHECK SD cp-appupgrade.log" "Please safely eject SD, re-verify, and retry Update"
+  exit 1
+fi

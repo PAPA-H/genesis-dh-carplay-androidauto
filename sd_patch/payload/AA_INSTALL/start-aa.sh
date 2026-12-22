@@ -1,0 +1,219 @@
+#!/bin/sh
+# Started in the background at every boot from /home/meego/myip.sh (run by the stock /etc/rc.d/rc.local).
+# Coexists with CarPlay (dhcp): yields whenever CarPlay supervisor is active and a CarLinkit dongle
+# (VID 1314) is plugged in, or whenever dhcp is running, so CarLinkit handles CarPlay exclusively
+# and wired Android phones use aahu.
+# Off switches (any one): <this folder>/disable, or AA_INSTALL/disable on the navigation SD card.
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
+D=$(cd "$(dirname "$0")" && pwd)
+off() { [ -e "$D/disable" ] || [ -e /navi/AA_INSTALL/disable ]; }
+off && exit 0
+LOG=$D/aahu.log
+export AAHU_LOG=$LOG
+PIDF=/tmp/aahu-start.pid
+if [ -f "$PIDF" ]; then
+  OLD=$(cat "$PIDF" 2>/dev/null)
+  case "$OLD" in ''|*[!0-9]*) ;; *)
+    if [ "$OLD" != "$$" ] && [ -r "/proc/$OLD/cmdline" ] && tr '\0' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q 'start-aa\.sh'; then
+      exit 0
+    fi
+  ;; esac
+fi
+rm -f "$PIDF"
+echo $$ > "$PIDF"
+APID=""
+mono_sec() { cut -d. -f1 /proc/uptime 2>/dev/null || date +%s; }
+rotate_live() {
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null)" -gt 1000000 ]; then
+    cp -f "$LOG" "$LOG.old" 2>/dev/null
+    : > "$LOG"
+  fi
+}
+cp_alive() {
+  [ -x /rw_data/dhcp/dhcp ] || return 1
+  [ ! -e /rw_data/dhcp/disable ] && [ ! -e /navi/CP_INSTALL/disable ] || return 1
+  [ -f /tmp/dhcp-start.pid ] || return 1
+  CP=$(cat /tmp/dhcp-start.pid 2>/dev/null)
+  case "$CP" in ''|*[!0-9]*) return 1 ;; esac
+  [ -r "/proc/$CP/cmdline" ] && tr '\0' ' ' < "/proc/$CP/cmdline" 2>/dev/null | grep -q 'start-cp\.sh'
+}
+has_carlinkit() {
+  for f in /sys/bus/usb/devices/*/idVendor; do
+    [ -r "$f" ] || continue
+    v=""
+    read v < "$f" 2>/dev/null || continue
+    [ "$v" = "1314" ] && return 0
+  done
+  return 1
+}
+should_yield() {
+  has_carlinkit && cp_alive && return 0
+  pidof dhcp >/dev/null 2>&1
+}
+kill_tree() {
+  ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
+  kill -0 "$ROOT_PID" 2>/dev/null || return 0
+  ALL="$ROOT_PID"; QUEUE="$ROOT_PID"
+  while [ -n "$QUEUE" ]; do
+    NEXT=""
+    for pp in $QUEUE; do
+      for st in /proc/[0-9]*/stat; do
+        [ -r "$st" ] || continue
+        cpid=${st#/proc/}; cpid=${cpid%/stat}
+        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
+        if [ "$par" = "$pp" ]; then ALL="$cpid $ALL"; NEXT="$NEXT $cpid"; fi
+      done
+    done
+    QUEUE="$NEXT"
+  done
+  for p in $ALL; do kill "$p" 2>/dev/null; done
+  w=0
+  while [ $w -lt 6 ]; do
+    alive=0
+    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" = 0 ] && break
+    sleep 1; w=$((w + 1))
+  done
+  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+  rm -rf /tmp/aa-voice.lock 2>/dev/null
+}
+cleanup() {
+  [ -n "$APID" ] && kill_tree "$APID"
+  [ -n "${OPLOG_PID:-}" ] && kill "$OPLOG_PID" 2>/dev/null
+  rm -f "$PIDF"
+}
+trap 'exit 0' INT TERM
+trap 'cleanup' EXIT
+
+rotate_live
+echo "$(date) start-aa: waiting for the stock UI" >> "$LOG"
+n=0
+while [ $n -lt 120 ]; do                 # up to 10 minutes
+  pidof AppHomeMenu >/dev/null 2>&1 && pidof UIStateManagerDaemon >/dev/null 2>&1 && break
+  sleep 5; n=$((n + 1))
+done
+[ -z "${AAHU_SELF_UPDATED:-}" ] && sleep 20  # let the home screen settle
+# Boot auto-sync: if SD /navi/AA_INSTALL has a newer verified bundle, self-update once
+if [ -z "${AAHU_SELF_UPDATED:-}" ] && [ -f /navi/AA_INSTALL/MD5SUMS ] && [ -f /navi/AA_INSTALL/install.sh ] && ! cmp -s /navi/AA_INSTALL/MD5SUMS "$D/MD5SUMS" 2>/dev/null; then
+  if (cd /navi/AA_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
+    echo "$(date) start-aa: newer SD bundle detected, auto-updating" >> "$LOG"
+    if sh /navi/AA_INSTALL/install.sh >> "$LOG" 2>&1; then
+      [ -w /navi ] && echo "$(date) start-aa auto-sync AA_INSTALL OK" >> /navi/cp-appupgrade.log 2>/dev/null
+      AAHU_SELF_UPDATED=1 exec "$D/start-aa.sh"
+    fi
+  fi
+fi
+echo "$(date) start-aa: ready (yields to CarLinkit VID 1314 when start-cp alive)" >> "$LOG"
+# Optional one-shot Phase-1 READ-ONLY HUD diagnostic capture (only runs if /navi/HUD_CAPTURE/ARMED exists)
+if [ -f /navi/HUD_CAPTURE/ARMED ] && [ -f /navi/HUD_CAPTURE/run.sh ]; then
+  sh /navi/HUD_CAPTURE/run.sh </dev/null >/dev/null 2>&1 &
+fi
+
+# Periodic lightweight operational telemetry mirror to SD (/navi/DH_LOGS/op-latest.log)
+# Runs in a guarded nice -n 19 background subshell every 180s (first snapshot ~20s after boot),
+# building in RAM /tmp first so active video/touch and the 2s supervisor loop never stall.
+OPLOG_TICK=80
+OPLOG_PID=""
+dump_oplog() {
+  [ -e "$D/disable-oplog" ] || [ -e /navi/AA_INSTALL/disable-oplog ] && return 0
+  [ -w /navi ] || return 0
+  if [ -n "${OPLOG_PID:-}" ] && kill -0 "$OPLOG_PID" 2>/dev/null; then
+    return 0
+  fi
+  (
+    nice -n 19 sh -c '
+      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log 2>/dev/null | tr "\n" " ")
+      LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
+      [ "$SIG" = "$LAST" ] && exit 0
+      ODIR=/navi/DH_LOGS
+      mkdir -p "$ODIR" 2>/dev/null || exit 0
+      RTMP=/tmp/op-latest.tmp
+      OTMP="$ODIR/op-latest.tmp"
+      DMESG_ALL=/tmp/aa-dmesg.tmp
+      rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw.tmp /tmp/aa-oplog.sig.tmp
+      dmesg 2>/dev/null > "$DMESG_ALL"
+      {
+        echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) ==="
+        echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION 2>/dev/null
+        echo "--- uptime / load / mem ---"
+        cat /proc/uptime /proc/loadavg 2>/dev/null
+        free 2>/dev/null || head -n 5 /proc/meminfo 2>/dev/null
+        df -h /rw_data /navi /tmp 2>/dev/null
+        echo "--- ps (cpu/rss) ---"
+        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|gst-launch|start-aa|start-cp|AppNavi|AppMedia" | grep -v grep
+        echo "--- usb ---"
+        for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
+        echo "--- audio / mic controls ---"
+        if [ ! -f /tmp/aa-audio-hw.txt ] || { [ -f /tmp/aa-mic-err.log ] && [ /tmp/aa-mic-err.log -nt /tmp/aa-audio-hw.txt ]; }; then
+          {
+            cat /etc/asound.conf 2>/dev/null || true
+            arecord -l 2>/dev/null || true
+            aplay -l 2>/dev/null || true
+            amixer -c 0 scontrols 2>/dev/null || true
+            amixer -c 0 contents 2>/dev/null | head -n 90 || true
+            amixer -c 1 scontrols 2>/dev/null || true
+          } > /tmp/aa-audio-hw.tmp 2>/dev/null && mv -f /tmp/aa-audio-hw.tmp /tmp/aa-audio-hw.txt 2>/dev/null
+        fi
+        cat /tmp/aa-audio-hw.txt 2>/dev/null || true
+        if [ -f /tmp/aa-mic-err.log ]; then
+          echo "--- aa-mic-err (filtered) ---"
+          tail -n 30 /tmp/aa-mic-err.log 2>/dev/null
+        fi
+        echo "--- dmesg (usb/audio/gfx/err tail 50) ---"
+        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|overlay|vaapi|oom|killed|segfault|18d1|04e8|1314" "$DMESG_ALL" 2>/dev/null | tail -n 50
+        echo "--- dmesg (raw tail 25) ---"
+        tail -n 25 "$DMESG_ALL" 2>/dev/null
+        for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
+          [ -f "$lf" ] || continue
+          echo "--- $lf (tail 150) ---"
+          tail -n 150 "$lf" 2>/dev/null
+        done
+      } > "$RTMP" 2>/dev/null && cp -f "$RTMP" "$OTMP" 2>/dev/null && mv -f "$OTMP" "$ODIR/op-latest.log" 2>/dev/null && printf "%s" "$SIG" > /tmp/aa-oplog.sig.tmp 2>/dev/null && mv -f /tmp/aa-oplog.sig.tmp /tmp/aa-oplog.sig 2>/dev/null && sync 2>/dev/null
+      rm -f "$RTMP" "$DMESG_ALL" 2>/dev/null
+    ' </dev/null >/dev/null 2>&1
+  ) &
+  OPLOG_PID=$!
+}
+
+fails=0
+while ! off; do
+  if should_yield; then
+    OPLOG_TICK=$((OPLOG_TICK + 1))
+    if [ $OPLOG_TICK -ge 90 ]; then OPLOG_TICK=0; rotate_live; dump_oplog; fi
+    sleep 2
+    continue
+  fi
+  rotate_live
+  t0=$(mono_sec)
+  "$D/run-aahu.sh" &
+  APID=$!
+  stopped_by_us=0
+  while kill -0 "$APID" 2>/dev/null; do
+    OPLOG_TICK=$((OPLOG_TICK + 1))
+    if [ $OPLOG_TICK -ge 90 ]; then OPLOG_TICK=0; rotate_live; dump_oplog; fi
+    if off; then
+      stopped_by_us=1
+      kill_tree "$APID"
+      break
+    fi
+    if should_yield; then
+      echo "$(date) start-aa: CarLinkit/dhcp detected, yielding to CarPlay" >> "$LOG"
+      stopped_by_us=1
+      kill_tree "$APID"
+      break
+    fi
+    sleep 2
+  done
+  wait "$APID" 2>/dev/null
+  APID=""
+  dump_oplog
+  t1=$(mono_sec)
+  if [ $stopped_by_us -eq 0 ] && [ $((t1 - t0)) -lt 30 ]; then
+    fails=$((fails + 1))
+  else
+    fails=0
+  fi
+  if [ $fails -ge 10 ]; then echo "$(date) start-aa: aahu keeps exiting, stopped" >> "$LOG"; exit 1; fi
+  sleep 3
+done
+echo "$(date) start-aa: switched off" >> "$LOG"

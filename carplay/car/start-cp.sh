@@ -1,0 +1,146 @@
+#!/bin/sh
+# Started in the background at every boot from /home/meego/myip.sh (run by the stock /etc/rc.d/rc.local).
+# USB-gated CarPlay supervisor: runs dhcp ONLY while a CarLinkit dongle (VID 1314) is connected,
+# so it never collides with wired Android Auto (aahu) on X11, touch, or audio.
+# Off switches (any one): <this folder>/disable, or CP_INSTALL/disable on the navigation SD card.
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
+D=$(cd "$(dirname "$0")" && pwd)
+off() { [ -e "$D/disable" ] || [ -e /navi/CP_INSTALL/disable ]; }
+off && exit 0
+LOG=$D/dhcp.log
+export DHCP_LOG=$LOG
+PIDF=/tmp/dhcp-start.pid
+if [ -f "$PIDF" ]; then
+  OLD=$(cat "$PIDF" 2>/dev/null)
+  case "$OLD" in ''|*[!0-9]*) ;; *)
+    if [ "$OLD" != "$$" ] && [ -r "/proc/$OLD/cmdline" ] && tr '\0' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q 'start-cp\.sh'; then
+      exit 0
+    fi
+  ;; esac
+fi
+rm -f "$PIDF"
+echo $$ > "$PIDF"
+CPID=""
+mono_sec() { cut -d. -f1 /proc/uptime 2>/dev/null || date +%s; }
+rotate_live() {
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null)" -gt 1000000 ]; then
+    cp -f "$LOG" "$LOG.old" 2>/dev/null
+    : > "$LOG"
+  fi
+}
+has_carlinkit() {
+  for f in /sys/bus/usb/devices/*/idVendor; do
+    [ -r "$f" ] || continue
+    v=""
+    read v < "$f" 2>/dev/null || continue
+    [ "$v" = "1314" ] && return 0
+  done
+  return 1
+}
+kill_tree() {
+  ROOT_PID="$1"; [ -n "$ROOT_PID" ] || return 0
+  kill -0 "$ROOT_PID" 2>/dev/null || return 0
+  ALL="$ROOT_PID"; QUEUE="$ROOT_PID"
+  while [ -n "$QUEUE" ]; do
+    NEXT=""
+    for pp in $QUEUE; do
+      for st in /proc/[0-9]*/stat; do
+        [ -r "$st" ] || continue
+        cpid=${st#/proc/}; cpid=${cpid%/stat}
+        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
+        if [ "$par" = "$pp" ]; then ALL="$cpid $ALL"; NEXT="$NEXT $cpid"; fi
+      done
+    done
+    QUEUE="$NEXT"
+  done
+  for p in $ALL; do kill "$p" 2>/dev/null; done
+  w=0
+  while [ $w -lt 6 ]; do
+    alive=0
+    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" = 0 ] && break
+    sleep 1; w=$((w + 1))
+  done
+  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+}
+cleanup() {
+  [ -n "$CPID" ] && kill_tree "$CPID"
+  rm -f "$PIDF"
+}
+trap 'exit 0' INT TERM
+trap 'cleanup' EXIT
+
+rotate_live
+echo "$(date) start-cp: waiting for the stock UI" >> "$LOG"
+n=0
+while [ $n -lt 120 ]; do                 # up to 10 minutes
+  pidof AppHomeMenu >/dev/null 2>&1 && pidof UIStateManagerDaemon >/dev/null 2>&1 && break
+  sleep 5; n=$((n + 1))
+done
+[ -z "${DHCP_SELF_UPDATED:-}" ] && sleep 20  # let the home screen settle
+# Boot auto-sync: if SD /navi/CP_INSTALL has a newer verified bundle, self-update once
+if [ -z "${DHCP_SELF_UPDATED:-}" ] && [ -f /navi/CP_INSTALL/MD5SUMS ] && [ -f /navi/CP_INSTALL/install.sh ] && ! cmp -s /navi/CP_INSTALL/MD5SUMS "$D/MD5SUMS" 2>/dev/null; then
+  if (cd /navi/CP_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
+    echo "$(date) start-cp: newer SD bundle detected, auto-updating" >> "$LOG"
+    if sh /navi/CP_INSTALL/install.sh >> "$LOG" 2>&1; then
+      [ -w /navi ] && echo "$(date) start-cp auto-sync CP_INSTALL OK" >> /navi/cp-appupgrade.log 2>/dev/null
+      DHCP_SELF_UPDATED=1 exec "$D/start-cp.sh"
+    fi
+  fi
+fi
+echo "$(date) start-cp: ready (waiting for CarLinkit VID 1314)" >> "$LOG"
+fails=0
+while ! off; do
+  if ! has_carlinkit; then
+    sleep 2
+    continue
+  fi
+  # Wait up to 20s for aahu (and its child tree) to yield cleanly, then confirm both exit & dongle presence
+  w=0
+  while [ $w -lt 20 ] && pidof aahu >/dev/null 2>&1; do sleep 1; w=$((w + 1)); done
+  if pidof aahu >/dev/null 2>&1 || ! has_carlinkit; then
+    sleep 2
+    continue
+  fi
+  rotate_live
+  echo "$(date) start-cp: CarLinkit detected, launching dhcp" >> "$LOG"
+  t0=$(mono_sec)
+  "$D/run-dhcp.sh" &
+  CPID=$!
+  stopped_by_us=0
+  miss=0
+  rtick=0
+  while kill -0 "$CPID" 2>/dev/null; do
+    rtick=$((rtick + 1))
+    if [ $rtick -ge 90 ]; then rtick=0; rotate_live; fi
+    if off; then
+      stopped_by_us=1
+      kill_tree "$CPID"
+      break
+    fi
+    if has_carlinkit; then
+      miss=0
+    else
+      miss=$((miss + 1))
+      # 12s grace covers CarLinkit idle-bus disconnect (~3s) while reacting quickly to unplug
+      if [ $miss -ge 6 ]; then
+        echo "$(date) start-cp: CarLinkit unplugged, stopping dhcp" >> "$LOG"
+        stopped_by_us=1
+        kill_tree "$CPID"
+        break
+      fi
+    fi
+    sleep 2
+  done
+  wait "$CPID" 2>/dev/null
+  CPID=""
+  t1=$(mono_sec)
+  if [ $stopped_by_us -eq 0 ] && [ $((t1 - t0)) -lt 30 ]; then
+    fails=$((fails + 1))
+  else
+    fails=0
+  fi
+  if [ $fails -ge 10 ]; then echo "$(date) start-cp: dhcp keeps exiting, stopped" >> "$LOG"; exit 1; fi
+  sleep 3
+done
+echo "$(date) start-cp: switched off" >> "$LOG"
