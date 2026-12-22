@@ -6,7 +6,9 @@
 #   librpmclient QRPMClient::RPMClientMix(ch, on) -> D-Bus call on the session bus
 #   com.lge.car.micom  /  com.lge.car.micom.audioif.ProcessAudioControlMessage(int 0x112, int ch, int on)
 #   UISM OpenNaviVoice uses ch 0x70 (navigation); 0 is used to close all mixing.
-import os, sys, time, signal
+# v7.3: Tracks competing OEM stock AppNavi 0x70 mix calls via dbus-monitor so AA never sends an
+# early OFF while stock AppNavi is speaking, and re-asserts ON if stock closes 0x70 during AA TTS.
+import os, sys, time, signal, select, fcntl, subprocess, re
 
 def _on_term(s, f):
     raise SystemExit(0)
@@ -26,8 +28,6 @@ def log(s):
     sys.stderr.write('[aa-mix %.3f] %s\n' % (time.time(), s)); sys.stderr.flush()
 
 def join_ui_session():
-    # The session bus only accepts the UI user (uid 500 on this head unit). aahu may run as root:
-    # take the bus address and uid/gid from UIStateManagerDaemon and drop to that user.
     for p in os.listdir('/proc'):
         if not p.isdigit(): continue
         try:
@@ -47,42 +47,148 @@ def join_ui_session():
         return
     log('UIStateManagerDaemon not found; using the inherited session bus')
 
+my_unique = ''
 try:
     join_ui_session()
     import dbus, dbus.lowlevel
     bus = dbus.SessionBus()
+    my_unique = str(bus.get_unique_name() or '')
     if not bus.name_has_owner('com.lge.car.micom'): raise Exception('com.lge.car.micom not on the bus')
     def call(*args):
-        # fire and forget, no introspection: micommanager does not answer Introspect on "/"
         m = dbus.lowlevel.MethodCallMessage('com.lge.car.micom', '/', 'com.lge.car.micom.audioif',
                                             'ProcessAudioControlMessage')
         m.append(*args)
         m.set_no_reply(True)
         bus.send_message(m)
         bus.flush()
-    log('connected to com.lge.car.micom')
+    log('connected to com.lge.car.micom (self=%s)' % my_unique)
 except Exception:
     call = None
     log('no micom on the session bus (%s): mix requests will be logged only' % sys.exc_info()[1])
 
+# Lightweight targeted dbus-monitor to detect competing stock AppNavi 0x70 mix ownership
+mon_proc = None
+mon_fd = -1
+dn_err = None
+if call is not None:
+    try:
+        dn_err = open('/dev/null', 'w')
+        mon_proc = subprocess.Popen(
+            ['dbus-monitor', '--session',
+             "type='method_call',interface='com.lge.car.micom.audioif',member='ProcessAudioControlMessage'"],
+            stdout=subprocess.PIPE, stderr=dn_err, close_fds=True)
+        mon_fd = mon_proc.stdout.fileno()
+        fl = fcntl.fcntl(mon_fd, fcntl.F_GETFL)
+        fcntl.fcntl(mon_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    except Exception:
+        mon_proc = None
+        mon_fd = -1
+
+stdin_fd = sys.stdin.fileno()
+try:
+    fl_in = fcntl.fcntl(stdin_fd, fcntl.F_GETFL)
+    fcntl.fcntl(stdin_fd, fcntl.F_SETFL, fl_in | os.O_NONBLOCK)
+except Exception:
+    pass
+
 mix_on = False
+stock_mix_on = False
+stock_mix_ts = 0.0
+in_buf = ''
+mon_buf = ''
+cur_sender = ''
+cur_ints = []
+
+def stock_active():
+    return stock_mix_on and ((time.time() - stock_mix_ts) < 30.0)
+
+def flush_mon_msg():
+    global stock_mix_on, stock_mix_ts
+    if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] == NAVI_MIX:
+        if cur_sender and cur_sender != my_unique:
+            on_val = (cur_ints[2] != 0)
+            stock_mix_on = on_val
+            stock_mix_ts = time.time() if on_val else 0.0
+            log('peer %s 0x70 mix -> %s (aa_mix=%d)' % (cur_sender, 'on' if on_val else 'off', 1 if mix_on else 0))
+            if (not on_val) and mix_on and call is not None:
+                try:
+                    call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(1))
+                    log('re-asserted AA 0x70 mix on after peer closed')
+                except Exception:
+                    pass
+
 try:
     while True:
-        line = sys.stdin.readline()
-        if not line: break
-        p = line.split()
-        if not p or p[0] not in ('on', 'off'): continue
-        on = p[0] == 'on' and 1 or 0
-        if call is None:
-            log('mix %s (not sent)' % p[0]); continue
+        rlist = [stdin_fd]
+        if mon_fd >= 0:
+            rlist.append(mon_fd)
         try:
-            call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
-            mix_on = bool(on)
-            log('navigation mix %s sent' % p[0])
-        except Exception:
-            log('mix %s failed: %s' % (p[0], sys.exc_info()[1]))
+            r, _, _ = select.select(rlist, [], [], 2.0)
+        except select.error:
+            continue
+
+        if mon_fd >= 0 and (mon_fd in r):
+            try:
+                mchunk = os.read(mon_fd, 4096)
+            except Exception:
+                mchunk = ''
+            if not mchunk:
+                mon_fd = -1
+            else:
+                mon_buf += mchunk
+                while '\n' in mon_buf:
+                    ml, mon_buf = mon_buf.split('\n', 1)
+                    s = ml.strip()
+                    if s.startswith('method call '):
+                        flush_mon_msg()
+                        cur_ints = []
+                        m = re.search(r'sender=([^\s]+)', s)
+                        cur_sender = m.group(1) if m else ''
+                    elif s.startswith('int32 ') or s.startswith('uint32 '):
+                        try:
+                            cur_ints.append(int(s.split()[1]))
+                        except Exception:
+                            pass
+                        if len(cur_ints) >= 3:
+                            flush_mon_msg()
+                            cur_ints = []
+                            cur_sender = ''
+
+        if stdin_fd in r:
+            try:
+                ichunk = os.read(stdin_fd, 4096)
+            except Exception:
+                ichunk = ''
+            if not ichunk:
+                break
+            in_buf += ichunk
+            while '\n' in in_buf:
+                line, in_buf = in_buf.split('\n', 1)
+                p = line.split()
+                if not p or p[0] not in ('on', 'off'): continue
+                on = 1 if p[0] == 'on' else 0
+                if call is None:
+                    log('mix %s (not sent)' % p[0]); continue
+                if (not on) and stock_active():
+                    mix_on = False
+                    log('deferred AA mix off (stock 0x70 still active)')
+                    continue
+                try:
+                    call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
+                    mix_on = bool(on)
+                    log('navigation mix %s sent' % p[0])
+                except Exception:
+                    log('mix %s failed: %s' % (p[0], sys.exc_info()[1]))
 finally:
-    if call is not None and mix_on:
+    if call is not None and mix_on and (not stock_active()):
         try: call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(0))
+        except Exception: pass
+    if mon_proc is not None:
+        try: mon_proc.terminate()
+        except Exception: pass
+        try: mon_proc.wait()
+        except Exception: pass
+    if dn_err is not None:
+        try: dn_err.close()
         except Exception: pass
     log('exit')

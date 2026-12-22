@@ -135,14 +135,21 @@ fi
 # Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
 stop_existing
 
+INSTALLED=0
 install_bundle() {
   NAME="$1"
   BUNDLE="$SDROOT/$NAME"
-  [ -f "$BUNDLE/install.sh" ] || return 0
+  if [ ! -d "$BUNDLE" ]; then
+    return 0
+  fi
+  if [ ! -r "$BUNDLE/install.sh" ]; then
+    log "$NAME install.sh missing or unreadable (possible SD I/O error) - FAIL"
+    return 1
+  fi
 
   log "checking $NAME ($BUNDLE)"
-  if [ ! -f "$BUNDLE/MD5SUMS" ]; then
-    log "$NAME MD5SUMS missing - refusing to install"
+  if [ ! -r "$BUNDLE/MD5SUMS" ]; then
+    log "$NAME MD5SUMS missing or unreadable - refusing to install"
     return 1
   fi
   if command -v md5sum >/dev/null 2>&1; then
@@ -162,6 +169,7 @@ install_bundle() {
   [ -n "$IOUT" ] && log_raw "$IOUT"
   if [ "$IRC" = 0 ]; then
     log "$NAME install.sh OK"
+    INSTALLED=$((INSTALLED + 1))
     return 0
   else
     log "$NAME install.sh FAILED (rc=$IRC)"
@@ -172,6 +180,10 @@ install_bundle() {
 FAIL=0
 install_bundle CP_INSTALL || FAIL=1
 install_bundle AA_INSTALL || FAIL=1
+if [ "$INSTALLED" -eq 0 ]; then
+  log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
+  FAIL=1
+fi
 
 # Launch whichever supervisors are installed (detached with nohup so exit of AppUpgrade does not HUP them)
 launch_bg() {

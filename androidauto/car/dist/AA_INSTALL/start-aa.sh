@@ -116,7 +116,6 @@ OPLOG_TICK=80
 OPLOG_PID=""
 dump_oplog() {
   [ -e "$D/disable-oplog" ] || [ -e /navi/AA_INSTALL/disable-oplog ] && return 0
-  [ -w /navi ] || return 0
   if [ -n "${OPLOG_PID:-}" ] && kill -0 "$OPLOG_PID" 2>/dev/null; then
     return 0
   fi
@@ -125,22 +124,27 @@ dump_oplog() {
       SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       [ "$SIG" = "$LAST" ] && exit 0
-      ODIR=/navi/DH_LOGS
-      mkdir -p "$ODIR" 2>/dev/null || exit 0
+      if [ -w /navi ] && mkdir -p /navi/DH_LOGS 2>/dev/null; then
+        ODIR=/navi/DH_LOGS
+      else
+        ODIR=/rw_data/aahu
+      fi
       RTMP=/tmp/op-latest.tmp
       OTMP="$ODIR/op-latest.tmp"
       DMESG_ALL=/tmp/aa-dmesg.tmp
       rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw.tmp /tmp/aa-oplog.sig.tmp
       dmesg 2>/dev/null > "$DMESG_ALL"
       {
-        echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) ==="
+        echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d" " -f1 /proc/uptime 2>/dev/null) ==="
         echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION 2>/dev/null
         echo "--- uptime / load / mem ---"
         cat /proc/uptime /proc/loadavg 2>/dev/null
         free 2>/dev/null || head -n 5 /proc/meminfo 2>/dev/null
         df -h /rw_data /navi /tmp 2>/dev/null
-        echo "--- ps (cpu/rss) ---"
-        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|gst-launch|start-aa|start-cp|AppNavi|AppMedia" | grep -v grep
+        echo "--- ps (top 15 unfiltered CPU) ---"
+        (ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu 2>/dev/null || ps -eo pid,pcpu,pmem,rss,comm 2>/dev/null) | head -n 16
+        echo "--- ps (AA/CP/OEM) ---"
+        (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dhcp|dh-ui|aa-hud|aa-mix|aa-mic|arecord|gst-launch|start-aa|start-cp|AppNavi|AppMedia|Xorg" | grep -v grep
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
         echo "--- audio / mic controls ---"
@@ -159,8 +163,14 @@ dump_oplog() {
           echo "--- aa-mic-err (filtered) ---"
           tail -n 30 /tmp/aa-mic-err.log 2>/dev/null
         fi
-        echo "--- dmesg (usb/audio/gfx/err tail 50) ---"
-        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|overlay|vaapi|oom|killed|segfault|18d1|04e8|1314" "$DMESG_ALL" 2>/dev/null | tail -n 50
+        if [ -f /tmp/aa-voice-err.log ]; then
+          echo "--- aa-voice-err (filtered) ---"
+          tail -n 30 /tmp/aa-voice-err.log 2>/dev/null
+        fi
+        echo "--- dmesg (storage/mmc/FAT/IO tail 30) ---"
+        grep -iE "mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly" "$DMESG_ALL" 2>/dev/null | tail -n 30
+        echo "--- dmesg (usb/audio/gfx/err tail 40) ---"
+        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|oom|killed|segfault|18d1|04e8|1314" "$DMESG_ALL" 2>/dev/null | tail -n 40
         echo "--- dmesg (raw tail 25) ---"
         tail -n 25 "$DMESG_ALL" 2>/dev/null
         for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do

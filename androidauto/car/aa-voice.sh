@@ -65,4 +65,7 @@ fi
 unlock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"; }
 trap 'unlock' EXIT
 trap 'unlock; exit 0' INT TERM
-aplay -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 - 2>/dev/null
+# Silence LGE libasound pcm.c:24 debug spam while preserving real ALSA errors (capped 40 lines in RAM tmpfs)
+rm -f /tmp/aa-voice-err.log
+aplay -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 - 2>&1 \
+  | awk '!/pcm\.c:24/ && ++n <= 40 { print substr($0, 1, 200) >> "/tmp/aa-voice-err.log"; close("/tmp/aa-voice-err.log") }' >/dev/null 2>&1

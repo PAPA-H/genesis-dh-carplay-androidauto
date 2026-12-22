@@ -478,6 +478,7 @@ enum { CH_CONTROL, CH_INPUT, CH_SENSOR, CH_VIDEO, CH_MEDIA, CH_SPEECH, CH_SYSTEM
 static const char *video_cmd, *audio_cmd[8];
 static int sink_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static pid_t sink_pid[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+static int speech_padded;
 static unsigned audio_gen[8];
 static pthread_mutex_t mix_lock = PTHREAD_MUTEX_INITIALIZER;
 static int session[8];
@@ -1254,6 +1255,7 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
             session[ch] = pb_get(p, n, 1, &v) ? (int)v : 0;
             lg("av channel %d start session %d", ch, session[ch]);
             if (ch == CH_SPEECH || ch == CH_SYSTEM) {
+                if (ch == CH_SPEECH) speech_padded = 0;
                 pthread_mutex_lock(&mix_lock);
                 audio_gen[ch]++;
                 pthread_mutex_unlock(&mix_lock);
@@ -1263,6 +1265,7 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
         case 0x8002:
             lg("av channel %d stop", ch);
             if (ch == CH_SPEECH || ch == CH_SYSTEM) {
+                if (ch == CH_SPEECH) speech_padded = 0;
                 /* Drain and reap aplay off the RX thread so video never freezes during TTS stop */
                 close_audio_sink_async(ch);
             }
@@ -1294,12 +1297,21 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
             }
             int sfd = open_sink(ch);
             if (sfd >= 0) {
-                int werr = write_fd_all(sfd, d, dn);
+                int werr = 0;
+                /* Prepend 250ms silence (8000B @ 16kHz mono S16LE) once per speech prompt so Micom's
+                 * measured 221ms 0x70 mix-ON latency never clips the first syllable (zero RX thread sleep). */
+                if (ch == CH_SPEECH && !speech_padded) {
+                    static const uint8_t lead_sil[8000];
+                    werr = write_fd_all(sfd, lead_sil, sizeof lead_sil);
+                    if (!werr) speech_padded = 1;
+                }
+                if (!werr) werr = write_fd_all(sfd, d, dn);
                 /* Flush each H.264 video access unit immediately through h264parse (not for id==1 SPS/PPS) */
                 if (!werr && ch == CH_VIDEO && id == 0) werr = write_fd_all(sfd, h264_aud, sizeof h264_aud);
                 if (werr) {
                     lg("sink ch%d broken", ch);
                     close_sink_sync(ch, 0);
+                    if (ch == CH_SPEECH) speech_padded = 0;
                 }
             }
             pb_int(&b, 1, session[ch]); pb_int(&b, 2, 1); send_pb(ch, 0, 0x8004, &b);
@@ -1582,6 +1594,7 @@ int main(int argc, char **argv)
         sess_broken = 1; input_open = 0; tls_ready = 0; video_ready = 0; sensor_night_open = 0;
         pthread_mutex_unlock(&io_lock);
         mic_stop();
+        speech_padded = 0;
         for (int i = 0; i < 8; i++) close_sink_sync(i, 0);
         mix_set(CH_SPEECH, 0); mix_set(CH_SYSTEM, 0);   /* never leave the speakers on the mix */
         hud_send("reset\n");                            /* clear HUD arrow/text if we turned it on */

@@ -184,6 +184,8 @@ def unhex_utf8(hx):
     if (not hx) or hx == '-':
         return u''
     try:
+        if len(hx) & 1:
+            hx = hx[:-1]
         raw = binascii.unhexlify(hx)
         return raw.decode('utf-8', 'ignore')
     except Exception:
@@ -306,12 +308,18 @@ class HudTransmitter(object):
         self.last_can_bytes = {}
         self.active_0115 = None
         self.active_0123 = None
+        self.last_road_sent = u''
+        self.last_road_ts = 0.0
+        self.last_mtype_sent = -1
         self.active_0115_ts = 0.0
         self.stock_navi_until = 0.0
         self.last_stock_active_ts = 0.0
         self.idle_08_count = 0
         self.tx_active = False
         self.last_tx_log_ts = 0.0
+        self.last_road_sent = u''
+        self.last_road_ts = 0.0
+        self.last_mtype_sent = -1
 
         if hud_disabled():
             log('HUD TX disabled (kill-switch or AAHU_HUD_TX=0); observe-only mode')
@@ -368,6 +376,12 @@ class HudTransmitter(object):
                         self.active_0123 = None
                         self.last_can_bytes.clear()
                         self.last_cantp_bytes.clear()
+        # Also release stock AppNavi holdoff if stock has been completely silent for >=15s (e.g. parked/cancelled)
+        now_p = time.time()
+        if self.stock_navi_until > 0.0 and self.last_stock_active_ts > 0.0 and (now_p - self.last_stock_active_ts >= 15.0):
+            log('stock AppNavi quiet for 15s: resuming AA HUD')
+            self.stock_navi_until = 0.0
+            self.idle_08_count = 0
         # Prevent AppNavi idle compass heading updates (b0=0x08) from flickering AA active turn arrow
         # Keep active up to 180s (covers red lights / long straight highway segments; cleared on stop/reset/300s idle)
         if saw_idle_compass and self.tx_active and self.active_0115 and (time.time() - self.active_0115_ts < 180.0) and (time.time() >= self.stock_navi_until) and (not hud_disabled()):
@@ -460,17 +474,24 @@ class HudTransmitter(object):
         ok1 = self.send_can(0x0115, f_0115)
         ok2 = self.send_can(0x0123, f_0123)
 
-        if road_u:
-            try:
-                u16 = road_u[:28].encode('utf-16-le') + '\x00\x00'
-                self.send_cantp_049b(0xF0, u16)
-            except Exception:
-                pass
-        else:
-            self.send_cantp_049b(0xF0, '\x00\x00')
+        now = time.time()
+        new_maneuver = (mtype != self.last_mtype_sent)
+        self.last_mtype_sent = mtype
+        if road_u != self.last_road_sent and (new_maneuver or (not road_u) or (now - self.last_road_ts >= 3.0)):
+            if road_u:
+                try:
+                    u16 = road_u[:28].encode('utf-16-le') + '\x00\x00'
+                    if self.send_cantp_049b(0xF0, u16):
+                        self.last_road_sent = road_u
+                        self.last_road_ts = now
+                except Exception:
+                    pass
+            else:
+                if self.send_cantp_049b(0xF0, '\x00\x00'):
+                    self.last_road_sent = u''
+                    self.last_road_ts = now
 
         self.tx_active = True
-        now = time.time()
         if now - self.last_tx_log_ts >= 3.0:
             self.last_tx_log_ts = now
             log('HUD TX mtype=%d m=%d 0115=%s(%d) 0123=%s(%d)' % (
@@ -484,6 +505,9 @@ class HudTransmitter(object):
         self.tx_active = False
         self.active_0115 = None
         self.active_0123 = None
+        self.last_road_sent = u''
+        self.last_road_ts = 0.0
+        self.last_mtype_sent = -1
         self.last_can_bytes.clear()
         self.last_cantp_bytes.clear()
         if self.can_tx_allowed():
@@ -537,6 +561,7 @@ def main():
             if not isinstance(chunk, str):
                 chunk = chunk.decode('ascii', 'ignore')
             buf += chunk
+            pending_tx = None
             while '\n' in buf:
                 line, buf = buf.split('\n', 1)
                 parts = line.strip().split()
@@ -545,6 +570,7 @@ def main():
                 cmd = parts[0]
                 try:
                     if cmd == 'reset':
+                        pending_tx = None
                         tx.send_clear('session reset')
                         nav_stopped = False
                         have_turn = False
@@ -562,6 +588,7 @@ def main():
                         nav_stopped = (not active)
                         log('status=%d active=%d' % (st, 1 if active else 0))
                         if not active:
+                            pending_tx = None
                             tx.send_clear('status=%d' % st)
                             have_turn = False
                             stopped_ts = now
@@ -572,6 +599,7 @@ def main():
                         else:
                             if st == 3:
                                 # Rerouting: clear stale maneuver & distance until fresh turn arrives
+                                pending_tx = None
                                 tx.send_clear('rerouting')
                                 have_turn = False
                                 cur_mtype = 36
@@ -591,12 +619,15 @@ def main():
                         cue = unhex_utf8(parts[5])
                         if not road:
                             road = cue
-                        if (not have_turn) or mtype != cur_mtype or road != cur_road:
+                        # CRITICAL (real-car TMAP fix): only reset distance baseline when maneuver type changes!
+                        # TMAP alternates road/landmark names every 1-3s for the same turn; resetting on road change
+                        # made the HUD countdown bar jump back to 100% continuously.
+                        if (not have_turn) or (mtype != cur_mtype):
                             cur_mtype = mtype
-                            cur_road = road
                             init_meters = 0
                             last_meters = -1
                             log('mturn type=%d road_len=%d' % (mtype, len(road)))
+                        cur_road = road
                         have_turn = True
                         last_event_ts = now
 
@@ -606,14 +637,15 @@ def main():
                         meters = int(parts[1])
                         if meters < 0 or meters >= 0x80000000:
                             meters = 0
-                        if meters > init_meters:
+                        # Start baseline on first sample or on a clear new-turn distance jump (+120m/+50%)
+                        if init_meters <= 0 or (last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5))):
                             init_meters = meters
                         pct = 0 if meters <= 0 else (int(100 * meters / init_meters) if init_meters > 0 else 100)
                         if pct > 100: pct = 100
                         if pct < 0: pct = 0
                         last_meters = meters
                         last_event_ts = now
-                        tx.send_tbt_update(cur_mtype, meters, pct, cur_road)
+                        pending_tx = (cur_mtype, meters, pct, cur_road)
 
                     elif cmd == 'lturn' and len(parts) >= 6:
                         if nav_stopped:
@@ -624,12 +656,12 @@ def main():
                         side = int(parts[2])
                         road = unhex_utf8(parts[5])
                         mtype = legacy_to_mtype(ev, side)
-                        if (not have_turn) or mtype != cur_mtype or road != cur_road:
+                        if (not have_turn) or (mtype != cur_mtype):
                             cur_mtype = mtype
-                            cur_road = road
                             init_meters = 0
                             last_meters = -1
                             log('lturn ev=%d side=%d -> mtype=%d road_len=%d' % (ev, side, mtype, len(road)))
+                        cur_road = road
                         have_turn = True
                         last_event_ts = now
 
@@ -639,16 +671,19 @@ def main():
                         meters = int(parts[1])
                         if meters < 0 or meters >= 0x80000000:
                             meters = 0
-                        if meters > init_meters:
+                        if init_meters <= 0 or (last_meters >= 0 and meters > last_meters + max(120, int(last_meters * 0.5))):
                             init_meters = meters
                         pct = 0 if meters <= 0 else (int(100 * meters / init_meters) if init_meters > 0 else 100)
                         if pct > 100: pct = 100
                         if pct < 0: pct = 0
                         last_meters = meters
                         last_event_ts = now
-                        tx.send_tbt_update(cur_mtype, meters, pct, cur_road)
+                        pending_tx = (cur_mtype, meters, pct, cur_road)
                 except Exception:
                     continue
+            # Coalesce queued burst distances (e.g. after a stall) and emit only the newest state
+            if pending_tx is not None:
+                tx.send_tbt_update(pending_tx[0], pending_tx[1], pending_tx[2], pending_tx[3])
     finally:
         tx.send_clear('exit')
         if tx.can is not None:
