@@ -125,9 +125,26 @@ while [ $n -lt 120 ]; do                 # up to 10 minutes
   sleep 5; n=$((n + 1))
 done
 [ -z "${DHCP_SELF_UPDATED:-}" ] && sleep 20  # let the home screen settle
-# Boot auto-sync: if SD /navi/CP_INSTALL has a newer verified bundle, self-update once
+# Boot auto-sync: if SD /navi/CP_INSTALL has an equal-or-newer verified bundle, self-update once (never downgrade!)
+ver_num() {
+  awk '{ if (match($0, /v[0-9]+\.[0-9]+/)) { s=substr($0, RSTART+1, RLENGTH-1); split(s, a, "."); print a[1]*1000 + a[2]; exit } } END { }' "$1" 2>/dev/null
+}
 if [ -z "${DHCP_SELF_UPDATED:-}" ] && [ -f /navi/CP_INSTALL/MD5SUMS ] && [ -f /navi/CP_INSTALL/install.sh ] && ! cmp -s /navi/CP_INSTALL/MD5SUMS "$D/MD5SUMS" 2>/dev/null; then
-  if (cd /navi/CP_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
+  SD_VN=$(ver_num /navi/CP_INSTALL/VERSION)
+  CUR_VN=$(ver_num "$D/VERSION")
+  VER_OK=1
+  case "$SD_VN" in
+    ''|*[!0-9]*) VER_OK=0 ;;
+    *)
+      case "$CUR_VN" in
+        ''|*[!0-9]*) ;;
+        *) [ "$SD_VN" -lt "$CUR_VN" ] && VER_OK=0 ;;
+      esac
+      ;;
+  esac
+  if [ "$VER_OK" = 0 ]; then
+    echo "$(date) start-cp: SD bundle (${SD_VN:-unknown}) older/invalid vs installed (${CUR_VN:-unknown}), skipping auto-sync" >> "$LOG"
+  elif (cd /navi/CP_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
     echo "$(date) start-cp: newer SD bundle detected, auto-updating" >> "$LOG"
     if sh /navi/CP_INSTALL/install.sh >> "$LOG" 2>&1; then
       [ -w /navi ] && echo "$(date) start-cp auto-sync CP_INSTALL OK" >> /navi/cp-appupgrade.log 2>/dev/null

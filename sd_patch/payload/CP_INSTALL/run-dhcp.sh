@@ -70,6 +70,8 @@ fi
 VIDEO="$D/cp-video.sh"
 
 export DHCP_AUDIO_DEV=${DHCP_AUDIO_DEV:-plughw:0,0}
+# HUD experiment, default off (see dhcp.conf.example)
+[ -n "${DHCP_DASHINFO:-}" ] && export DHCP_DASHINFO
 if [ "${DHCP_BT_AUDIO:-0}" = 1 ]; then
   AUDIO="exec cat >/dev/null"
 else
@@ -122,7 +124,8 @@ echo "mic: ${MIC_CMD:-disabled}" >&2
 echo "mix: ${MIX_CMD:-disabled} bt-flag: ${BT_OPT:-none}" >&2
 echo "front app: ${APP:-<always shown>} (fifo=$FIFO)" >&2
 # -U accepts any CarLinkit PID on VID 1314; -d logs control events ("dongle command 3" for native Exit)
-set -- -U -d -W "$SCR" -f "${DHCP_FPS:-30}"
+# v7.8: default 20 FPS (eliminates 53.4% queue drops on single-core Atom) + 120 DPI (crisper UI density)
+set -- -U -d -W "$SCR" -f "${DHCP_FPS:-20}" -p "${DHCP_DPI:-120}"
 [ -n "$APP" ] && set -- "$@" -D "$APP"
 set -- "$@" -P "$FIFO" -V "$VIDEO" -A "$AUDIO"
 [ -n "$MIC_OPT" ] && set -- "$@" -M "$MIC_CMD"

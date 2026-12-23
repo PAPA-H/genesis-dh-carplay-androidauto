@@ -177,9 +177,26 @@ while [ $n -lt 120 ]; do                 # up to 10 minutes
   sleep 5; n=$((n + 1))
 done
 [ -z "${AAHU_SELF_UPDATED:-}" ] && sleep 20  # let the home screen settle
-# Boot auto-sync: if SD /navi/AA_INSTALL has a newer verified bundle, self-update once
+# Boot auto-sync: if SD /navi/AA_INSTALL has an equal-or-newer verified bundle, self-update once (never downgrade!)
+ver_num() {
+  awk '{ if (match($0, /v[0-9]+\.[0-9]+/)) { s=substr($0, RSTART+1, RLENGTH-1); split(s, a, "."); print a[1]*1000 + a[2]; exit } } END { }' "$1" 2>/dev/null
+}
 if [ -z "${AAHU_SELF_UPDATED:-}" ] && [ -f /navi/AA_INSTALL/MD5SUMS ] && [ -f /navi/AA_INSTALL/install.sh ] && ! cmp -s /navi/AA_INSTALL/MD5SUMS "$D/MD5SUMS" 2>/dev/null; then
-  if (cd /navi/AA_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
+  SD_VN=$(ver_num /navi/AA_INSTALL/VERSION)
+  CUR_VN=$(ver_num "$D/VERSION")
+  VER_OK=1
+  case "$SD_VN" in
+    ''|*[!0-9]*) VER_OK=0 ;;
+    *)
+      case "$CUR_VN" in
+        ''|*[!0-9]*) ;;
+        *) [ "$SD_VN" -lt "$CUR_VN" ] && VER_OK=0 ;;
+      esac
+      ;;
+  esac
+  if [ "$VER_OK" = 0 ]; then
+    echo "$(date) start-aa: SD bundle (${SD_VN:-unknown}) older/invalid vs installed (${CUR_VN:-unknown}), skipping auto-sync" >> "$LOG"
+  elif (cd /navi/AA_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
     echo "$(date) start-aa: newer SD bundle detected, auto-updating" >> "$LOG"
     if sh /navi/AA_INSTALL/install.sh >> "$LOG" 2>&1; then
       [ -w /navi ] && echo "$(date) start-aa auto-sync AA_INSTALL OK" >> /navi/cp-appupgrade.log 2>/dev/null
@@ -205,7 +222,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -289,6 +306,13 @@ dump_oplog() {
         grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|overlay|oom|killed|segfault|05ac|18d1|04e8|idVendor=1314|1314:" "$DMESG_ALL" 2>/dev/null | tail -n 40
         echo "--- dmesg (raw tail 25) ---"
         tail -n 25 "$DMESG_ALL" 2>/dev/null
+        echo "--- key findings (pcm owner / dropped prompts / CP route data) ---"
+        grep -hE "pcm owner|prompt dropped|navi.200.|HUD experiment" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
+        for lf in /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log; do
+          [ -f "$lf" ] || continue
+          echo "--- $lf (tail 400) ---"
+          tail -n 400 "$lf" 2>/dev/null
+        done
         for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
           [ -f "$lf" ] || continue
           echo "--- $lf (tail 150) ---"

@@ -97,6 +97,8 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 $candidates = @(
     "DH_LOGS\op-latest.log",
     "DH_LOGS\op-prev.log",
+    "DH_LOGS\bus-diag-aahu.log",
+    "DH_LOGS\bus-diag-dhcp.log",
     "cp-appupgrade.log",
     "dh-hwinfo.log",
     "diag-logs.txt",

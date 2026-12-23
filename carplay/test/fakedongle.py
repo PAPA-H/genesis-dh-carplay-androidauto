@@ -92,7 +92,7 @@ def main():
         check(opened[2] == 20, f'Open fps 20 (got {opened[2]})')
         check(opened[3] == 5 and opened[4] == 49152, f'Open format5/packetMax49152 (got {opened[3]}/{opened[4]})')
         check(opened[5] == 2 and opened[6] == 2, f'Open iBox2/phoneMode2 (got {opened[5]}/{opened[6]})')
-    check('/tmp/screen_dpi' in files and struct.unpack('<I', files['/tmp/screen_dpi'])[0] == 160, 'SendFile screen_dpi=160')
+    check('/tmp/screen_dpi' in files and struct.unpack('<I', files['/tmp/screen_dpi'])[0] == 120, 'SendFile screen_dpi=120')
     check('/tmp/night_mode' in files, 'SendFile night_mode')
     check('/tmp/hand_drive_mode' in files, 'SendFile hand_drive_mode')
     check('/tmp/charge_mode' in files and struct.unpack('<I', files['/tmp/charge_mode'])[0] == 1, 'SendFile charge_mode=1')

@@ -179,6 +179,10 @@ if [ -n "$LOGSD" ]; then
   if mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
     [ -f /rw_data/aahu/op-latest.log ] && cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
     [ -f /rw_data/aahu/op-prev.log ] && cp -f /rw_data/aahu/op-prev.log "$SDROOT/DH_LOGS/op-prev.log" 2>/dev/null
+    # v7.9: complete key / VR / volume diagnosis files (not only a tail)
+    for bd in aahu dhcp; do
+      [ -f "/rw_data/$bd/bus-diag.log" ] && cp -f "/rw_data/$bd/bus-diag.log" "$SDROOT/DH_LOGS/bus-diag-$bd.log" 2>/dev/null
+    done
   fi
   DLOG="$SDROOT/diag-logs.txt"
   if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
@@ -207,6 +211,8 @@ if [ -n "$LOGSD" ]; then
       echo "--- /rw_data/dhcp/mic-diag.log (tail 120) ---"
       tail -n 120 /rw_data/dhcp/mic-diag.log 2>/dev/null
     fi
+    echo "--- key findings (pcm owner / dropped prompts / CP route data) ---"
+    grep -hE "pcm owner|prompt dropped|navi.200.|HUD experiment" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
     for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
       [ -f "$lf" ] || continue
       echo "--- $lf (tail 160) ---"
@@ -417,10 +423,10 @@ if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
   touch /rw_data/home/meego/upgrade_pass 2>/dev/null || true
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.6")
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.9")
   log "done"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.7 NativeDec + AdaptiveFPS + CarPlay + iMirror)"
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.9 Diag + FastFPS + CarPlay120DPI + iMirror1.5)"
   exit 0
 else
   log "one or more bundles FAILED"

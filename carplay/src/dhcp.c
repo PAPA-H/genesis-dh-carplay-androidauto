@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -127,8 +128,8 @@ enum {                                  /* CommandMapping (subset we use) */
     C_NIGHT_ON=16, C_NIGHT_OFF=17, C_AUDIO_ON=22, C_AUDIO_OFF=23, C_WIFI24=24,
     C_WIFI5=25, C_LEFT=100, C_RIGHT=101, C_SELDOWN=104, C_SELUP=105, C_BACK=106,
     C_UP=113, C_DOWN=114, C_HOME=200, C_PLAY=201, C_PAUSE=202, C_PLAYPAUSE=203,
-    C_NEXT=204, C_PREV=205, C_ACCEPT=300, C_REJECT=301, C_VFOCUS_REQ=500,
-    C_VFOCUS_REL=501, C_WIFI_EN=1000, C_WIFI_CONNECT=1002
+    C_NEXT=204, C_PREV=205, C_ACCEPT=300, C_REJECT=301, C_VFOCUS_TAKE=500,
+    C_VFOCUS_GIVE=501, C_WIFI_EN=1000, C_WIFI_CONNECT=1002
 };
 enum { TOUCH_DOWN=14, TOUCH_MOVE=15, TOUCH_UP=16 };
 enum { AC_OUT_START=1, AC_OUT_STOP=2, AC_IN_CONFIG=3, AC_CALL_START=4, AC_CALL_STOP=5,
@@ -152,7 +153,7 @@ static void audio_fmt(uint32_t dt, int *rate, int *ch)
 }
 
 /* ---------- config ---------- */
-static int cfg_w = 1280, cfg_h = 720, cfg_fps = 20, cfg_dpi = 160;
+static int cfg_w = 1280, cfg_h = 720, cfg_fps = 20, cfg_dpi = 120;
 static int cfg_night = 0, cfg_hand = 0;            /* hand: 0 LHD, 1 RHD */
 static int cfg_wifi5 = 1, cfg_boxmic = 0;
 static int bt_audio;                                /* -B : audio stays on the car Bluetooth (AudioTransferOn) */
@@ -425,10 +426,19 @@ static int send_box_settings(void)
 {
     struct timeval tv; gettimeofday(&tv, NULL);
     long long ms = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    char j[192];
+    /* Opt-in HUD experiment (dhcp.conf DHCP_DASHINFO=5, default off): ask the dongle for route guidance JSON
+     * (bit 2). The dongle STORES this value, so 1 (media only) has to be sent once to undo it. */
+    char dash[32] = "";
+    const char *de = getenv("DHCP_DASHINFO");
+    int dv = de ? atoi(de) : 0;
+    if (dv >= 1 && dv <= 7) {
+        snprintf(dash, sizeof dash, ",\"DashboardInfo\":%d", dv);
+        lg("HUD experiment: requesting DashboardInfo=%d", dv);
+    }
+    char j[256];
     int n = snprintf(j, sizeof j,
-        "{\"mediaDelay\":300,\"syncTime\":%lld,\"androidAutoSizeW\":%d,\"androidAutoSizeH\":%d}",
-        ms, cfg_w, cfg_h);
+        "{\"mediaDelay\":300,\"syncTime\":%lld,\"androidAutoSizeW\":%d,\"androidAutoSizeH\":%d%s}",
+        ms, cfg_w, cfg_h, dash);
     return send_msg(T_BOXSETTINGS, (uint8_t *)j, n);
 }
 
@@ -693,6 +703,12 @@ static void vwr_drain_locked(void)
     }
 }
 
+static volatile int phone_live = 0;
+static uint64_t v_plug_ms = 0;
+static uint64_t v_recover_gap_ms = 1500ULL;
+static int ctrl_started = 0;
+static void ctrl_post(int focus_val, int req_frame);
+
 /* Nothing but an IDR is decodable from here on (vwr_lock held) */
 static void vwr_await_idr_locked(void)
 {
@@ -754,12 +770,14 @@ static void vwr_flush_and_close_mode(int hide_val)
 /* new dongle session: forget everything about the previous stream */
 static void video_session_reset(void)
 {
+    phone_live = 0;
     pthread_mutex_lock(&vwr_lock);
     v_sps_nlen = 0;
     v_pps_nlen = 0;
     v_idr_urgent = 0;
     v_last_idr_req_ms = 0;
     v_last_ovf_log_ms = 0;
+    v_recover_gap_ms = 1500ULL;
     v_drops = v_drops_sess = 0;
     native_fail_cnt = 0;
     native_rc31_cnt = 0;
@@ -838,6 +856,7 @@ static int vwr_enqueue_locked(const uint8_t *d, size_t dn, const nal_info_t *ni)
         v_wait_idr_ms = 0;
         v_idr_pulsed_once = 0;
         v_idr_urgent = 0;
+        v_recover_gap_ms = 1500ULL;
         if ((ni->sps || pre_sps) && (ni->pps || pre_pps)) v_need_sps_replay = 0;
     }
     pthread_cond_signal(&vwr_not_empty);
@@ -940,7 +959,8 @@ static void *vwr_thread(void *arg)
     for (;;) {
         pthread_mutex_lock(&vwr_lock);
         while (vwr_cnt == 0 && !vwr_reset_req && !vwr_quit) {
-            if (vfd >= 0 || v_idr_urgent) {     /* decoder health check / IDR request held by the cooldown */
+            if (vfd >= 0 || v_idr_urgent || (shown && session_live && phone_live && !vwr_hidden)) {
+                /* decoder health check / IDR request cooldown / periodic recovery while awaiting first frame */
                 struct timespec ts;
                 cond_deadline(&ts, vwr_mono, 500);
                 if (pthread_cond_timedwait(&vwr_not_empty, &vwr_lock, &ts) == ETIMEDOUT) break;
@@ -959,9 +979,33 @@ static void *vwr_thread(void *arg)
         }
         if (vwr_cnt == 0) {
             if (vwr_quit) { pthread_mutex_unlock(&vwr_lock); break; }
-            int do_req = (v_idr_urgent && vwr_idr_request_due_locked(mono_ms()));
+            uint64_t now_v = mono_ms();
+            /* Skip first 2s after cold T_PLUGGED so dongle stream setup is not interrupted; back off 1.5s->3s->6s */
+            int cold_grace = (v_plug_ms > 0 && now_v >= v_plug_ms && now_v - v_plug_ms < 2000ULL);
+            int need_recover = (!cold_grace && vfd < 0 && shown && session_live && phone_live && !vwr_hidden &&
+                                (v_last_idr_req_ms == 0 || (now_v >= v_last_idr_req_ms && now_v - v_last_idr_req_ms >= v_recover_gap_ms)));
+            int do_req = 0;
+            if (need_recover) {
+                v_idr_urgent = 0;
+                v_idr_pulsed_once = 1;
+                v_wait_idr_ms = now_v;
+                v_last_idr_req_ms = now_v;
+                if (v_recover_gap_ms < 6000ULL) v_recover_gap_ms *= 2ULL;
+                do_req = 1;
+            } else if (v_idr_urgent) {
+                do_req = vwr_idr_request_due_locked(now_v);
+            }
             pthread_mutex_unlock(&vwr_lock);
-            if (do_req && session_live) send_command(C_FRAME);
+            if (do_req && session_live) {
+                if (need_recover) {
+                    lg("awaiting CarPlay video -> requesting C_VFOCUS_GIVE(501) + C_FRAME(12)");
+                    if (ctrl_started) ctrl_post(1, 1);
+                    else { send_command(C_VFOCUS_GIVE); usleep(80000); send_command(C_FRAME); }
+                } else {
+                    if (ctrl_started) ctrl_post(-1, 1);
+                    else send_command(C_FRAME);
+                }
+            }
             if (vfd >= 0) {
                 struct pollfd pfd = { vfd, POLLOUT, 0 };
                 int pr = poll(&pfd, 1, 0);
@@ -1402,6 +1446,56 @@ static void awr_note_stop(int bit)
     pthread_mutex_unlock(&awr_lock);
 }
 
+/* Who holds the single-open playback device right now? Read-only /proc scan on its own detached thread (the audio
+ * thread never waits for it), at most once per 5 s. Called when a sink could not play and when a prompt is dropped. */
+static void *pcm_owner_scan(void *arg)
+{
+    const char *why = arg;
+    char out[256] = "";
+    size_t on = 0;
+    DIR *pd = opendir("/proc");
+    struct dirent *pe;
+    while (pd && (pe = readdir(pd)) != NULL) {
+        if (pe->d_name[0] < '0' || pe->d_name[0] > '9') continue;
+        char path[80];
+        snprintf(path, sizeof path, "/proc/%.16s/fd", pe->d_name);
+        DIR *fd = opendir(path);
+        if (!fd) continue;
+        struct dirent *fe;
+        while ((fe = readdir(fd)) != NULL) {
+            char lp[128], tgt[64];
+            snprintf(lp, sizeof lp, "%s/%.16s", path, fe->d_name);
+            ssize_t n = readlink(lp, tgt, sizeof tgt - 1);
+            if (n <= 0) continue;
+            tgt[n] = 0;
+            if (strcmp(tgt, "/dev/snd/pcmC0D0p") != 0) continue;
+            char comm[32] = "?";
+            snprintf(lp, sizeof lp, "/proc/%.16s/comm", pe->d_name);
+            FILE *cf = fopen(lp, "r");
+            if (cf) {
+                if (fgets(comm, sizeof comm, cf)) comm[strcspn(comm, "\n")] = 0;
+                fclose(cf);
+            }
+            if (on < sizeof out - 64)
+                on += (size_t)snprintf(out + on, sizeof out - on, " %s(%.16s)", comm, pe->d_name);
+            break;
+        }
+        closedir(fd);
+    }
+    if (pd) closedir(pd);
+    lg("pcm owner (%s): pcmC0D0p held by%s", why, on ? out : " nobody");
+    return NULL;
+}
+static void log_pcm_owner(const char *why)      /* why: string literal */
+{
+    static uint64_t last_ms;
+    uint64_t now = mono_ms();
+    if (last_ms && now - last_ms < 5000ULL) return;
+    last_ms = now;
+    pthread_t t;
+    if (pthread_create(&t, NULL, pcm_owner_scan, (void *)why) == 0) pthread_detach(t);
+}
+
 static void *awr_thread(void *arg)
 {
     (void)arg;
@@ -1463,6 +1557,7 @@ static void *awr_thread(void *arg)
             if (sink_dead) {
                 uint64_t now = mono_ms();
                 lg("audio sink closed while idle (EBUSY?), backing off %ums", backoff_ms);
+                log_pcm_owner("sink closed");
                 audio_sink_close_wait(0);
                 mix_set(0);
                 playout_until_ms = 0;
@@ -1568,6 +1663,7 @@ static void *awr_thread(void *arg)
                     }
                     werr = write_fd_timeout(audio_fd, it.buf, it.len, 2000);
                     if (werr) {
+                        if (test_rfd < 0) log_pcm_owner("sink write failed");
                         lg("audio sink %s; closing (backoff %ums)", werr == -2 ? "stalled >2s" : "broken", backoff_ms);
                         audio_sink_close_wait(0);
                         mix_set(0);
@@ -1588,9 +1684,16 @@ static void *awr_thread(void *arg)
                     }
                 } else {
                     lg("audio sink %s; closing (backoff %ums)", werr == -2 ? "stalled >2s" : "broken", backoff_ms);
+                    if (test_rfd < 0) log_pcm_owner("lead-in write failed");
                     audio_sink_close_wait(0);
                     mix_set(0);
                     playout_until_ms = 0;
+                    if (test_rfd < 0) {
+                        uint64_t nf = mono_ms();
+                        backoff_until_ms = nf + backoff_ms;
+                        if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 4000) backoff_ms *= 2;
+                        else backoff_ms = 500;
+                    }
                 }
             }
         }
@@ -1907,7 +2010,6 @@ static pthread_cond_t ctrl_cond = PTHREAD_COND_INITIALIZER;
 static int ctrl_pend_focus = -1;   /* -1 = none, 0 = C_VFOCUS_REL, 1 = C_VFOCUS_REQ */
 static int ctrl_pend_frame = 0;
 static int ctrl_quit = 0;
-static int ctrl_started = 0;
 static pthread_t ctrl_th;
 
 static void ctrl_post(int focus_val, int req_frame)
@@ -1933,8 +2035,15 @@ static void *ctrl_tx_thread(void *arg)
         pthread_mutex_unlock(&ctrl_lock);
         if (quit) break;
         if (session_live) {
-            if (fv >= 0) send_command(fv ? C_VFOCUS_REQ : C_VFOCUS_REL);
-            if (rf) send_command(C_FRAME);
+            /* Verified on CarLinkit CPC200-CCPA (A15W): 501 gives screen back to CarPlay (phase 8 streaming),
+             * while 500 takes focus away and halts/wedged the dongle stream! Never send 500 on hide;
+             * instead discard hidden frames locally and send 501 + 80ms + C_FRAME(12) on show. */
+            if (fv > 0) {
+                send_command(C_VFOCUS_GIVE);
+                if (rf) { usleep(80000); send_command(C_FRAME); }
+            } else if (rf) {
+                send_command(C_FRAME);
+            }
         }
     }
     return NULL;
@@ -1963,21 +2072,22 @@ static void set_shown(int on)
         v_stats_reset = 1;
         if (touch_grab && touch_fd >= 0) ioctl(touch_fd, EVIOCGRAB, 0);
         vwr_flush_and_close_mode(1);
-        ctrl_post(0, 0);
     } else {
         int want_frame = 0;
         pthread_mutex_lock(&vwr_lock);
+        shown = 1;
         vwr_hidden = 0;
+        v_recover_gap_ms = 1500ULL;
         vwr_await_idr_locked();
         v_idr_urgent = 1;
-        if (session_live) want_frame = vwr_idr_request_due_locked(mono_ms());
+        if (session_live && phone_live) want_frame = vwr_idr_request_due_locked(mono_ms());
+        pthread_cond_signal(&vwr_not_empty);
         pthread_mutex_unlock(&vwr_lock);
-        shown = 1;
         v_stats_reset = 1;
         if (touch_grab && touch_fd >= 0) ioctl(touch_fd, EVIOCGRAB, 1);
         ctrl_post(1, want_frame);
     }
-    lg("CarPlay screen %s", on ? "shown (video focus requested)" : "hidden (video focus released)");
+    lg("CarPlay screen %s", on ? "shown (501 focus + IDR requested)" : "hidden (decoder released)");
 }
 
 static void *xwin_thread(void *arg)
@@ -2035,6 +2145,12 @@ static void *xwin_thread(void *arg)
 static void *touch_thread(void *arg)
 {
     (void)arg;
+    const char *tb = strrchr(touch_dev, '/');
+    tb = tb ? tb + 1 : touch_dev;
+    if (!strcmp(tb, "event1") || !strcmp(tb, "event2")) {
+        lg("touch: REFUSING to open/grab DIS hardkey/jog device %s", touch_dev);
+        return NULL;
+    }
     int fd = open(touch_dev, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { lg("touch: cannot open %s: %s", touch_dev, strerror(errno)); return NULL; }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -2248,6 +2364,16 @@ static void handle_media(const uint8_t *p, uint32_t n)
         lg("media: %.*s", (int)(n - 5), (const char *)(p + 4));
     } else if (type == 3) {
         vlg("media: album cover %u bytes", n - 4);
+    } else if (type == 200 && n > 4) {
+        /* CarPlay NaviMetaData JSON (HUD probe for compatible firmware) */
+        static unsigned long navi_msgs;     /* about one per second while guiding: log the first 80, then 1 in 60 */
+        navi_msgs++;
+        int mlen = (n - 4 > 512) ? 512 : (int)(n - 4);
+        while (mlen > 0 && p[4 + mlen - 1] == '\0') mlen--;
+        if (navi_msgs <= 80 || navi_msgs % 60 == 0)
+            lg("media navi(200) #%lu: %.*s", navi_msgs, mlen, (const char *)(p + 4));
+    } else {
+        vlg("media: subtype=%u len=%u", type, n - 4);
     }
 }
 
@@ -2257,15 +2383,32 @@ static void handle_message(uint32_t type, const uint8_t *p, uint32_t n)
         case T_VIDEO:    handle_video(p, n); break;
         case T_AUDIO:    handle_audio(p, n); break;
         case T_MEDIA:    handle_media(p, n); break;
+        case T_CLUSTER:  vlg("cluster msg len=%u", n); break;
         case T_PLUGGED:
             lg("phone plugged (type %u%s)", n>=4?get_u32(p):0, n==8?", wifi":"");
             video_session_reset();
+            phone_live = 1;
             send_command(cfg_night ? C_NIGHT_ON : C_NIGHT_OFF);
             if (bt_audio) send_command(C_AUDIO_ON);
-            if (shown) send_command(C_VFOCUS_REQ);   /* ask the phone to start streaming */
+            pthread_mutex_lock(&vwr_lock);
+            v_plug_ms = mono_ms();
+            v_recover_gap_ms = 1500ULL;
+            if (shown) {
+                v_last_idr_req_ms = v_plug_ms;
+                v_wait_idr_ms = v_plug_ms;
+                v_idr_pulsed_once = 1;
+                v_idr_urgent = 0;
+            }
+            pthread_cond_signal(&vwr_not_empty);
+            pthread_mutex_unlock(&vwr_lock);
+            if (shown) {
+                if (ctrl_started) ctrl_post(1, 1);
+                else { send_command(C_VFOCUS_GIVE); send_command(C_FRAME); }
+            }
             break;
         case T_UNPLUGGED:
             lg("phone unplugged");
+            phone_live = 0;
             cp_mic_stop_all();
             awr_flush_and_close();
             if (test_rfd < 0) vwr_flush_and_close_mode(-1);
@@ -2273,6 +2416,7 @@ static void handle_message(uint32_t type, const uint8_t *p, uint32_t n)
         case T_DISCONNECT:
         case T_CLOSE:
             lg("phone disconnected (%02x)", type);
+            phone_live = 0;
             cp_mic_stop_all();
             awr_flush_and_close();
             if (test_rfd < 0) vwr_flush_and_close_mode(-1);
@@ -2372,7 +2516,7 @@ static void usage(void)
 {
     fprintf(stderr,
         "usage: dhcp [-V video-cmd] [-A audio-cmd] [-M mic-cmd] [-X mix-cmd] [-T touch-dev] [-P fifo]\n"
-        "            [-D stock-app-wmclass] [-g] [-B] [-w 24|5] [-m os|box] [-n] [-R] [-W WxH] [-f fps] [-U] [-d]\n");
+        "            [-D stock-app-wmclass] [-g] [-B] [-w 24|5] [-m os|box] [-n] [-R] [-W WxH] [-f fps] [-p dpi] [-U] [-d]\n");
     exit(2);
 }
 
@@ -2382,7 +2526,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
     int c;
-    while ((c = getopt(argc, argv, "V:A:M:X:T:P:D:gBw:m:nRW:f:Udt:")) != -1) {
+    while ((c = getopt(argc, argv, "V:A:M:X:T:P:D:gBw:m:nRW:f:p:Udt:")) != -1) {
         switch (c) {
             case 'V': video_cmd = optarg; break;
             case 'A': audio_cmd = optarg; break;
@@ -2399,6 +2543,7 @@ int main(int argc, char **argv)
             case 'R': cfg_hand = 1; break;
             case 'W': if (sscanf(optarg, "%dx%d", &cfg_w, &cfg_h) != 2) usage(); break;
             case 'f': { int fv = atoi(optarg); if (fv >= 10 && fv <= 60) cfg_fps = fv; break; }
+            case 'p': { int dv = atoi(optarg); if (dv >= 80 && dv <= 320) cfg_dpi = dv; break; }
             case 'U': usb_probe_all = 1; break;
             case 'd': verbose = 1; break;
             case 't': if (sscanf(optarg, "%d,%d", &test_rfd, &test_wfd) != 2) usage(); break;
@@ -2441,11 +2586,15 @@ int main(int argc, char **argv)
         video_session_reset();
         start_session();
         session_live = 1;
+        pthread_mutex_lock(&vwr_lock);
+        pthread_cond_signal(&vwr_not_empty);
+        pthread_mutex_unlock(&vwr_lock);
         unsigned g = ++hb_gen;
         pthread_t hb; pthread_create(&hb, NULL, hb_thread, (void *)(uintptr_t)g); pthread_detach(hb);
         lg("session running (fps=%d)", cfg_fps);
         while (g_running && read_one_message() == 0) { }
         session_live = 0;
+        phone_live = 0;
         ++hb_gen;
         cp_mic_stop_all();
         if (test_rfd >= 0) {                    /* tests: deliver every queued byte before anything is closed */

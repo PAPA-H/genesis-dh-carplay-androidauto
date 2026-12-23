@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <time.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -725,15 +726,18 @@ static volatile int running = 1;
  * A sink that cannot open the device (OEM chime = EBUSY) costs nothing but delay: queued speech keeps
  * the speaker mix open and is replayed from its first chunk, until no sink has worked for 3s.
  * Independent AA Navi volume (0..30) scales PCM 0%..200% in real time without touching amp vol. */
-#define VOICE_RING_SZ (131072)  /* ~4.0s @ 16kHz mono S16LE */
+#define VOICE_RING_SZ (262144)  /* ~8.2s @ 16kHz mono S16LE (> 6s VOICE_GIVE_UP_MS + 220ms lead-in) */
 static pthread_mutex_t voice_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t voice_ring[VOICE_RING_SZ];
 static size_t voice_rpos, voice_wpos, voice_len;
 static size_t voice_speech_queued = 0;      /* bytes of CH_SPEECH currently in voice_ring */
+static uint64_t voice_last_pcm_ms = 0;      /* last real PCM/start activity (reconciles stalled speaking ch) */
 static volatile int voice_vol = 15;           /* 0=mute, 15=100% unity (no clip), 30=200% boost */
 static volatile int voice_session_live = 0;
 static int voice_speaking_mask = 0;           /* bits for CH_SPEECH / CH_SYSTEM currently streaming */
+static int voice_stalled_mask = 0;            /* bits cleared by 8s stall guard (re-open mix if PCM resumes) */
 static int voice_stop_mask = 0;               /* channels awaiting drain + tail silence */
+static unsigned voice_start_gen[8];
 static unsigned voice_stop_gen[8];
 static int voice_tail_chunks = 0;             /* 20ms silence chunks remaining before mix OFF */
 static int voice_fd = -1;
@@ -742,7 +746,9 @@ static int voice_started_thread = 0;
 /* voice_thread private state (never touched by another thread, no lock) */
 #define VOICE_CHUNK 640                       /* 20ms @ 16kHz mono S16LE */
 #define VOICE_PIPE_MAX 2560                   /* <=80ms waiting in the pipe of a working sink */
-#define VOICE_GIVE_UP_MS 3000
+#define VOICE_GIVE_UP_MS 3500
+static uint64_t voice_prewarm_until_ms = 0;   /* pre-open aplay when audio focus 3->1 arrives before ch5 start */
+static int voice_had_audio = 0;               /* 1 if real audio played on current sink (else prewarm-only!) */
 static uint8_t voice_retry_buf[VOICE_CHUNK];  /* the one chunk (gain applied) no sink has read yet */
 static size_t voice_retry_len;
 static size_t voice_sent;                     /* bytes given to the current sink while it was unproven */
@@ -796,6 +802,7 @@ static void voice_ring_push_locked(const uint8_t *data, size_t n)
     if (n > first) memcpy(voice_ring, data + first, n - first);
     voice_wpos = (voice_wpos + n) % VOICE_RING_SZ;
     voice_len += n;
+    voice_last_pcm_ms = mono_ms();
 }
 
 static size_t voice_ring_pop_locked(uint8_t *dst, size_t want)
@@ -849,12 +856,63 @@ static int voice_reconcile_mix_off(int give_up)
     return done;
 }
 
+/* Who holds the single-open playback device right now? Read-only /proc scan on its own detached thread (the audio
+ * thread never waits for it), at most once per 5 s. Called when a sink could not play and when a prompt is dropped. */
+static void *pcm_owner_scan(void *arg)
+{
+    const char *why = arg;
+    char out[256] = "";
+    size_t on = 0;
+    DIR *pd = opendir("/proc");
+    struct dirent *pe;
+    while (pd && (pe = readdir(pd)) != NULL) {
+        if (pe->d_name[0] < '0' || pe->d_name[0] > '9') continue;
+        char path[80];
+        snprintf(path, sizeof path, "/proc/%.16s/fd", pe->d_name);
+        DIR *fd = opendir(path);
+        if (!fd) continue;
+        struct dirent *fe;
+        while ((fe = readdir(fd)) != NULL) {
+            char lp[128], tgt[64];
+            snprintf(lp, sizeof lp, "%s/%.16s", path, fe->d_name);
+            ssize_t n = readlink(lp, tgt, sizeof tgt - 1);
+            if (n <= 0) continue;
+            tgt[n] = 0;
+            if (strcmp(tgt, "/dev/snd/pcmC0D0p") != 0) continue;
+            char comm[32] = "?";
+            snprintf(lp, sizeof lp, "/proc/%.16s/comm", pe->d_name);
+            FILE *cf = fopen(lp, "r");
+            if (cf) {
+                if (fgets(comm, sizeof comm, cf)) comm[strcspn(comm, "\n")] = 0;
+                fclose(cf);
+            }
+            if (on < sizeof out - 64)
+                on += (size_t)snprintf(out + on, sizeof out - on, " %s(%.16s)", comm, pe->d_name);
+            break;
+        }
+        closedir(fd);
+    }
+    if (pd) closedir(pd);
+    lg("pcm owner (%s): pcmC0D0p held by%s", why, on ? out : " nobody");
+    return NULL;
+}
+static void log_pcm_owner(const char *why)      /* why: string literal */
+{
+    static uint64_t last_ms;
+    uint64_t now = mono_ms();
+    if (last_ms && now - last_ms < 5000ULL) return;
+    last_ms = now;
+    pthread_t t;
+    if (pthread_create(&t, NULL, pcm_owner_scan, (void *)why) == 0) pthread_detach(t);
+}
+
 /* The current sink could not start, closed, stalled or refused a write. Returns after the retry delay. */
 static void voice_sink_failed(void)
 {
     uint64_t now = mono_ms();
     if (voice_fail_since == 0) voice_fail_since = voice_proven ? now : voice_open_ms;
     int give_up = (now - voice_fail_since >= VOICE_GIVE_UP_MS);
+    if (!voice_proven || give_up) log_pcm_owner(give_up ? "prompt dropped" : "voice sink failed");
     voice_close_sink();
     voice_proven = 0;
     if (voice_reconcile_mix_off(give_up)) voice_retry_len = 0;
@@ -862,7 +920,7 @@ static void voice_sink_failed(void)
         lg("voice: no working sink for %ums -> prompt dropped, speaker mix closed", (unsigned)(now - voice_fail_since));
         voice_fail_since = 0;
     }
-    usleep(500000);
+    usleep(250000);
 }
 
 /* aplay opens the PCM before it reads stdin, so the first bytes it takes prove that the device is ours */
@@ -910,7 +968,9 @@ static void *voice_thread(void *arg)
             continue;
         }
         pthread_mutex_lock(&voice_lock);
-        int active = (voice_len > 0 || voice_retry_len > 0 || voice_speaking_mask != 0 || voice_stop_mask != 0);
+        uint64_t now_v = mono_ms();
+        int active = (voice_len > 0 || voice_retry_len > 0 || voice_speaking_mask != 0 ||
+                      voice_stop_mask != 0 || (voice_prewarm_until_ms > now_v));
         pthread_mutex_unlock(&voice_lock);
         if (!active) {
             voice_retry_len = 0;        /* never replay the end of an old prompt into the next one */
@@ -924,11 +984,22 @@ static void *voice_thread(void *arg)
                 continue;
             }
             uint64_t now_i = mono_ms();
-            if (idle_since == 0) {
+            uint64_t idle_limit = voice_had_audio ? 3000ULL : 0ULL;
+            if (idle_since == 0 && idle_limit > 0) {
                 idle_since = now_i;
-            } else if (now_i - idle_since >= 2000ULL) {
+            } else if (idle_limit == 0 || (now_i - idle_since >= idle_limit)) {
+                /* Re-check under voice_lock right before closing so a newly arrived ch5 start never races! */
+                pthread_mutex_lock(&voice_lock);
+                int still_idle = (voice_len == 0 && voice_retry_len == 0 && voice_speaking_mask == 0 &&
+                                  voice_stop_mask == 0 && voice_prewarm_until_ms <= mono_ms());
+                pthread_mutex_unlock(&voice_lock);
+                if (!still_idle) {
+                    idle_since = 0;
+                    continue;
+                }
                 voice_close_sink();
-                lg("voice streamer idle 2s -> released plughw:0,0 for OEM");
+                lg("voice streamer idle %ums -> released plughw:0,0 for OEM", (unsigned)idle_limit);
+                voice_had_audio = 0;
                 voice_fail_logged = 0;
                 voice_fail_since = 0;
                 stall_since = 0;
@@ -943,6 +1014,7 @@ static void *voice_thread(void *arg)
             int fd = -1;
             voice_open_ms = mono_ms();
             voice_proven = 0;
+            voice_had_audio = 0;
             voice_sent = 0;
             int pid = spawn_sink_pg(vcmd, &fd);
             if (pid > 0 && fd >= 0) {
@@ -1001,6 +1073,7 @@ static void *voice_thread(void *arg)
 
         size_t got = 0;
         int do_off_mask = 0;
+        int need_tail_zero = 0;
         unsigned off_gen[8] = { 0 };
         if (voice_retry_len == 0) {
             pthread_mutex_lock(&voice_lock);
@@ -1010,7 +1083,19 @@ static void *voice_thread(void *arg)
                 else voice_speech_queued -= got;
             }
             if (got == 0) {
-                if (voice_stop_mask && voice_tail_chunks > 0) {
+                /* Stalled speaking channel guard: if START arrived without AV STOP for >=8s of silence, reconcile cleanly */
+                if (voice_speaking_mask && voice_last_pcm_ms > 0 && mono_ms() - voice_last_pcm_ms >= 8000ULL) {
+                    voice_stalled_mask |= voice_speaking_mask;
+                    voice_stop_mask |= voice_speaking_mask;
+                    for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) {
+                        if (voice_speaking_mask & (1 << c)) voice_stop_gen[c] = voice_start_gen[c];
+                    }
+                    voice_speaking_mask = 0;
+                    if (voice_tail_chunks < 5) voice_tail_chunks = 5;
+                }
+                /* Only emit/decrement tail silence when ALL speaking channels are idle (never inject mid-speech!) */
+                if (voice_speaking_mask == 0 && voice_stop_mask && voice_tail_chunks > 0) {
+                    need_tail_zero = 1;
                     voice_tail_chunks--;
                     if (voice_tail_chunks == 0) {
                         do_off_mask = voice_stop_mask;
@@ -1028,12 +1113,21 @@ static void *voice_thread(void *arg)
             }
         }
 
+        /* CRITICAL FIX (v7.8): NEVER stuff zero_chunk into aplay while actively speaking (got==0 && !need_tail_zero)!
+         * Previously, stuffing 20ms silence every 10ms right after the first 60-100ms syllable cut guidance mid-word!
+         * Only write zero_chunk to probe an unproven sink or to drain tail silence AFTER av channel 5 stop. */
+        if (voice_retry_len == 0 && got == 0 && !need_tail_zero && voice_proven) {
+            usleep(5000);
+            continue;
+        }
+
         const uint8_t *outp = zero_chunk;
         size_t outn = sizeof zero_chunk;
         if (voice_retry_len > 0) {
             outp = voice_retry_buf;     /* the previous sink never read this one; gain is already applied */
             outn = voice_retry_len;
         } else if (got > 0) {
+            voice_had_audio = 1;
             /* Write exact `got` bytes (NEVER zero-pad partial PCM packets mid-prompt!) */
             int v = voice_vol;
             int gain_q8 = (v <= 0) ? 0 : (v <= 15 ? (v * 256 / 15) : (256 + (v - 15) * 256 / 15));
@@ -1077,12 +1171,15 @@ static void voice_on_start(int ch)
 {
     static const uint8_t lead_sil[7040];
     pthread_mutex_lock(&mix_lock);
-    audio_gen[ch]++;
+    unsigned gen = ++audio_gen[ch];
     pthread_mutex_unlock(&mix_lock);
     pthread_mutex_lock(&voice_lock);
     /* NEVER clear the shared speech ring on interleaved SPEECH/SYSTEM starts! */
     int mix_already_hot = (voice_len > 0 || voice_speaking_mask != 0 || (voice_stop_mask & (1 << CH_SPEECH)) != 0);
     voice_speaking_mask |= (1 << ch);
+    voice_stalled_mask &= ~(1 << ch);
+    voice_start_gen[ch] = gen;
+    voice_last_pcm_ms = mono_ms();
     voice_stop_mask &= ~(1 << ch);
     if (ch == CH_SPEECH || ch == CH_SYSTEM) {
         if (!mix_already_hot) {
@@ -1100,11 +1197,19 @@ static void voice_on_start(int ch)
 static void voice_on_pcm(int ch, const uint8_t *d, size_t dn)
 {
     if (!dn) return;
+    int need_reopen_mix = 0;
     pthread_mutex_lock(&voice_lock);
     /* Guidance speech always preempts system chimes (including undrained queued speech!) */
     if (ch == CH_SYSTEM && ((voice_speaking_mask & (1 << CH_SPEECH)) || voice_speech_queued > 0)) {
         pthread_mutex_unlock(&voice_lock);
         return;
+    }
+    /* If 8s stall guard cleared speaking_mask and phone later resumes on same channel, restore mix! */
+    if ((voice_stalled_mask & (1 << ch)) && !(voice_speaking_mask & (1 << ch))) {
+        voice_stalled_mask &= ~(1 << ch);
+        voice_speaking_mask |= (1 << ch);
+        voice_stop_mask &= ~(1 << ch);
+        need_reopen_mix = 1;
     }
     voice_ring_push_locked(d, dn);
     if (ch == CH_SPEECH) {
@@ -1113,6 +1218,7 @@ static void voice_on_pcm(int ch, const uint8_t *d, size_t dn)
         if (voice_speech_queued > voice_len) voice_speech_queued = voice_len;
     }
     pthread_mutex_unlock(&voice_lock);
+    if (need_reopen_mix) mix_set(ch, 1);
 }
 
 static void voice_on_stop(int ch)
@@ -1122,6 +1228,7 @@ static void voice_on_stop(int ch)
     pthread_mutex_unlock(&mix_lock);
     pthread_mutex_lock(&voice_lock);
     voice_speaking_mask &= ~(1 << ch);
+    voice_stalled_mask &= ~(1 << ch);
     voice_stop_mask |= (1 << ch);
     voice_stop_gen[ch] = gen;
     voice_tail_chunks = 30;  /* 30 * 20ms = 600ms tail AFTER pipe drains (<80ms) + 320ms ALSA buf */
@@ -1883,6 +1990,12 @@ static void send_touch(int x, int y, int action)
 static void *touch_thread(void *arg)
 {
     (void)arg;
+    const char *tb = strrchr(touch_dev, '/');
+    tb = tb ? tb + 1 : touch_dev;
+    if (!strcmp(tb, "event1") || !strcmp(tb, "event2")) {
+        lg("touch: REFUSING to open/grab DIS hardkey/jog device %s", touch_dev);
+        return NULL;
+    }
     int fd = open(touch_dev, O_RDONLY);
     if (fd < 0) { lg("touch: cannot open %s: %s", touch_dev, strerror(errno)); return NULL; }
     struct input_absinfo ax = { 0 }, ay = { 0 };
@@ -2414,6 +2527,12 @@ static void handle_control(uint16_t id, const uint8_t *p, size_t n, int enc)
         int st = t == 4 ? 3 /*LOSS*/ : t == 2 ? 2 /*GAIN_TRANSIENT*/ : 1 /*GAIN*/;
         pb_int(&b, 1, st); send_pb(CH_CONTROL, 0, 0x13, &b);
         lg("audio focus request %d -> %d", (int)t, st);
+        if ((t == 3 || t == 2) && (aa_audio & 6)) {
+            /* Pre-warm aplay 150-380ms BEFORE av channel 5 start arrives so first syllable starts seamlessly! */
+            pthread_mutex_lock(&voice_lock);
+            voice_prewarm_until_ms = mono_ms() + 1500ULL;
+            pthread_mutex_unlock(&voice_lock);
+        }
         break;
     }
     case 0x11: lg("voice session request"); break;
@@ -2861,7 +2980,7 @@ int main(int argc, char **argv)
         voice_session_live = 0;
         pthread_mutex_lock(&voice_lock);
         voice_rpos = voice_wpos = voice_len = voice_speech_queued = 0;
-        voice_speaking_mask = voice_stop_mask = voice_tail_chunks = 0;
+        voice_speaking_mask = voice_stalled_mask = voice_stop_mask = voice_tail_chunks = 0;
         pthread_mutex_unlock(&voice_lock);
         vwr_flush_and_close();
         for (int i = 0; i < 8; i++) close_sink_sync(i, 0);

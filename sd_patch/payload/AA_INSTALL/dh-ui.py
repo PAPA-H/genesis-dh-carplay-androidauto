@@ -7,7 +7,7 @@
 # - Uses c_void_p + ctypes.string_at + raw XFree (zero PyMalloc SIGABRT).
 # - Uses immutable 24-byte b'\x00'*24 for fcntl.ioctl EVIOCGABS (Python 2.6 compatible).
 # - Safety-critical AppCamera (Rearview) & dhavn_wm below-statusbar restack detection via 1x1 marker_win.
-# - Floating button placed in top statusbar dead-space (160, 22, 132x48) - never covers [Back].
+# - Floating button placed in top statusbar dead-space (152, 8, 135x76, stock Home button look) - never covers [Back].
 # - Never acquires EVIOCGRAB mid-touch; ButtonRelease + strict press/release hitbox.
 # - Performance optimized for Atom i686: zero /proc scans while video live, cached WM_CLASS, 1Hz USB poll,
 #   60Hz touch drag, os.nice(-5) touch priority.
@@ -22,8 +22,8 @@ except Exception:
     pass
 
 # ---------- Optional zero-polling uid=500 D-Bus Volume Watcher mode ----------
-# Invoked as: dh-ui.py --vol-watch <parent_pid> <osd_file> <log_file>
-def _vol_watch_main(parent_pid, osd_path, log_path):
+# Invoked as: dh-ui.py --vol-watch <parent_pid> <osd_file> <log_file> [bus_diag_file]
+def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
     # Break inherited -5 touch priority so background D-Bus watcher never preempts touch or video decode
     try:
         os.nice(10)
@@ -39,6 +39,15 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
         try:
             f = open(log_path, 'a')
             f.write('[dh-vol %.2f] %s\n' % (time.time(), msg))
+            f.close()
+        except Exception:
+            pass
+
+    def dlog(msg):
+        # Key/VR/volume findings go to their own file: only the last 150 lines of dh-ui.log reach the SD card
+        try:
+            f = open(diag_path or log_path, 'a')
+            f.write('[bus %.2f] %s\n' % (time.time(), msg))
             f.close()
         except Exception:
             pass
@@ -105,15 +114,23 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
         except Exception:
             return False
 
-    # Targeted match rules so dbus-monitor wakes up ONLY on volume/mute/mix/day-night/key events (0% idle CPU)
+    # Targeted match rules so dbus-monitor wakes up ONLY on volume/mute/mix/day-night/key/VR events (0% idle CPU)
     matches = [
         "member='SetVolumeStatus'",
         "type='signal',interface='com.lge.car.micom.audioif',member='EventMessage'",
         "type='signal',interface='com.lge.car.micom.sysinfo',member='LgeDBus_AudioMuteCtrl'",
         "type='signal',interface='com.lge.car.micom.sysinfo',member='LgeDBus_AudioMixCHCtrl'",
         "type='signal',interface='com.lge.car.micom.sysinfo',member='LgeDBus_EventDayNightStatus'",
-        "type='signal',interface='com.lge.car.micom.sysinfo',member='LgeDBus_EventFrontSpecialKey'",
+        # v7.9: FrontSpecialKey belongs to micom.system (micommanager_userspace introspection XML), not sysinfo
+        "type='signal',interface='com.lge.car.micom.system'",
+        # Every key/VR event that UISM hands to a stock app travels as afw ReceiveEvent(id, src, dst, ...)
+        "interface='com.lge.car.afw.iface',member='ReceiveEvent'",
+        "type='method_call',interface='com.lge.car.micom.audioif',member='ProcessAudioControlMessage'",
         "type='signal',interface='com.lge.car.micom.lcd',member='LgeDBus_EventLCDSetupInfo'",
+        "member='LgeDBus_EventSWRCKey'",
+        "member='LgeDBus_EventSteeringKey'",
+        "member='EVT_NOTIFY_VR_STATUS'",
+        "path='/AppVR'",
     ]
     cmd = ['dbus-monitor', '--session'] + matches
     proc = None
@@ -133,7 +150,9 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
 
         # lcd_mode: 0=Forced Night, 1=Forced Day, 2=Auto ILL (verified from BIN/APPNAVI 0x080cdd90)
         # ill_night: from AskLcdSetInfoValue reply[1] / LgeDBus_EventDayNightStatus (0=Night, !=0=Day)
-        st = {'mix': False, 'vol': -1, 'max': 45, 'main_vol': -1, 'main_max': 45, 'svs_ts': 0.0, 'dbg': 0, 'kdbg': 0, 'lcd_mode': 2, 'ill_night': 0, 'last_night': -1}
+        st = {'mix': False, 'vol': -1, 'max': 45, 'main_vol': -1, 'main_max': 45, 'svs_ts': 0.0, 'dbg': 0, 'kdbg': 0, 'lcd_mode': 2, 'ill_night': 0, 'last_night': -1,
+              'afw_n': 0, 'vcmd': 0, 'q_n': 0, 'q_due': 0.0, 'q_why': '', 'q_last': 0.0, 'q_raw': None}
+        afw_seen = {}       # (event id, dst) -> times logged
 
         def apply_night():
             if st['lcd_mode'] == 0:
@@ -183,15 +202,60 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
         except Exception:
             pass
 
+        # v7.9 READ-ONLY volume calibration: 0x0211 "Ask Volume Info" (never 0x0113, nothing is changed). A dump after
+        # each stock volume change shows which of the 15 bytes is the main / navi voice / navi effect volume.
+        def flat_ints(v):
+            if isinstance(v, (str, bytes)):
+                return [ord(v[i:i + 1]) for i in range(len(v))]
+            if isinstance(v, (list, tuple)):
+                res = []
+                for x in v:
+                    res.extend(flat_ints(x))
+                return res
+            return [int(v)] if v is not None else []
+
+        def query_volumes(why):
+            if _nbus is None or _dbus_ll is None or st['q_n'] >= 60:
+                return
+            st['q_n'] += 1
+            st['q_last'] = time.time()
+            try:
+                rep = _nbus.call_blocking('com.lge.car.micom', '/', 'com.lge.car.micom.audioif',
+                                          'ProcessAudioControlMessage', 'i', (0x0211,), timeout=0.8)
+                raw = flat_ints(rep)
+                diff = ''
+                old = st['q_raw']
+                if old is not None and len(old) == len(raw):
+                    diff = ' changed=%s' % str([(i, old[i], raw[i]) for i in range(len(raw)) if old[i] != raw[i]])
+                st['q_raw'] = raw
+                dlog('volinfo 0x0211 (%s) n=%d raw=%s%s main_seen=%d' % (why, len(raw), str(raw), diff, st['main_vol']))
+            except Exception:
+                dlog('volinfo 0x0211 (%s) err=%s' % (why, sys.exc_info()[1]))
+        def want_query(why, delay):
+            # One query once the changes have settled, and never more often than every 2 s
+            now_q = time.time()
+            due = now_q + delay
+            if 0.0 <= now_q - st['q_last'] < 2.0:
+                due = max(due, st['q_last'] + 2.0)
+            st['q_due'] = due
+            st['q_why'] = why
+        # Stock apps ask 0x0211 themselves while booting, and micommanager keeps one pending reply per command: stay away
+        want_query('start', 45.0)
+
         fd = proc.stdout.fileno()
         fl = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
 
         buf = ''
+        cur_hdr = ''
         cur_member = ''
         cur_ints = []
         cur_hex = []
         in_bytes = False
+
+        def is_key_msg(mem, hdr):
+            return ('interface=com.lge.car.micom.system;' in hdr) or ('path=/AppVR' in hdr) or ('vr' in mem.lower()) or (
+                mem in ('LgeDBus_EventSWRCKey', 'LgeDBus_EventSteeringKey', 'EVT_NOTIFY_VR_STATUS'))
 
         def flush_msg():
             if not cur_member:
@@ -211,9 +275,28 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
                     if val == 2:
                         ask_car_info_night()
                     apply_night()
-            elif cur_member == 'LgeDBus_EventFrontSpecialKey':
-                if st['kdbg'] < 30:
-                    vlog('FrontSpecialKey ints=%s hex=%s' % (str(cur_ints[:6]), str(cur_hex[:8])))
+            elif cur_member == 'ReceiveEvent':
+                # struct {id, src, dst, param, data} + display: first 3 of each (id, dst), 250 lines per run
+                if len(cur_ints) >= 3 and st['afw_n'] < 250:
+                    key = (cur_ints[0], cur_ints[2])
+                    seen = afw_seen.get(key, 0)
+                    if seen < 3:
+                        afw_seen[key] = seen + 1
+                        st['afw_n'] += 1
+                        dlog('afw event id=%d src=%d dst=%d ints=%s hex=%s' % (
+                            cur_ints[0], cur_ints[1], cur_ints[2], str(cur_ints[3:6]), str(cur_hex[:12])))
+            elif cur_member == 'ProcessAudioControlMessage':
+                # A stock volume command (navigation sound settings): log it, then read all volumes back
+                if len(cur_ints) >= 3 and cur_ints[0] == 0x0113:
+                    if st['vcmd'] < 60:
+                        st['vcmd'] += 1
+                        dlog('stock 0x0113 volume cmd mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]))
+                    want_query('after 0x0113 mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]), 0.5)
+            elif is_key_msg(cur_member, cur_hdr):
+                if st['kdbg'] < 80:
+                    mi_p = re.search(r'path=([^;\s]+)', cur_hdr)
+                    dlog('VR/Key member=%s path=%s ints=%s hex=%s' % (
+                        cur_member, mi_p.group(1) if mi_p else '?', str(cur_ints[:6]), str(cur_hex[:8])))
                     st['kdbg'] += 1
             elif cur_member == 'LgeDBus_AudioMixCHCtrl':
                 if len(cur_hex) >= 2:
@@ -253,6 +336,12 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
                 is_vol = (len(cur_ints) >= 3 and cur_ints[0] in (0x8310, 0x0113)) or (
                     (not cur_ints) and len(cur_hex) >= 3 and ((cur_hex[0] << 8) | cur_hex[1]) in (0x8310, 0x0113))
                 if is_vol:
+                    if len(cur_ints) >= 3:
+                        if cur_ints[1] != 1 and st['vcmd'] < 60:
+                            st['vcmd'] += 1
+                            dlog('volume step mode=0x%02x val=%d (not main)' % (cur_ints[1] & 0xff, cur_ints[2]))
+                        if cur_ints[1] != 1 or st['q_n'] < 12:      # a few main steps are enough to find that byte
+                            want_query('after step mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]), 0.8)
                     if st['dbg'] < 16:
                         vlog('audioif EventMessage ints=%s hex=%s' % (str(cur_ints[:6]), str(cur_hex[:8])))
                         st['dbg'] += 1
@@ -282,7 +371,12 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
             if proc.poll() is not None:
                 break
             # 20ms flush window while assembling a message, 1.0s 0%-CPU idle otherwise
-            r, _, _ = select.select([fd], [], [], 0.02 if cur_member else 1.0)
+            if st['q_due'] > 0.0 and (not cur_member):
+                wait_q = st['q_due'] - time.time()
+                if wait_q <= 0.0 or wait_q > 60.0:      # > 60: the clock jumped
+                    st['q_due'] = 0.0
+                    query_volumes(st['q_why'])
+            r, _, _ = select.select([fd], [], [], 0.02 if cur_member else (0.2 if st['q_due'] > 0.0 else 1.0))
             if not r:
                 if cur_member and (not in_bytes):
                     flush_msg()
@@ -309,8 +403,10 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
                     flush_msg()
                     mem = m.group(2)
                     if mem in ('SetVolumeStatus', 'EventMessage', 'LgeDBus_AudioMuteCtrl', 'LgeDBus_AudioMixCHCtrl',
-                               'LgeDBus_EventDayNightStatus', 'LgeDBus_EventLCDSetupInfo', 'LgeDBus_EventFrontSpecialKey'):
+                               'LgeDBus_EventDayNightStatus', 'LgeDBus_EventLCDSetupInfo', 'ReceiveEvent',
+                               'ProcessAudioControlMessage') or is_key_msg(mem, s):
                         cur_member = mem
+                        cur_hdr = s
                     else:
                         cur_member = ''
                     cur_ints = []
@@ -346,12 +442,17 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
                 if in_bytes:
                     if s.startswith(']'):
                         in_bytes = False
-                    elif re_hex.match(s):
-                        for hx in s.split():
-                            try:
-                                cur_hex.append(int(hx, 16))
-                            except Exception:
-                                pass
+                    else:
+                        ends_b = s.endswith(']')
+                        hpart = s[:-1].strip() if ends_b else s
+                        if hpart and re_hex.match(hpart):
+                            for hx in hpart.split():
+                                try:
+                                    cur_hex.append(int(hx, 16))
+                                except Exception:
+                                    pass
+                        if ends_b:
+                            in_bytes = False
                     continue
                 mi = re_int.search(s)
                 if mi:
@@ -381,7 +482,7 @@ def _vol_watch_main(parent_pid, osd_path, log_path):
                 pass
 
 if len(sys.argv) >= 5 and sys.argv[1] == '--vol-watch':
-    _vol_watch_main(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+    _vol_watch_main(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else '')
     sys.exit(0)
 
 # Raise touch bridge priority so touch events preempt background AppNavi & H.264 decode
@@ -402,12 +503,18 @@ DAEMON_LOG = sys.argv[8] if len(sys.argv) > 8 else ''
 BT_AUDIO   = (sys.argv[9] == '1') if len(sys.argv) > 9 else False
 
 # Empty black dead-space in dhavn_wm status bar between [Home] (8..140) and center clock (555..735)
-BTN_X, BTN_Y, BTN_W, BTN_H = 160, 22, 132, 48
+BTN_X, BTN_Y, BTN_W, BTN_H = 152, 8, 135, 76
 # Floating Independent Volume Pill (top-right corner: AA NAVI / CarPlay USB overlay, hidden in BT mode)
 NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1076, 12, 188, 46
 if MODE == 'cp':
     NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1084, 6, 184, 38
 PILL_ENABLED = (MODE == 'aa') or (MODE == 'cp' and not BT_AUDIO)
+# v7.9: the [ - | NAV | + ] / [ - | CP | + ] bar is hidden: the two stock navigation volumes (voice guidance / alert
+# sound) act on the same speaker mix. An (empty) file named show-volpill brings the bar back.
+PILL_HIDDEN = True
+for _hp in (('/rw_data/aahu/', '/navi/AA_INSTALL/') if MODE == 'aa' else ('/rw_data/dhcp/', '/navi/CP_INSTALL/')):
+    if os.path.exists(_hp + 'show-volpill') or os.path.exists(_hp + 'show-volpill.txt'):
+        PILL_HIDDEN = False
 PILL_LABEL = 'NAV' if MODE == 'aa' else 'CP'
 NAVI_VOL_PATH = '/rw_data/aahu/navi-vol' if MODE == 'aa' else '/rw_data/dhcp/cp-vol'
 # Live Right-Side Vertical Volume OSD (76x420 on right edge: completely clear of AA left dock & top bar!)
@@ -426,6 +533,8 @@ def _load_navi_vol():
     return 15
 
 _init_nvol = _load_navi_vol()
+if PILL_HIDDEN and _init_nvol < 15:
+    _init_nvol = 15         # no bar to raise it with: never stay below 100% (a saved boost is kept)
 state = {
     'ui_shown': False,
     'user_active': False,
@@ -598,6 +707,27 @@ def log(msg):
     except Exception:
         pass
 
+BUS_DIAG_PATH = os.path.join(os.path.dirname(LOG_PATH) or '/tmp', 'bus-diag.log')
+def open_bus_diag():
+    # Created (and rotated at 256 KB) by root here, appended to by the uid 500 watcher
+    try:
+        if os.path.exists(BUS_DIAG_PATH) and os.path.getsize(BUS_DIAG_PATH) > 262144:
+            os.rename(BUS_DIAG_PATH, BUS_DIAG_PATH + '.old')
+        f = open(BUS_DIAG_PATH, 'a')
+        f.write('=== v7.9 %s start %s ===\n' % (MODE, time.strftime('%Y-%m-%d %H:%M:%S')))
+        f.close()
+        os.chmod(BUS_DIAG_PATH, 0x1b6)
+    except Exception:
+        pass
+
+def diag(msg):
+    try:
+        f = open(BUS_DIAG_PATH, 'a')
+        f.write('[ui %.2f] %s\n' % (time.time(), msg))
+        f.close()
+    except Exception:
+        pass
+
 def parent_alive():
     if PARENT_PID <= 0:
         return True
@@ -689,6 +819,35 @@ def _alsa_snap(tag):
     m = re.search(r'owner_pid\s*:\s*(\d+)', st)
     if m:
         owner = '%s(%s)' % (_read_short('/proc/%s/comm' % m.group(1)).strip() or '?', m.group(1))
+    else:
+        # MeeGo 1.2 kernel may omit verbose ALSA procfs; scan /proc/*/fd for /dev/snd/pcmC0D0p
+        holders = []
+        try:
+            for p in os.listdir('/proc'):
+                if not p.isdigit():
+                    continue
+                fddir = '/proc/%s/fd' % p
+                try:
+                    fns = os.listdir(fddir)
+                except Exception:
+                    continue
+                for fn in fns:
+                    try:
+                        tgt = os.readlink('%s/%s' % (fddir, fn))
+                    except Exception:
+                        continue
+                    if tgt == '/dev/snd/pcmC0D0p':
+                        nm = _read_short('/proc/%s/comm' % p).strip() or '?'
+                        holders.append('%s(%s)' % (nm, p))
+                        break
+        except Exception:
+            pass
+        if holders:
+            owner = ','.join(holders[:4])
+            if pcm == '?':
+                pcm = 'OPEN'
+        elif pcm == '?':
+            pcm = 'closed'
     m = re.search(r':\s*values=(\S+)', _run_bounded(['amixer', '-c', '0', 'cget', 'numid=3'], 0.6))
     log('alsa(%s): pcm0p=%s owner=%s Line-Out=%s' % (tag, pcm, owner, m.group(1) if m else '?'))
 
@@ -897,6 +1056,219 @@ def pack_rgb(depth, r, g, b):
     if depth == 16:
         return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
     return (r << 16) | (g << 8) | b
+
+# ---------- Stock-look status bar button (same size, colours and corner as the stock Home button) ----------
+# Icons are 4-bit alpha masks made by androidauto/lab/gen_btn_icons.py
+ICON_W, ICON_H = 56, 50
+BTN_ICONS = {
+    'cp': (
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000025677764200000000000000000000000000'
+        '0000000000000000005aefffffffffea510000000000000000000000'
+        '00000000000000018efffffffffffffffe8100000000000000000000'
+        '000000000000007efffffffffffffffffffe70000000000000000000'
+        '0000000000002cfffffffffffffffffffffffd300000000000000000'
+        '000000000005efffffffffffffffffffffffffe50000000000000000'
+        '00000000007fffffffffffca989adfffffffffff5000000000000000'
+        '0000000006fffffffffb61000000015bffffffffc000000000000000'
+        '000000004ffffffffc300000000000003bffffffe000000000000000'
+        '00000001dfffffff7000000000000000006fffffa000000000000000'
+        '0000000bffffffe300000000000000000003effc1000000000000000'
+        '0000005ffffffe300000000363000000000014400000000000000000'
+        '000000cffffff5000000007fffc50000000000000000000000000000'
+        '000004ffffff8000000001ffffffe820000000000000000000000000'
+        '00000afffffd1000000001fffffffffb500000000000000000000000'
+        '00001ffffff70000000001fffffffffffd7100000000000000000000'
+        '00005fffffe10000000001ffffffffffffffa4000000000000000000'
+        '00008fffffa00000000001ffffffffffffffffd61000000000000000'
+        '0000bfffff700000000001ffffffffffffffffffe930000000000000'
+        '0000efffff300000000001fffffffffffffffffffffc600000000000'
+        '0000ffffff100000000001fffffffffffffffffffffff90000000000'
+        '0000ffffff100000000001ffffffffffffffffffffffff1000000000'
+        '0000ffffff100000000001ffffffffffffffffffffffff1000000000'
+        '0000ffffff100000000001fffffffffffffffffffffff90000000000'
+        '0000efffff300000000001fffffffffffffffffffffc600000000000'
+        '0000bfffff700000000001fffffffffffffffffff930000000000000'
+        '00008fffffa00000000001ffffffffffffffffd71000000000000000'
+        '00005fffffe10000000001ffffffffffffffa4000000000000000000'
+        '00001ffffff70000000001fffffffffffd7100000000000000000000'
+        '00000afffffd1000000001fffffffffb500000000000000000000000'
+        '000004ffffff8000000001ffffffe820000000000000000000000000'
+        '000000cffffff5000000007fffb50000000000000000000000000000'
+        '0000005ffffffe300000000363000000000014400000000000000000'
+        '0000000bffffffe300000000000000000003effc1000000000000000'
+        '00000001dfffffff7000000000000000006fffffa000000000000000'
+        '000000004ffffffffc300000000000003bffffffe000000000000000'
+        '0000000006fffffffffb61000000015bffffffffc000000000000000'
+        '00000000007fffffffffffca989adfffffffffff5000000000000000'
+        '000000000005efffffffffffffffffffffffffe50000000000000000'
+        '0000000000002cfffffffffffffffffffffffd300000000000000000'
+        '000000000000007efffffffffffffffffffe70000000000000000000'
+        '00000000000000018efffffffffffffffe8100000000000000000000'
+        '0000000000000000005aefffffffffea510000000000000000000000'
+        '00000000000000000000025677764200000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+    ),
+    'aa': (
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '000000000000000000000000017bb710000000000000000000000000'
+        '0000000000000000000000002dffffd2000000000000000000000000'
+        '000000000000000000000000bffffffb000000000000000000000000'
+        '000000000000000000000003ffffffff300000000000000000000000'
+        '00000000000000000000000affffffffb00000000000000000000000'
+        '00000000000000000000003ffffffffff40000000000000000000000'
+        '0000000000000000000000bffffffffffc0000000000000000000000'
+        '0000000000000000000004ffffffffffff5000000000000000000000'
+        '000000000000000000000cffffffffffffd000000000000000000000'
+        '000000000000000000005ffffffffffffff500000000000000000000'
+        '00000000000000000000cffffffffffffffd00000000000000000000'
+        '00000000000000000005ffffffffffffffff60000000000000000000'
+        '0000000000000000000dffffffffffffffffe1000000000000000000'
+        '0000000000000000006ffffffffeeffffffff7000000000000000000'
+        '000000000000000000dffffffff76ffffffffe100000000000000000'
+        '000000000000000007ffffffffe10dffffffff800000000000000000'
+        '00000000000000001effffffff7006ffffffffe10000000000000000'
+        '00000000000000007ffffffffd1000dffffffff80000000000000000'
+        '0000000000000001effffffff600005ffffffffe2000000000000000'
+        '0000000000000008ffffffffd000000cffffffff9000000000000000'
+        '000000000000001effffffff50000004fffffffff200000000000000'
+        '000000000000009ffffffffc00000000bffffffffa00000000000000'
+        '00000000000002fffffffff5000000004fffffffff30000000000000'
+        '00000000000009ffffffffc0000000000bffffffffa0000000000000'
+        '0000000000002fffffffff400028820003fffffffff3000000000000'
+        '000000000000affffffffb0002effe2000affffffffb000000000000'
+        '000000000003fffffffff30009ffffa0002fffffffff400000000000'
+        '00000000000bffffffffa0002ffffff20009ffffffffc00000000000'
+        '00000000004fffffffff30009ffffffa0002fffffffff50000000000'
+        '0000000000bffffffffa0002ffffffff20009ffffffffc0000000000'
+        '0000000004fffffffff20009ffffffff90001effffffff5000000000'
+        '000000000cffffffff90002ffffffffff20008ffffffffd000000000'
+        '000000005ffffffffe20009ffffffffff90001effffffff600000000'
+        '00000000dffffffff80002ffffffffffff20007ffffffffd00000000'
+        '00000006ffffffffe10009ffffffffffff90001effffffff70000000'
+        '0000000effffffff80002ffffffffffffff20007ffffffffe0000000'
+        '0000003ffffffffe10008ffffffffffffff80000dffffffff3000000'
+        '0000003ffffffff70000cffffffffffffffc00006ffffffff3000000'
+        '0000000effffffe10000affffffffffffffa00000effffffe0000000'
+        '00000006ffffff6000002dffffffffffffd2000006ffffff60000000'
+        '000000006effe600000000333333333333000000006effe600000000'
+        '00000000003300000000000000000000000000000000330000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+    ),
+}
+# Red channel per row, read off the stock Home button (green = red + 24, blue = red + 53)
+BTN_ROWS = (42, 42, 42, 42, 41, 41, 41, 40, 40, 39, 38, 38, 37, 37, 36, 35, 35, 34, 33, 33, 32, 31, 31, 30, 29, 28, 28, 27,
+            26, 25, 24, 24, 14) + (5,) * 24 + (6, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 19, 22, 25, 28, 31)
+
+def button_pixels(kind, w, h):
+    # Returns rows of (r, g, b)
+    icon = BTN_ICONS[kind]
+    ox, oy = (w - ICON_W) // 2, (h - ICON_H) // 2
+    bar, line, light = (14, 19, 24), (28, 28, 29), (129, 144, 158)
+    def cover(x, y, inset, rad):
+        # Coverage 0..1 of a rounded rectangle at the pixel centre
+        x0 = min(x + 0.5, w - x - 0.5) - inset
+        y0 = min(y + 0.5, h - y - 0.5) - inset
+        if x0 < rad and y0 < rad:
+            d = rad - ((rad - x0) ** 2 + (rad - y0) ** 2) ** 0.5
+        else:
+            d = min(x0, y0)
+        return max(0.0, min(1.0, d + 0.5))
+    def mix(a, b, t):
+        return tuple([int(a[i] + (b[i] - a[i]) * t + 0.5) for i in (0, 1, 2)])
+    def alpha(x, y):
+        if 0 <= x < ICON_W and 0 <= y < ICON_H:
+            return int(icon[y * ICON_W + x], 16) / 15.0
+        return 0.0
+    out = []
+    for y in range(h):
+        i = y - 2
+        r = BTN_ROWS[max(0, min(len(BTN_ROWS) - 1, i))]
+        fill = (r, r + 24, r + 53)
+        g = max(140, min(252, 252 - (y - oy - 4) * 5 // 2))
+        row = []
+        for x in range(w):
+            c = fill
+            if x < 10 or x >= w - 10 or y < 3 or y >= h - 2:
+                inner = cover(x, y, 1.0, 9.0)
+                if y < 10:
+                    c = mix(fill, light, max(0.0, inner - cover(x, y - 1, 1.0, 9.0)))
+                c = mix(mix(bar, line, cover(x, y, 0.0, 10.0)), c, inner)
+            ix, iy = x - ox, y - oy
+            if 0 <= ix < ICON_W and -1 <= iy < ICON_H:
+                a = alpha(ix, iy)
+                if a < 1.0:
+                    c = mix(c, (2, 3, 4), alpha(ix, iy + 1) * 0.85)
+                c = mix(c, (g, g, g), a)
+            row.append(c)
+        out.append(row)
+    return out
+
+class XImageHead(ctypes.Structure):
+    _fields_ = [('width', c_int), ('height', c_int), ('xoffset', c_int), ('format', c_int), ('data', c_void_p),
+                ('byte_order', c_int), ('bitmap_unit', c_int), ('bitmap_bit_order', c_int), ('bitmap_pad', c_int),
+                ('depth', c_int), ('bytes_per_line', c_int), ('bits_per_pixel', c_int)]
+
+def set_button_look(dpy, scr, depth, win, kind, w, h):
+    # The picture becomes the window background, so X repaints it by itself without flicker.
+    # Returns False when anything fails: the caller then keeps the plain drawn button.
+    try:
+        libx.XDefaultVisual.restype = c_void_p
+        libx.XDefaultVisual.argtypes = [c_void_p, c_int]
+        libx.XCreateImage.restype = ctypes.POINTER(XImageHead)
+        libx.XCreateImage.argtypes = [c_void_p, c_void_p, c_uint, c_int, c_int, c_void_p, c_uint, c_uint, c_int, c_int]
+        libx.XCreatePixmap.restype = c_ulong
+        libx.XCreatePixmap.argtypes = [c_void_p, c_ulong, c_uint, c_uint, c_uint]
+        libx.XPutImage.argtypes = [c_void_p, c_ulong, c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_uint, c_uint]
+        libx.XSetWindowBackgroundPixmap.argtypes = [c_void_p, c_ulong, c_ulong]
+        libx.XClearWindow.argtypes = [c_void_p, c_ulong]
+        libx.XFreePixmap.argtypes = [c_void_p, c_ulong]
+        libx.XFreeGC.argtypes = [c_void_p, c_void_p]
+        if depth not in (16, 24, 32):
+            return False
+        img = libx.XCreateImage(dpy, libx.XDefaultVisual(dpy, scr), depth, 2, 0, None, w, h, 32, 0)
+        if not img:
+            return False
+        bpp, bpl = img.contents.bits_per_pixel, img.contents.bytes_per_line
+        if bpp not in (16, 32) or img.contents.byte_order != 0:
+            libx.XFree(img)
+            return False
+        n = bpp // 8
+        buf = (ctypes.c_ubyte * (bpl * h))()
+        y = 0
+        for row in button_pixels(kind, w, h):
+            p = y * bpl
+            for c in row:
+                v = pack_rgb(depth, c[0], c[1], c[2])
+                for k in range(n):
+                    buf[p + k] = (v >> (8 * k)) & 255
+                p += n
+            y += 1
+        libx.XSync(dpy, 0)
+        xerr_state['code'] = 0
+        img.contents.data = ctypes.addressof(buf)
+        pm = libx.XCreatePixmap(dpy, win, w, h, depth)
+        pgc = libx.XCreateGC(dpy, pm, 0, None)
+        libx.XPutImage(dpy, pm, pgc, img, 0, 0, 0, 0, w, h)
+        libx.XSetWindowBackgroundPixmap(dpy, win, pm)
+        libx.XSync(dpy, 0)
+        img.contents.data = None
+        libx.XFree(img)
+        libx.XFreeGC(dpy, pgc)
+        libx.XFreePixmap(dpy, pm)
+        return xerr_state['code'] == 0
+    except Exception:
+        return False
 
 def x_fetch_name(dpy, w):
     ptr = c_void_p(0)
@@ -1112,7 +1484,7 @@ def touch_loop():
         return (BTN_X <= px < (BTN_X + BTN_W)) and (BTN_Y <= py < (BTN_Y + BTN_H))
 
     def in_nvol(px, py):
-        return PILL_ENABLED and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
+        return PILL_ENABLED and (not PILL_HIDDEN) and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
 
     def handle_nvol_tap(px, py):
         cur = state['aa_navi_vol']
@@ -1598,7 +1970,8 @@ class LogTailer(object):
             return []
 
 def main():
-    log('starting mode=%s parent=%d fifo=%s touch=%s bt=%d' % (MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0))
+    log('starting v7.9 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s' % (
+        MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off')))
 
     # Launch clean uid=500 D-Bus volume watcher BEFORE XOpenDisplay / touch_loop (zero inherited FDs!)
     # Ensure LOG_PATH is writable by uid=500 so --vol-watch diagnostics are never lost to EACCES
@@ -1606,6 +1979,7 @@ def main():
         os.chmod(LOG_PATH, 0x1b6)
     except Exception:
         pass
+    open_bus_diag()
     vol_proc = None
     for _tp in (VOL_OSD_PATH, '/tmp/dh-night.state'):
         try:
@@ -1619,7 +1993,7 @@ def main():
             dn_w = open('/dev/null', 'w')
             try:
                 return subprocess.Popen(
-                    [sys.executable, os.path.abspath(sys.argv[0]), '--vol-watch', str(os.getpid()), VOL_OSD_PATH, LOG_PATH],
+                    [sys.executable, os.path.abspath(sys.argv[0]), '--vol-watch', str(os.getpid()), VOL_OSD_PATH, LOG_PATH, BUS_DIAG_PATH],
                     stdin=dn_r, stdout=dn_w, stderr=dn_w, close_fds=True)
             finally:
                 dn_r.close()
@@ -1652,9 +2026,9 @@ def main():
     libx.XSelectInput(dpy, root, 1 << 19)
     x_fd = libx.XConnectionNumber(dpy)
 
-    # 1. Floating toggle button in top status bar dead-space (160, 22, 132x48)
+    # 1. Floating toggle button in top status bar dead-space, next to (and looking like) the stock Home button
     bg_color = pack_rgb(depth, 0x15, 0x65, 0xc0) if MODE == 'aa' else pack_rgb(depth, 0x00, 0x79, 0x6b)
-    btn_win = libx.XCreateSimpleWindow(dpy, root, BTN_X, BTN_Y, BTN_W, BTN_H, 2, white, bg_color)
+    btn_win = libx.XCreateSimpleWindow(dpy, root, BTN_X, BTN_Y, BTN_W, BTN_H, 0, white, bg_color)
     swa = XSetWinAttr()
     swa.override_redirect = 1
     libx.XChangeWindowAttributes(dpy, btn_win, 1 << 9, ctypes.byref(swa))
@@ -1663,13 +2037,20 @@ def main():
     gc = libx.XCreateGC(dpy, btn_win, 0, None)
     label = b'Android Auto' if MODE == 'aa' else b'CarPlay'
 
+    btn_look = set_button_look(dpy, scr, depth, btn_win, MODE, BTN_W, BTN_H)
+    log('button look: %s depth=%d' % (btn_look and 'stock' or 'plain', depth))
+
     def draw_btn():
+        if btn_look:
+            libx.XClearWindow(dpy, btn_win)
+            libx.XFlush(dpy)
+            return
         libx.XSetForeground(dpy, gc, bg_color)
         libx.XFillRectangle(dpy, btn_win, gc, 0, 0, BTN_W, BTN_H)
         libx.XSetForeground(dpy, gc, white)
         libx.XDrawRectangle(dpy, btn_win, gc, 1, 1, BTN_W - 3, BTN_H - 3)
         tx = 24 if MODE == 'aa' else 38
-        libx.XDrawString(dpy, btn_win, gc, tx, 29, label, len(label))
+        libx.XDrawString(dpy, btn_win, gc, tx, 43, label, len(label))
         libx.XFlush(dpy)
 
     # 2. Right-Side Vertical Volume OSD window (76x420, override_redirect above xvimagesink)
@@ -1840,6 +2221,7 @@ def main():
     marker_mapped = False
     user_active = False
     bg_stock_wins = set()
+    bg_vr_wins = set()
     activate_ts = 0.0
     activate_grace_until = 0.0
     last_vr_intercept_ts = 0.0
@@ -1861,6 +2243,7 @@ def main():
     camera_exit_cls = ''
     was_camera_up = False
     aa_manual_exit = False
+    cp_unplug_ts = 0.0
     session_lost = False
     wait_limit = 25.0
     last_stock_switch_ts = 0.0
@@ -1930,9 +2313,16 @@ def main():
             log('first grabbed DIS KeyPress on root: keycode=%d (evdev %d)' % (kc, kc - 8))
 
     def dis_absorbs(cls, have_stock_win):
-        # Safe allowlist regardless of XGrabKey result: always yield to OEM media/TV/phone/camera/standby
-        # so competing OEM audio or Overlay2 apps never fight AA in the background!
-        return cls in ('AppHomeMenu', 'AppNavi')
+        # Absorb unintended background OEM Home/Navi/Settings pops triggered within 1.8s of DIS input.
+        # NEVER absorb AppRadio/AppMediaPlayer/AppCamera/AppPhone/AppBluetooth/AppStandBy/AppDmb/AppMobileTv!
+        return cls in ('AppHomeMenu', 'AppNavi', 'AppSettings')
+
+    seen_wins = set()       # (class, name, w, h) of every sizable stock window seen so far: finds the steering VR overlay
+    def note_window(c_cls, c_name, attr):
+        k = (c_cls, c_name, attr.width, attr.height)
+        if k not in seen_wins and len(seen_wins) < 60:
+            seen_wins.add(k)
+            diag('window first seen: cls=%s name=%s %dx%d+%d+%d' % (c_cls or '-', c_name or '-', attr.width, attr.height, attr.x, attr.y))
 
     KNOWN_STOCK_CLASSES = set([
         'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
@@ -1967,7 +2357,7 @@ def main():
             return False, last_btn_raise_ts
 
     def set_nvol(on, top_view_win):
-        if on and PILL_ENABLED:
+        if on and PILL_ENABLED and (not PILL_HIDDEN):
             now_n = time.time()
             state['nvol_visible'] = True
             if (not nvol_mapped) or (top_view_win != nvol_win and top_view_win != vol_win and (now_n - last_nvol_raise_ts >= 0.5)):
@@ -1997,6 +2387,7 @@ def main():
             log_alsa_snap('hide')
         set_ui_shown(False)
         set_dis_xgrab(False)
+        bg_vr_wins.clear()
         state['user_active'] = False
         state['send_vr_key'] = False
         state['aa_navi_dirty'] = False
@@ -2037,12 +2428,33 @@ def main():
                 elif ev.window == root and ev.type == 2:
                     note_dis_keypress(ev)
 
-            # Tail dhcp.log for CarPlay native Exit & iPhone disconnect (BT c 22 is handled directly by dhcp -B)
-            cp_exit_requested = False
+            # Tail dhcp.log chronologically for CarPlay Exit, iPhone disconnect, & fresh iPhone connect
+            cp_ev = ''
             if tailer is not None:
                 for line in tailer.poll_lines():
-                    if re.search(r'\bdongle command 3\b', line) or ('phone unplugged' in line) or ('phone disconnected' in line):
-                        cp_exit_requested = True
+                    if re.search(r'\bdongle command 3\b', line):
+                        cp_ev = 'exit_manual'
+                    elif ('phone unplugged' in line) or ('phone disconnected' in line):
+                        cp_ev = 'unplugged'
+                    elif ('phone plugged' in line) or ('carplay connected' in line):
+                        cp_ev = 'plugged'
+            cp_exit_requested = (cp_ev in ('exit_manual', 'unplugged'))
+            cp_exit_manual = (cp_ev == 'exit_manual')
+            cp_phone_plugged = (cp_ev == 'plugged')
+            if cp_exit_requested and MODE == 'cp':
+                # Clear pending auto-activate / camera-resume immediately before any early continue!
+                auto_activate_pending = False
+                camera_resume_pending = False
+                camera_resume_at = 0.0
+                if cp_exit_manual:
+                    aa_manual_exit = True
+                else:
+                    cp_unplug_ts = time.time()
+            elif cp_phone_plugged and MODE == 'cp':
+                # Only clear aa_manual_exit if phone was disconnected >=60s (ignore brief dongle dropouts)
+                if cp_unplug_ts > 0.0 and (time.time() - cp_unplug_ts >= 60.0):
+                    aa_manual_exit = False
+                cp_unplug_ts = 0.0
 
             # Poll USB at most every 0.5s with exact elapsed-time 11.0s debounce (immune to X11 event storms!)
             now_usb = time.time()
@@ -2121,6 +2533,8 @@ def main():
             home_up = False
             top_stock_cls = ''
             camera_up = False
+            cur_vr_wins = []
+            vr_above_marker = False
             cur_stock_full = []
             stock_above_marker = False
             seen_marker = False
@@ -2157,12 +2571,18 @@ def main():
                         wpair = ('', '')
                 c_cls, c_name = wpair
                 wcls = c_cls or c_name
+                if viewable and attr.width >= 200 and attr.height >= 60:
+                    note_window(c_cls, c_name, attr)
 
                 # Skip XFetchName ONLY for known OEM stock window classes (never blinds gst-launch windows that set WM_CLASS!)
                 if wcls and ((c_cls in KNOWN_STOCK_CLASSES) or (c_name in KNOWN_STOCK_CLASSES)):
                     if viewable:
                         if c_cls == 'AppCamera' or c_name == 'AppCamera':
                             camera_up = True
+                        elif (c_cls in ('AppVR', 'AppVoice') or c_name in ('AppVR', 'AppVoice')) and attr.width >= 200 and attr.height >= 100:
+                            cur_vr_wins.append(w)
+                            if seen_marker:
+                                vr_above_marker = True
                         elif (c_cls == 'AppMediaPlayer' or c_name == 'AppMediaPlayer') and MODE != 'aa':
                             stock_media_up = True
                         if attr.width >= SCR_W and attr.height >= SCR_H:
@@ -2202,6 +2622,8 @@ def main():
 
             home_up = (top_stock_cls == 'AppHomeMenu')
             prev_real_video = real_video
+            if cp_phone_plugged and MODE == 'cp' and (not aa_manual_exit) and (not user_active) and (not stock_media_up) and (not camera_resume_pending):
+                auto_activate_pending = True
 
             # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera):
             # drop touch grab + unmap ALL overlays + XSync FIRST, THEN resume opt-in AppNavi!
@@ -2215,10 +2637,16 @@ def main():
                 camera_resume_at = 0.0
                 if not was_camera_up:
                     recent_sw = (0.0 <= time.time() - last_stock_switch_ts <= 1.5) and (not aa_manual_exit)
-                    if user_active or recent_sw or (MODE == 'aa' and auto_activate_pending):
+                    if user_active or recent_sw or (MODE in ('aa', 'cp') and auto_activate_pending):
                         camera_resume_pending = True
+                        auto_activate_pending = False
                         log('AppCamera entered: armed auto-resume to %s after reverse' % MODE)
                     was_camera_up = True
+                elif MODE in ('aa', 'cp') and auto_activate_pending:
+                    # Phone connected mid-reverse: convert to camera-resume so 0.6s V4L2 settle is honored!
+                    camera_resume_pending = True
+                    auto_activate_pending = False
+                    log('AppCamera active on %s connect: armed 0.6s post-reverse auto-resume' % MODE)
                 if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('AppCamera active', resume_now=False)
                     vid_lost_since = 0.0
@@ -2275,10 +2703,10 @@ def main():
                     set_ui_shown(False)
                     set_dis_xgrab(False)
 
-            # Auto-activate AA once on fresh LIVE USB plug-in (usb_miss_since == 0.0 prevents dead-bus thrashing!)
+            # Auto-activate AA/CarPlay once on fresh LIVE connect (usb_miss_since == 0.0 prevents dead-bus thrashing!)
             if auto_activate_pending and cur_stock_full and (not camera_resume_pending) and (usb_miss_since == 0.0):
                 if (not user_active) and (not stock_media_up):
-                    log('auto-activating aa on USB plug-in (disarms 40s startup watchdog)')
+                    log('auto-activating %s on connect' % MODE)
                     state['trigger_activate'] = True
                 auto_activate_pending = False
 
@@ -2306,6 +2734,7 @@ def main():
                     init_pulsed = False
                     init_pulse_resume_at = 0.0
                     bg_stock_wins = set(cur_stock_full)
+                    bg_vr_wins = set(cur_vr_wins)
                     btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     marker_mapped = place_marker(cur_stock_full[-1] if cur_stock_full else 0)
                     libx.XMapRaised(dpy, host_win)
@@ -2321,25 +2750,30 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                if stock_changed and MODE in ('aa', 'cp') and state['ui_shown'] and (top_stock_cls in ('AppVR', 'AppVoice')):
+                cur_vr_set = set(cur_vr_wins)
+                vr_edge = (bool(cur_vr_set - bg_vr_wins) or vr_above_marker)
+                non_vr_switch = (stock_changed and top_stock_cls not in ('', 'AppVR', 'AppVoice'))
+                if (not non_vr_switch) and MODE in ('aa', 'cp') and state['ui_shown'] and (vr_edge or (stock_changed and top_stock_cls in ('AppVR', 'AppVoice'))):
                     # Steering-wheel Voice button opened stock AppVR/AppVoice while AA/CarPlay active:
-                    # intercept and route to AA Gemini (KEYCODE_SEARCH=84) / CarPlay Siri (C_SIRI=5)
-                    # instead of leaving the phone UI!
+                    # edge-triggered once per new VR window/raise so it never loops or swallows AppPhone/Home!
                     if not vr_intercept_active:
                         pre_vr_stock_wins = set(bg_stock_wins)
                         vr_intercept_active = True
                     now_vr = time.time()
                     if now_vr - last_vr_intercept_ts >= 2.0:
                         last_vr_intercept_ts = now_vr
-                        log('steering VR intercepted (cls=%s) -> routing to %s' % (
-                            top_stock_cls, 'AA KEYCODE_SEARCH(84)' if MODE == 'aa' else 'CarPlay Siri (c 5)'))
+                        log('steering VR intercepted (cls=%s vr_edge=%d) -> routing to %s' % (
+                            top_stock_cls or 'AppVR', 1 if vr_edge else 0,
+                            'AA KEYCODE_SEARCH(84)' if MODE == 'aa' else 'CarPlay Siri (c 5)'))
                         state['send_vr_key'] = True
                         wake_touch()
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
                     bg_stock_wins = cur_set
-                    if cur_stock_full:
-                        marker_mapped = place_marker(cur_stock_full[-1])
+                    bg_vr_wins = cur_vr_set
+                    top_m = cur_vr_wins[-1] if (vr_above_marker and cur_vr_wins) else (cur_stock_full[-1] if cur_stock_full else 0)
+                    if top_m:
+                        marker_mapped = place_marker(top_m)
                     stock_changed = False
                 elif stock_changed and vr_intercept_active and (cur_set == pre_vr_stock_wins):
                     # Stock AppVR auto-closed in background 5-10s later: absorb return to pre-VR windows!
@@ -2361,6 +2795,7 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
+                bg_vr_wins = cur_vr_set
                 if stock_changed:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
                         'stock UI switched (cls=%s)' % (top_stock_cls or 'unknown'))
@@ -2371,8 +2806,10 @@ def main():
                     if home_up:
                         aa_manual_exit = True
                 elif cp_exit_requested:
-                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('CarPlay Exit icon (C_HOSTUI=3)')
+                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
+                        'CarPlay Exit icon (C_HOSTUI=3)' if cp_exit_manual else 'CarPlay phone disconnected')
                     vid_lost_since = 0.0
+                    aa_manual_exit = cp_exit_manual
                 elif video_was_live and (not real_video_viewable):
                     # Real AA Exit unmaps video (real_video != 0); decoder restart/fallback destroys window (real_video == 0).
                     # Hold host_win + init_win for up to 3.0s on real_video == 0 so fallback recovers seamlessly!
@@ -2402,11 +2839,10 @@ def main():
                                 '%s session dropped' % MODE.upper())
                             vr_intercept_active = False
                             nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                            if MODE == 'aa':
+                            if MODE in ('aa', 'cp'):
                                 session_lost = True
-                                auto_activate_pending = True
-                            # CarPlay: deactivate cleanly only (no manual-exit latch) so the decoder/dongle
-                            # can recover and the next CarPlay entry re-enters smoothly.
+                                if MODE == 'aa' or (not aa_manual_exit):
+                                    auto_activate_pending = True
                 elif real_video_viewable:
                     vid_lost_since = 0.0
 

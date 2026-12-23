@@ -1103,16 +1103,15 @@ static int present_frame(xv_ctx_t *xv, const AVFrame *f)
  * Every AU is still decoded (H.264 references need it); only the SHM copy + XvShmPutImage is paced.
  * One Atom core is shared by USB/TLS, decode, Xorg and the OEM shell, so when decoding slows down or the
  * overlay keeps refusing frames the display rate drops at once, then climbs one tier per 1.5s of calm. */
-#define PACE_NORMAL       1     /* start tier (20 FPS) */
-#define PACE_BUSY_HEAVY   3     /* this many overlay refusals ... */
-#define PACE_BUSY_WIN_MS  1000  /* ... within this window count as heavy load */
-#define PACE_UP_STABLE_MS 1500
+#define PACE_NORMAL       0     /* start tier (30 FPS): matches v7.5-beta smooth 25.9 disp_fps */
+#define PACE_BUSY_HEAVY   6     /* sustained overlay refusals ... */
+#define PACE_BUSY_WIN_MS  1000  /* ... within this window step down gently */
+#define PACE_UP_STABLE_MS 1200
 
 static const struct { int fps; int interval_ms; double max_dec_ms; } pace_tiers[] = {
-    { 24, 42, 16.0 },           /* light: also needs an overlay that has not refused a frame lately */
-    { 20, 50, 24.0 },           /* normal */
-    { 15, 66, 36.0 },           /* moderate */
-    { 12, 83, 1e9 }             /* heavy */
+    { 30, 33, 28.0 },           /* light/normal: never artificially throttle smooth 720p decode */
+    { 24, 42, 46.0 },           /* moderate */
+    { 20, 50, 1e9 }             /* heavy floor: never collapse to 12 FPS (4.8-9.7 disp_fps regression!) */
 };
 #define PACE_TIERS ((int)(sizeof pace_tiers / sizeof pace_tiers[0]))
 
@@ -1210,6 +1209,24 @@ static uint32_t hash_frame_yuv420(uint32_t crc, const AVFrame *f)
     for (int y = 0; y < ch; y++)
         crc = crc32_update(crc, f->data[2] + (ptrdiff_t)y * f->linesize[2], (size_t)cw);
     return crc;
+}
+
+/* Cheap stream facts for the stats line: is this access unit non-reference (only those get faster with -l nonref),
+ * and how many slices has it (slice threads need >1)? The NAL walk stops at the first slice unless count_all. */
+static void au_facts(const uint8_t *d, int n, int count_all, int *nonref, int *slices)
+{
+    *nonref = 0;
+    *slices = 0;
+    for (int i = 0; i + 3 < n; i++) {
+        if (d[i + 2] > 1) { i += 2; continue; }
+        if (d[i] != 0 || d[i + 1] != 0 || d[i + 2] != 1) continue;
+        int nt = d[i + 3] & 0x1f;
+        if (nt == 1 || nt == 5) {
+            if (++*slices == 1) *nonref = ((d[i + 3] & 0x60) == 0);
+            if (!count_all) return;
+        }
+        i += 3;
+    }
 }
 
 int main(int argc, char **argv)
@@ -1374,6 +1391,7 @@ int main(int argc, char **argv)
     uint64_t *bench_us = bench_mode ? calloc(bench_samples_cap, sizeof(uint64_t)) : NULL;
     size_t bench_n = 0;
     uint32_t bench_crc = 0;
+    unsigned long win_aus = 0, win_nonref = 0, slice_aus = 0, slice_sum = 0;
 
     while (!g_quit) {
         if (!bench_mode) {
@@ -1535,6 +1553,16 @@ int main(int argc, char **argv)
             }
             pkt->data = parse_out;
             pkt->size = parse_sz;
+            if (!bench_mode) {
+                int nonref = 0, slices = 0;
+                int all = (slice_aus < 60);     /* full slice count on the first 60 pictures only */
+                au_facts(parse_out, parse_sz, all, &nonref, &slices);
+                if (slices > 0) {
+                    win_aus++;
+                    win_nonref += (unsigned long)nonref;
+                    if (all) { slice_aus++; slice_sum += (unsigned long)slices; }
+                }
+            }
         } else if (!send_eof_dec) {
             continue;
         }
@@ -1605,8 +1633,10 @@ int main(int argc, char **argv)
                     cur_h = frame->height;
                     int was_shown = 0;
                     if (wrc == 0 && xv.mapped) {
-                        if (last_frame_ms < present_due_ms(&xv, &pacer)) {
-                            win_paced++; /* early: no SHM copy, no put; flushed from the main loop when due */
+                        uint64_t due_ms = present_due_ms(&xv, &pacer);
+                        uint64_t pace_tol = (pacer.fixed_fps == 0) ? 8ULL : 0ULL;
+                        if (due_ms > 0 && last_frame_ms + pace_tol < due_ms) {
+                            win_paced++; /* adaptive: skip only if >8ms early (avoids beat-frequency halving); fixed -f stays strict */
                         } else {
                             int prc = present_frame(&xv, frame);
                             if (prc < 0) {
@@ -1662,12 +1692,14 @@ int main(int argc, char **argv)
                     p95_ms = (double)win_dec_us[p95i] / 1000.0;
                     max_ms = (double)win_dec_us[win_dec_n - 1] / 1000.0;
                 }
-                lg("stats: res=%dx%d fmt=%s thr=%d(type=%d b=%d) dec_fps=%.1f disp_fps=%.1f dec_ms=%.1f/%.1f/%.1f(avg/p95/max) skips=%lu paced=%lu cap=%d",
+                lg("stats: res=%dx%d fmt=%s thr=%d(type=%d b=%d) dec_fps=%.1f disp_fps=%.1f dec_ms=%.1f/%.1f/%.1f(avg/p95/max) skips=%lu paced=%lu cap=%d nonref=%lu/%lu slices=%.1f",
                    cur_w, cur_h, fmt_name(xv.fmt_id), avctx->thread_count, avctx->active_thread_type,
                    avctx->has_b_frames, (double)win_dec_frames * 1000.0 / dt,
                    (double)win_disp_frames * 1000.0 / dt, avg_ms, p95_ms, max_ms, win_skips, win_paced,
-                   pacer_fps(&pacer));
+                   pacer_fps(&pacer), win_nonref, win_aus,
+                   slice_aus ? (double)slice_sum / (double)slice_aus : 0.0);
                 win_t0_ms = now;
+                win_aus = win_nonref = 0;
                 stats_interval_ms = 30000;
                 win_dec_frames = win_disp_frames = win_skips = win_paced = 0;
                 win_dec_n = 0;

@@ -25,6 +25,7 @@ except Exception:
 
 NAVI_MIX = 0x70
 MIX_CMD = 0x112
+VOL_CMD = 0x113
 MAIN_CH_CMD = 0x110
 SRC_STATE_PATH = '/tmp/dh-audio-src.state'
 
@@ -153,6 +154,9 @@ def flush_mon_msg():
         arg2 = cur_ints[2] if len(cur_ints) >= 3 else -1
         log('peer %s main-ch 0x110 -> ch=0x%02x (arg2=%s)' % (cur_sender, cur_ints[1] & 0xff, str(arg2)))
         record_main_src(cur_ints[1], arg2)
+        return
+    if len(cur_ints) >= 3 and cur_ints[0] == VOL_CMD and cur_sender:
+        log('peer %s vol-cmd 0x113 -> ch=0x%02x val=%d' % (cur_sender, cur_ints[1] & 0xff, cur_ints[2]))
         return
     if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] in (NAVI_MIX, 0) and cur_sender:
         if cur_sender == my_unique:

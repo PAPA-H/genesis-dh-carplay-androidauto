@@ -146,9 +146,26 @@ while [ $n -lt 120 ]; do
   sleep 5; n=$((n + 1))
 done
 [ -z "${IMIRROR_SELF_UPDATED:-}" ] && sleep 22
-# Boot auto-sync if newer verified IM_INSTALL exists on SD
+# Boot auto-sync if equal-or-newer verified IM_INSTALL exists on SD (never downgrade!)
+ver_num() {
+  awk '{ if (match($0, /v[0-9]+\.[0-9]+/)) { s=substr($0, RSTART+1, RLENGTH-1); split(s, a, "."); print a[1]*1000 + a[2]; exit } } END { }' "$1" 2>/dev/null
+}
 if [ -z "${IMIRROR_SELF_UPDATED:-}" ] && [ -f /navi/IM_INSTALL/MD5SUMS ] && [ -f /navi/IM_INSTALL/install.sh ] && ! cmp -s /navi/IM_INSTALL/MD5SUMS "$D/MD5SUMS" 2>/dev/null; then
-  if (cd /navi/IM_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
+  SD_VN=$(ver_num /navi/IM_INSTALL/VERSION)
+  CUR_VN=$(ver_num "$D/VERSION")
+  VER_OK=1
+  case "$SD_VN" in
+    ''|*[!0-9]*) VER_OK=0 ;;
+    *)
+      case "$CUR_VN" in
+        ''|*[!0-9]*) ;;
+        *) [ "$SD_VN" -lt "$CUR_VN" ] && VER_OK=0 ;;
+      esac
+      ;;
+  esac
+  if [ "$VER_OK" = 0 ]; then
+    echo "$(date) start-im: SD bundle (${SD_VN:-unknown}) older/invalid vs installed (${CUR_VN:-unknown}), skipping auto-sync" >> "$LOG"
+  elif (cd /navi/IM_INSTALL && md5sum -c MD5SUMS >/dev/null 2>&1); then
     echo "$(date) start-im: newer SD bundle detected, auto-updating" >> "$LOG"
     if sh /navi/IM_INSTALL/install.sh >> "$LOG" 2>&1; then
       IMIRROR_SELF_UPDATED=1 exec "$D/start-im.sh"

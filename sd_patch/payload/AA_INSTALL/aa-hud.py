@@ -565,7 +565,7 @@ def main():
         os.nice(5)
     except Exception:
         pass
-    log('starting aa-hud.py Phase-2 v7.5 (tx_enabled=%d)' % (0 if hud_disabled() else 1))
+    log('starting aa-hud.py Phase-2 v7.8 (tx_enabled=%d)' % (0 if hud_disabled() else 1))
     tx = HudTransmitter()
     nav_stopped = False
     have_turn = False

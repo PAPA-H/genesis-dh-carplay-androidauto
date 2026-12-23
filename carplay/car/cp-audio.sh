@@ -12,5 +12,15 @@ for fd in /proc/$$/fd/*; do
 done
 RATE=${1:-44100}
 CH=${2:-2}
+ADEV="${DHCP_AUDIO_DEV:-plughw:0,0}"
+case "$ADEV" in
+  plughw:0*|hw:0*|default)
+    if command -v amixer >/dev/null 2>&1; then
+      if amixer -c 0 cget numid=3 2>/dev/null | grep -q 'values=off'; then
+        amixer -c 0 -q cset numid=3 on,on >/dev/null 2>&1 || true
+      fi
+    fi
+    ;;
+esac
 sleep 0.05 2>/dev/null || usleep 50000 2>/dev/null || true
-exec aplay -q -D "${DHCP_AUDIO_DEV:-plughw:0,0}" -t raw -f S16_LE -r "$RATE" -c "$CH" --buffer-time=320000 --period-time=40000 - 2>/dev/null
+exec aplay -q -D "$ADEV" -t raw -f S16_LE -r "$RATE" -c "$CH" --buffer-time=320000 --period-time=40000 - 2>/dev/null

@@ -61,8 +61,8 @@ if [ -x "$D/dh-h264dec" ] \
    && [ ! -e /rw_data/aahu/disable-nativedec ] \
    && [ ! -e /navi/AA_INSTALL/disable-nativedec ]; then
   set_active_dec native
-  echo "$(date 2>/dev/null) running native ($ACT_RES): dh-h264dec -w 1280 -h 720 -t 1 -l default (nice=0)" >> "$VLOG" 2>/dev/null
-  nice -n 0 "$D/dh-h264dec" -w 1280 -h 720 -t 1 -l default 2>>"$VLOG"
+  echo "$(date 2>/dev/null) running native ($ACT_RES): dh-h264dec -w 1280 -h 720 -t 1 -l nonref (nice=0)" >> "$VLOG" 2>/dev/null
+  nice -n 0 "$D/dh-h264dec" -w 1280 -h 720 -t 1 -l nonref 2>>"$VLOG"
   RC=$?
   case "$RC" in
     0|143|130)

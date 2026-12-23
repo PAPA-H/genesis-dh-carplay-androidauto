@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.7`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.9`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -38,7 +38,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 최신 **`Genesis_DH_CarPlay_AA_v7.7.zip`** 클릭 *(또는 오른쪽 위 초록색 `<> Code` → `Download ZIP`)*
+* 오른쪽 **`Releases`** 에서 최신 **`Genesis_DH_CarPlay_AA_v7.9.zip`** 클릭 *(또는 오른쪽 위 초록색 `<> Code` → `Download ZIP`)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -94,8 +94,8 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-23 oem-v7.7` / `dhcp 2026-12-23 oem-v7.7` / `imirror 2026-12-23 v1.3`
-* **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD + 동적 FPS 페이서 `24↔20↔15↔12 FPS` + EMGD Overlay2 단일 인플라이트**, AA·CarPlay·iMirror 전 모드 공통 적용), `MediaAck` 백프레셔, **DIS 조그다이얼(`XGrabKey` 라디오 오작동 차단) & 핸들 음성버튼(Gemini·Siri)**, **AA·CarPlay 독립 SW 볼륨 플로팅 바(`[ - | NAV | + ]` / `[ - | CP | + ]`)**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리 차단**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 온디맨드 AA·CarPlay 안내음성 스트리머(유휴 2초 해제 + `0x70` 믹스 연동), 부팅 1회 8경로 내장 마이크 자동 프로브(AA·CarPlay 공유), 동글 없는 아이폰 USB 미러링(`imirror`), 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
+* **최신 버전**: `aahu 2026-12-23 oem-v7.9` / `dhcp 2026-12-23 oem-v7.9` / `imirror 2026-12-23 v1.5`
+* **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD + 고속 동적 FPS 페이서 `30↔24↔20 FPS` + EMGD Overlay2 단일 인플라이트**, AA·CarPlay·iMirror 전 모드 공통 적용), CarPlay **고해상도 DPI 120** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼(Gemini·Siri)**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바는 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리 차단**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머(시작부 제로스터핑 제거 + 3초 유휴 + `0x70` 믹스 연동), 부팅 1회 8경로(16/48kHz) 내장 마이크 자동 프로브(AA·CarPlay 공유), 동글 없는 아이폰 USB 미러링(`imirror v1.4`), 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록).
 
@@ -103,7 +103,25 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `v7.7`)
+## ✅ 지금까지 개선된 내용 (`v1` → `v7.9`)
+
+* **실차 진단 보강판 (`v7.9`)** — 다음 주행 한 번으로 남은 원인을 가리기 위한 버전. 순정 음량을 바꾸는 명령(`0x0113`)은 보내지 않음:
+  * **화면 볼륨 바 숨김 (`dh-ui.py`)**: `[ - | NAV | + ]` / `[ - | CP | + ]`를 기본으로 숨김. 안내음 크기는 순정 내비 설정의 음성안내·알림소리 음량으로 조절(AA에 즉시 반영됨을 실차 확인). 저장된 증폭값은 유지하고 100% 미만이면 100%로 올림. `AA_INSTALL`/`CP_INSTALL` 폴더에 빈 파일 `show-volpill`을 넣으면 다시 표시.
+  * **순정 디자인 아이콘 버튼 (`dh-ui.py`, `im-ui.py`)**: 상단 `Android Auto`/`CarPlay`/`iPhone Mirror` 버튼을 순정 홈 버튼과 같은 크기·색·모서리의 은색 아이콘 버튼으로 교체(`152,8` `135x76`). 그리기에 실패하면 기존 글자 버튼으로 표시.
+  * **순정 음량 읽기 전용 기록 (`dh-ui.py`)**: 순정이 음량을 바꿀 때마다 `0x0211`(Ask Volume Info)로 15바이트를 다시 읽어 바뀐 위치를 기록.
+  * **핸들 음성버튼 신호 기록 수정 (`dh-ui.py`)**: `LgeDBus_EventFrontSpecialKey`를 실제 소속인 `micom.system`으로 구독(`v7.8`은 `micom.sysinfo`라 수신 불가), 순정 앱 이벤트(`ReceiveEvent`)와 새로 뜬 창 이름도 횟수를 제한해 기록.
+  * **안내 누락 순간의 소리 장치 점유자 기록 (`aahu.c`, `dhcp.c`)**: 재생 실패·안내 폐기 시점에 `pcmC0D0p`를 잡고 있는 프로그램을 별도 스레드에서 기록(최소 5초 간격).
+  * **디코더 `-l nonref` + 계측 (`dh-h264dec.c`)**: 비참조 프레임만 루프필터를 생략(화질 영향 없음), 비참조 비율과 프레임당 슬라이스 수를 통계에 추가. 비참조 프레임이 없으면 속도 효과도 없음.
+  * **CarPlay HUD 실험 스위치 (`dhcp.c`, 기본 꺼짐)**: `dhcp.conf`의 `DHCP_DASHINFO=5`로 동글에 길안내 정보를 요청. 동글에 저장되는 값이므로 되돌리려면 `1`로 한 번 연결.
+  * **진단 파일 분리**: 위 기록은 `bus-diag.log`에 따로 저장하고 SD `DH_LOGS`로 전체 복사, `Collect-Logs.cmd`에도 포함.
+
+* **실차 로그 3중 포렌식(Codex Astra 6.3 · Carbon · Opus 5.6) 10종 전면 수정 (`v7.8`)**:
+  * **CarPlay 화면 복귀·우선순위 완전 해결 (`dhcp.c`, `dh-ui.py`)**: CarLinkit `VideoFocus` 명령 `500`(화면 회수)↔`501`(화면 부여) 반전 버그 수정 — 화면 복귀 시 `501`+`12(C_FRAME)` 송신 및 복귀 실패 시 `1.5 → 3 → 6초` 간격 재요청, 숨김 시 `500` 미송신으로 20초 USB 끊김 차단, `phone plugged` 및 3초 복구 자동 화면 우선순위 적용(AA와 동일).
+  * **CarPlay 고해상도 DPI 120 & 20 FPS 안정화 (`dhcp.c`, `run-dhcp.sh`, `dhcp.conf.example`)**: CarPlay 화면 밀도를 `160 → 120 DPI`(`-p` 옵션 지원)로 개선해 지도·글자 표시 영역을 AA 수준으로 선명하게 확장, 동글 요청 `20 FPS`로 53% 큐 드롭 제거.
+  * **네이티브 디코더 FPS 급락 해결 (`dh-h264dec.c`)**: `v7.7` 페이서(`24→12 FPS`)의 비트 주파수 반감으로 AA `8.8 FPS`·CarPlay `4.8 FPS`까지 떨어지던 버그 수정 — **`30 → 24 → 20 FPS` 고속 티어 + 8ms 페이싱 허용치**로 EMGD Overlay2 보호를 유지하면서 `20~25+ FPS` 복원.
+  * **AA 안내음성 시작부 버벅임(씹힘) & 순정 무음 해제 (`aahu.c`, `aa-voice.sh`, `cp-audio.sh`, `aa-mix.py`)**: 첫 음절 직후 2배속 제로-스터핑 버그 제거, `audio focus 3->1` 1.5초 사전 예열 + 유휴 종료 `2초 → 3초` + `EBUSY` 인내 `3.5초`, 순정 `AppNavi`가 끈 ALSA `Line-Out Playback Switch`(`numid=3`) 자동 언뮤트 + `0x0113` 순정 내비 볼륨 패시브 진단 추가.
+  * **AA·CarPlay 통합 내장 마이크 노이즈 차단 & 48kHz 대응 (`aa-mic.sh`, `cp-mic.sh`)**: `plughw:1,0,3`의 3배속 디지털 풀스케일 노이즈(`rms=20852`) 오선정 차단(`nbytes`/`rms` 필터링), `ml26124` 48kHz 자동 프로브 및 3:1 실시간 다운샘플러 추가, `arecord --dump-hw-params`·캡처 점유 프로세스 진단 기록.
+  * **iMirror `v1.4` 스트림 복구 · DIS 흡수 확장 · SD 다운그레이드 방지 (`imirror.c`, `im-ui.py`, `dh-ui.py`, `start-*.sh`)**: `0x52` 후 `600ms` 안정화·중복 `StartSession` 제거·강제 `SET_CONFIGURATION(5)`로 `CMIO timeout` 해결, `im-ui.py` 종료 스레드 정리, `dh-ui.py` `in_bytes ]` 파서/VR D-Bus 진단/`_alsa_snap` `/proc/*/fd` 보강/DIS 배경창 흡수 확장, 구버전 SD 자동 다운그레이드 차단.
 
 * **CarPlay 독립 볼륨 바 · AUX 동시 오디오 · BT 무-메아리 차단 · 마이크 5종 버그 수정 (`v7.7`)**:
   * **CarPlay 화면 독립 볼륨 바 `[ - | CP 15 | + ]` & 16-bit SW PCM 게인 (`dhcp.c`, `dh-ui.py`)**: 순정 `plughw:0,0` + `0x70` 오버레이 출력 시 화면 우측 상단 컴팩트 볼륨 바(`0~30`, `/rw_data/dhcp/cp-vol` 별도 저장, `-2dB`/스텝 로그 커브 + 상향 클리핑 포화)로 즉시 음량 조절·음소거 가능. **`v=0` 음소거 시 `aplay` 종료 + `0x70` 믹스 즉시 해제**로 AUX/라디오 감쇠 방지.

@@ -2192,10 +2192,10 @@ static void reattach_ifaces(libusb_device_handle *h, const int *det_ifs, int nde
     }
 }
 
-static int switch_usb_config(libusb_device_handle *h, int want_cfg, int *det_ifs, int *ndet, int max_det)
+static int switch_usb_config(libusb_device_handle *h, int want_cfg, int force, int *det_ifs, int *ndet, int max_det)
 {
     int cur_cfg = -1;
-    if (U.get_configuration(h, &cur_cfg) == 0 && cur_cfg == want_cfg) return 0;
+    if (!force && U.get_configuration(h, &cur_cfg) == 0 && cur_cfg == want_cfg) return 0;
     /* Detach OEM kernel drivers ONLY after user tapped Mirror; abort cleanly on -EBUSY (never reset!) */
     detach_all_active_ifaces(h, det_ifs, ndet, max_det);
     int r = U.set_configuration(h, want_cfg);
@@ -2278,7 +2278,6 @@ static int run_usb_session(void)
     char udid[64] = { 0 };
     char target_udid[64] = { 0 };
     apple_cfg_t qt_cfg, mux_cfg;
-    int switched_mode = 0;
     int claimed_qt = -1, claimed_mux = -1;
     int entered_cmio = 0, handshake = 0;
     int rc = -1;
@@ -2308,7 +2307,7 @@ static int run_usb_session(void)
         int pair_if  = (qt_cfg.qt_iface >= 0 && qt_cfg.mux_iface >= 0) ? qt_cfg.mux_iface : mux_cfg.mux_iface;
         uint8_t min_ep = (qt_cfg.qt_iface >= 0 && qt_cfg.mux_iface >= 0) ? qt_cfg.mux_in : mux_cfg.mux_in;
         uint8_t mout_ep = (qt_cfg.qt_iface >= 0 && qt_cfg.mux_iface >= 0) ? qt_cfg.mux_out : mux_cfg.mux_out;
-        if (switch_usb_config(h, pair_cfg, own.det_ifs, &own.ndet, OWN_MAX_IFS) != 0) {
+        if (switch_usb_config(h, pair_cfg, 0, own.det_ifs, &own.ndet, OWN_MAX_IFS) != 0) {
             lg("cannot switch to usbmux cfg=%d - aborting cleanly", pair_cfg);
             set_status("ERROR USB_BUSY");
             pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
@@ -2338,12 +2337,11 @@ static int run_usb_session(void)
             pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
             goto teardown;
         }
-        switched_mode = 1;
         own.valeria = 1;
         U.close(h); h = NULL;
         uint64_t end_ms = mono_ms() + 10000;
         while (mono_ms() < end_ms && running && !session_abort && want_active) {
-            usleep(100000);
+            usleep(150000);
             if (find_apple_device(&h, udid, &qt_cfg, &mux_cfg, target_udid) == 0) {
                 if (qt_cfg.qt_iface >= 0) { own.ndet = 0; break; }  /* re-enumerated: the kernel has bound its drivers anew */
                 U.close(h); h = NULL;
@@ -2358,34 +2356,21 @@ static int run_usb_session(void)
             pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
             goto teardown;
         }
+        /* Let MeeGo udev / OEM iPod hotplug finish probing the re-enumerated USB device before claiming! */
+        for (int i = 0; i < 12 && running && !session_abort && want_active; i++) usleep(50000);
+        if (!want_active || session_abort || !running) goto teardown;
     }
 
-    /* Step 3: Select Valeria config, run post-0x52 usbmux/StartSession on cfg=5 (wakes iOS lockdownd/Valeria
-     * after USB re-enumeration!), claim FF:2A, clear endpoint halts, and stream CMIO */
-    if (switch_usb_config(h, qt_cfg.cfg_val, own.det_ifs, &own.ndet, OWN_MAX_IFS) != 0) {
+    /* Step 3: Select Valeria config (force SET_CONFIGURATION on retry after no-PING so iOS resets Valeria!),
+     * claim FF:2A cleanly (matches beta-v1.1 proven 97s/85s stream without post-0x52 mux clash!), and stream CMIO */
+    if (!want_active || session_abort || !running) goto teardown;
+    int force_cfg = (consec_no_cmio > 0) ? 1 : 0;
+    if (switch_usb_config(h, qt_cfg.cfg_val, force_cfg, own.det_ifs, &own.ndet, OWN_MAX_IFS) != 0) {
         set_status("ERROR USB_BUSY");
         pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
         goto teardown;
     }
     if (qt_cfg.cfg_val != own.orig_cfg) own.cfg_changed = 1;
-    if (qt_cfg.mux_iface >= 0) {
-        if (claim_if_safe(h, qt_cfg.mux_iface, own.det_ifs, &own.ndet, OWN_MAX_IFS) != 0) {
-            lg("cannot claim Valeria usbmux interface %d -> aborting cleanly", qt_cfg.mux_iface);
-            set_status("ERROR USB_BUSY");
-            pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
-            goto teardown;
-        }
-        claimed_mux = qt_cfg.mux_iface;
-        if (switched_mode) {
-            /* After 0x52 re-enumeration, iOS expects a fresh usbmux v2 + StartSession on the new Valeria bus instance */
-            U.clear_halt(h, qt_cfg.mux_in);
-            U.clear_halt(h, qt_cfg.mux_out);
-            xport_t mxp2 = { -1, h, qt_cfg.mux_in, qt_cfg.mux_out, 0 };
-            int prc2 = ensure_iphone_paired(&mxp2, target_udid);
-            lg("post-0x52 StartSession on cfg=%d if=%d -> rc=%d", qt_cfg.cfg_val, qt_cfg.mux_iface, prc2);
-            if (prc2 != 0 || !want_active || session_abort || !running) goto teardown;
-        }
-    }
     if (!want_active || session_abort || !running) goto teardown;
     if (claim_if_safe(h, qt_cfg.qt_iface, own.det_ifs, &own.ndet, OWN_MAX_IFS) != 0) {
         lg("cannot claim Valeria interface %d", qt_cfg.qt_iface);
@@ -2397,8 +2382,8 @@ static int run_usb_session(void)
     {
         int ch_in = U.clear_halt(h, qt_cfg.qt_in);
         int ch_out = U.clear_halt(h, qt_cfg.qt_out);
-        lg("Valeria streaming started on cfg=%d if=%d ep_in=0x%02x ep_out=0x%02x (clear_halt=%d/%d)",
-           qt_cfg.cfg_val, qt_cfg.qt_iface, qt_cfg.qt_in, qt_cfg.qt_out, ch_in, ch_out);
+        lg("Valeria streaming started on cfg=%d if=%d ep_in=0x%02x ep_out=0x%02x (clear_halt=%d/%d force=%d)",
+           qt_cfg.cfg_val, qt_cfg.qt_iface, qt_cfg.qt_in, qt_cfg.qt_out, ch_in, ch_out, force_cfg);
     }
     xport_t qxp = { -1, h, qt_cfg.qt_in, qt_cfg.qt_out, 0 };
     entered_cmio = 1;
@@ -2417,7 +2402,7 @@ teardown:
         if (handshake) consec_no_cmio = 0;
         else if (entered_cmio && own.valeria) consec_no_cmio++;
         if (h && consec_no_cmio >= 2) {
-            lg("no CMIO handshake %d times in a row -> mode 0, the next attempt re-cycles 0x52 idx=2", consec_no_cmio);
+            lg("no CMIO handshake %d times in a row -> mode 0, next attempt re-cycles 0x52 idx=2", consec_no_cmio);
             int mr = send_apple_mode_switch(h, 0);
             U.close(h);
             h = NULL;

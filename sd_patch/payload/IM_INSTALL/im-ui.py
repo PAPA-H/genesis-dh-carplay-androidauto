@@ -28,7 +28,7 @@ LOG_PATH    = sys.argv[6] if len(sys.argv) > 6 else '/rw_data/imirror/im-ui.log'
 STATUS_PATH = sys.argv[7] if len(sys.argv) > 7 else '/tmp/im-status.txt'
 ACTIVE_FLAG = '/tmp/im-active'
 
-BTN_X, BTN_Y, BTN_W, BTN_H = 160, 22, 148, 48
+BTN_X, BTN_Y, BTN_W, BTN_H = 152, 8, 135, 76
 EXIT_X, EXIT_Y, EXIT_W, EXIT_H = 1116, 14, 148, 48
 BAN_X, BAN_Y, BAN_W, BAN_H = 260, 290, 760, 120
 
@@ -283,6 +283,167 @@ def pack_rgb(depth, r, g, b):
         return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
     return (r << 16) | (g << 8) | b
 
+# ---------- Stock-look status bar button (same size, colours and corner as the stock Home button) ----------
+# Icons are 4-bit alpha masks made by androidauto/lab/gen_btn_icons.py
+ICON_W, ICON_H = 56, 50
+BTN_ICONS = {
+    'im': (
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000005cffffffffffffffffffffffffffffffffd60000'
+        '0000000000000005ffffffffffffffffffffffffffffffffffff6000'
+        '000000000000000cffffffffffffffffffffffffffffffffffffd000'
+        '000000000000000fffe888888888888888888888888888888efff100'
+        '000000000000000fff80000000000000000000000000000007fff100'
+        '000000000000000fff80000000000000000000000000000007fff100'
+        '000000000000000fff80000000000000000000000000000007fff100'
+        '000000000000000fff80000000000000049400000000000007fff100'
+        '000000000000000000000000000000001efe40000000000007fff100'
+        '000000000000000000000000000000001efff5000000000007fff100'
+        '00005cffffffffffffd600000000000004efff500000000007fff100'
+        '0005ffffffffffffffff600000000000003efff60000000007fff100'
+        '000cffffffffffffffffd00001898888888bffff7000000007fff100'
+        '000ffffffffffffffffff10008fffffffffffffff500000007fff100'
+        '000fff200000000002fff10008fffffffffffffff500000007fff100'
+        '000fff000000000000eff10001899999999bffff8000000007fff100'
+        '000fff000000000000eff10000000000003efff70000000007fff100'
+        '000fff000000000000eff1000000000004efff600000000007fff100'
+        '000fff000000000000eff100000000001efff6000000000007fff100'
+        '000fff000000000000eff100000000001eff50000000000007fff100'
+        '000fff000000000000eff10000000000049400000000000007fff100'
+        '000fff000000000000eff10000000000000000000000000007fff100'
+        '000fff000000000000eff10000000000000000000000000007fff100'
+        '000fff000000000000eff10000000000000000000000000007fff100'
+        '000fff000000000000eff1067777777777777777777777777efff100'
+        '000fff000000000000eff10effffffffffffffffffffffffffffe000'
+        '000fff000000000000eff10effffffffffffffffffffffffffff7000'
+        '000fff000000000000eff10effffffffffffffffffffffffffe70000'
+        '000fff000000000000eff1011111ffffffffffff2111111111000000'
+        '000fff000000000000eff1000000ffffffffffff1000000000000000'
+        '000fff000000000000eff1000000ffffffffffff1000000000000000'
+        '000fff000000000000eff1008ffffffffffffffffff9000000000000'
+        '000fff000000000000eff100ffffffffffffffffffff100000000000'
+        '000fff977777777778fff100dffffffffffffffffffe000000000000'
+        '000ffffffffaaffffffff10038888888888888888883000000000000'
+        '000fffffffa00afffffff10000000000000000000000000000000000'
+        '000dffffffa00affffffe00000000000000000000000000000000000'
+        '0006fffffffaafffffff700000000000000000000000000000000000'
+        '00006dffffffffffffe7000000000000000000000000000000000000'
+        '00000011111111111100000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+        '00000000000000000000000000000000000000000000000000000000'
+    ),
+}
+# Red channel per row, read off the stock Home button (green = red + 24, blue = red + 53)
+BTN_ROWS = (42, 42, 42, 42, 41, 41, 41, 40, 40, 39, 38, 38, 37, 37, 36, 35, 35, 34, 33, 33, 32, 31, 31, 30, 29, 28, 28, 27,
+            26, 25, 24, 24, 14) + (5,) * 24 + (6, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 19, 22, 25, 28, 31)
+
+def button_pixels(kind, w, h):
+    # Returns rows of (r, g, b)
+    icon = BTN_ICONS[kind]
+    ox, oy = (w - ICON_W) // 2, (h - ICON_H) // 2
+    bar, line, light = (14, 19, 24), (28, 28, 29), (129, 144, 158)
+    def cover(x, y, inset, rad):
+        # Coverage 0..1 of a rounded rectangle at the pixel centre
+        x0 = min(x + 0.5, w - x - 0.5) - inset
+        y0 = min(y + 0.5, h - y - 0.5) - inset
+        if x0 < rad and y0 < rad:
+            d = rad - ((rad - x0) ** 2 + (rad - y0) ** 2) ** 0.5
+        else:
+            d = min(x0, y0)
+        return max(0.0, min(1.0, d + 0.5))
+    def mix(a, b, t):
+        return tuple([int(a[i] + (b[i] - a[i]) * t + 0.5) for i in (0, 1, 2)])
+    def alpha(x, y):
+        if 0 <= x < ICON_W and 0 <= y < ICON_H:
+            return int(icon[y * ICON_W + x], 16) / 15.0
+        return 0.0
+    out = []
+    for y in range(h):
+        i = y - 2
+        r = BTN_ROWS[max(0, min(len(BTN_ROWS) - 1, i))]
+        fill = (r, r + 24, r + 53)
+        g = max(140, min(252, 252 - (y - oy - 4) * 5 // 2))
+        row = []
+        for x in range(w):
+            c = fill
+            if x < 10 or x >= w - 10 or y < 3 or y >= h - 2:
+                inner = cover(x, y, 1.0, 9.0)
+                if y < 10:
+                    c = mix(fill, light, max(0.0, inner - cover(x, y - 1, 1.0, 9.0)))
+                c = mix(mix(bar, line, cover(x, y, 0.0, 10.0)), c, inner)
+            ix, iy = x - ox, y - oy
+            if 0 <= ix < ICON_W and -1 <= iy < ICON_H:
+                a = alpha(ix, iy)
+                if a < 1.0:
+                    c = mix(c, (2, 3, 4), alpha(ix, iy + 1) * 0.85)
+                c = mix(c, (g, g, g), a)
+            row.append(c)
+        out.append(row)
+    return out
+
+class XImageHead(ctypes.Structure):
+    _fields_ = [('width', c_int), ('height', c_int), ('xoffset', c_int), ('format', c_int), ('data', c_void_p),
+                ('byte_order', c_int), ('bitmap_unit', c_int), ('bitmap_bit_order', c_int), ('bitmap_pad', c_int),
+                ('depth', c_int), ('bytes_per_line', c_int), ('bits_per_pixel', c_int)]
+
+def set_button_look(dpy, scr, depth, win, kind, w, h):
+    # The picture becomes the window background, so X repaints it by itself without flicker.
+    # Returns False when anything fails: the caller then keeps the plain drawn button.
+    try:
+        libx.XDefaultVisual.restype = c_void_p
+        libx.XDefaultVisual.argtypes = [c_void_p, c_int]
+        libx.XCreateImage.restype = ctypes.POINTER(XImageHead)
+        libx.XCreateImage.argtypes = [c_void_p, c_void_p, c_uint, c_int, c_int, c_void_p, c_uint, c_uint, c_int, c_int]
+        libx.XCreatePixmap.restype = c_ulong
+        libx.XCreatePixmap.argtypes = [c_void_p, c_ulong, c_uint, c_uint, c_uint]
+        libx.XPutImage.argtypes = [c_void_p, c_ulong, c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_uint, c_uint]
+        libx.XSetWindowBackgroundPixmap.argtypes = [c_void_p, c_ulong, c_ulong]
+        libx.XClearWindow.argtypes = [c_void_p, c_ulong]
+        libx.XFreePixmap.argtypes = [c_void_p, c_ulong]
+        libx.XFreeGC.argtypes = [c_void_p, c_void_p]
+        if depth not in (16, 24, 32):
+            return False
+        img = libx.XCreateImage(dpy, libx.XDefaultVisual(dpy, scr), depth, 2, 0, None, w, h, 32, 0)
+        if not img:
+            return False
+        bpp, bpl = img.contents.bits_per_pixel, img.contents.bytes_per_line
+        if bpp not in (16, 32) or img.contents.byte_order != 0:
+            libx.XFree(img)
+            return False
+        n = bpp // 8
+        buf = (ctypes.c_ubyte * (bpl * h))()
+        y = 0
+        for row in button_pixels(kind, w, h):
+            p = y * bpl
+            for c in row:
+                v = pack_rgb(depth, c[0], c[1], c[2])
+                for k in range(n):
+                    buf[p + k] = (v >> (8 * k)) & 255
+                p += n
+            y += 1
+        libx.XSync(dpy, 0)
+        xerr_state['code'] = 0
+        img.contents.data = ctypes.addressof(buf)
+        pm = libx.XCreatePixmap(dpy, win, w, h, depth)
+        pgc = libx.XCreateGC(dpy, pm, 0, None)
+        libx.XPutImage(dpy, pm, pgc, img, 0, 0, 0, 0, w, h)
+        libx.XSetWindowBackgroundPixmap(dpy, win, pm)
+        libx.XSync(dpy, 0)
+        img.contents.data = None
+        libx.XFree(img)
+        libx.XFreeGC(dpy, pgc)
+        libx.XFreePixmap(dpy, pm)
+        return xerr_state['code'] == 0
+    except Exception:
+        return False
+
 def x_fetch_name(dpy, w):
     ptr = c_void_p(0)
     if not libx.XFetchName(dpy, w, ctypes.byref(ptr)) or not ptr.value:
@@ -531,18 +692,23 @@ def main():
 
     # 1. Floating [ iPhone Mirror ] button in top statusbar dead-space
     btn_bg = pack_rgb(depth, 0x45, 0x27, 0xa0)
-    btn_win = libx.XCreateSimpleWindow(dpy, root, BTN_X, BTN_Y, BTN_W, BTN_H, 2, white, btn_bg)
+    btn_win = libx.XCreateSimpleWindow(dpy, root, BTN_X, BTN_Y, BTN_W, BTN_H, 0, white, btn_bg)
     libx.XChangeWindowAttributes(dpy, btn_win, 1 << 9, ctypes.byref(swa))
     libx.XSelectInput(dpy, btn_win, (1 << 15) | (1 << 3))
     libx.XStoreName(dpy, btn_win, b'DHIMirrorBtn')
     btn_gc = libx.XCreateGC(dpy, btn_win, 0, None)
+    btn_look = set_button_look(dpy, scr, depth, btn_win, 'im', BTN_W, BTN_H)
     def draw_btn():
+        if btn_look:
+            libx.XClearWindow(dpy, btn_win)
+            libx.XFlush(dpy)
+            return
         libx.XSetForeground(dpy, btn_gc, btn_bg)
         libx.XFillRectangle(dpy, btn_win, btn_gc, 0, 0, BTN_W, BTN_H)
         libx.XSetForeground(dpy, btn_gc, white)
         libx.XDrawRectangle(dpy, btn_win, btn_gc, 1, 1, BTN_W - 3, BTN_H - 3)
         lbl = b'iPhone Mirror'
-        libx.XDrawString(dpy, btn_win, btn_gc, 34, 29, lbl, len(lbl))
+        libx.XDrawString(dpy, btn_win, btn_gc, 28, 43, lbl, len(lbl))
         libx.XFlush(dpy)
 
     # 2. Auto-hiding [ X Exit ] button while mirroring
@@ -604,9 +770,9 @@ def main():
     last_aahu_chk_ts = 0.0
     aahu_alive_cached = True
 
-    th = threading.Thread(target=touch_loop)
-    th.daemon = True
-    th.start()
+    touch_th = threading.Thread(target=touch_loop)
+    touch_th.daemon = True
+    touch_th.start()
 
     btn_mapped = False
     exit_mapped = False
@@ -1022,6 +1188,10 @@ def main():
                 time.sleep(0.15)
     finally:
         state['running'] = False
+        try:
+            touch_th.join(0.7)
+        except Exception:
+            pass
         set_dis_xgrab(False)
         set_ui_shown(False)
         send_fifo('stop\n', retries=2)

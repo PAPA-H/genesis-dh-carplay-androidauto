@@ -2,11 +2,13 @@
 # 터치 패널: 로그(/rw_data/dhcp/dhcp.log 또는 SD dh-hwinfo.log)를 보고 eventN 을 적어요 (event1/event2는 DIS 하드키/조그이므로 지정 금지)
 #DHCP_TOUCH=event0
 # 터치 브리지는 dh-ui.py 가 전담하므로 별도 독점 설정 불필요
-# 화면 크기
+# 화면 크기 / FPS / DPI (기본: 1280x720, 20 FPS, DPI 120 — 낮을수록 글자·지도 큼/고밀도는 120, 순정기본은 160)
 #DHCP_SCREEN=1280x720
+#DHCP_FPS=20
+#DHCP_DPI=120
 # CarPlay 화면을 띄울 순정 앱 프록시 (기본: DHSwitchHostCP)
 #DHCP_APP=DHSwitchHostCP
-# 영상 재생 명령 (기본은 네이티브 dh-h264dec 동적 FPS 24<->12 -> gst-launch 자동 폴백; vaapisink 금지)
+# 영상 재생 명령 (기본은 네이티브 dh-h264dec 동적 FPS 30<->24<->20 -> gst-launch 자동 폴백; vaapisink 금지)
 #DHCP_VIDEO="gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 ! ffmpegcolorspace ! ximagesink sync=false"
 # VA 드라이버 (Atom GPU: emgd)
 #LIBVA_DRIVER_NAME=emgd
@@ -16,9 +18,11 @@
 #DHCP_MIC_DEV=plughw:1,0
 #DHCP_MIC=off
 # 오디오 모드:
-# - 기본(0, USB 오버레이): AUX/FM 라디오와 CarPlay 동시 출력(0x70 믹스), 볼륨은 화면 우측 상단 [ - | CP | + ]로 조절
+# - 기본(0, USB 오버레이): AUX/FM 라디오와 CarPlay 동시 출력(0x70 믹스), 볼륨은 순정 내비 음량 설정(음성안내·알림소리)으로 조절 (화면 볼륨 바는 show-volpill 파일을 넣으면 다시 표시)
 # - 블루투스 직결(1): 아이폰이 차량 순정 블루투스에 연결되고 오디오 소스를 BT로 둔 경우 차량 물리 볼륨 노브·핸들 버튼·순정 HFP 마이크 사용(로컬 출력 완전 차단으로 메아리 없음, 단 AUX 동시 출력 불가)
 #DHCP_BT_AUDIO=1
 # wifi 대역 (5 또는 24), 마이크 소유 (os=차 마이크, box=동글 마이크)
 #DHCP_WIFI=5
 #DHCP_MIC_OWNER=os
+# [실험, 기본 꺼짐] 동글에 길안내 정보(HUD용) 요청. 동글에 저장되므로 되돌릴 때는 1 로 한 번 연결한 뒤 이 줄을 지우기
+#DHCP_DASHINFO=5
