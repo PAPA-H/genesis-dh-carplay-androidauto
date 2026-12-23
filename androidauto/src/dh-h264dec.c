@@ -275,6 +275,8 @@ typedef struct {
     int w, h;
 } shm_buf_t;
 
+#define NUM_SHM_BUFS 2
+
 typedef struct {
     Display *dpy;
     int scr;
@@ -300,7 +302,7 @@ typedef struct {
     const char *win_name;
     int mapped;
     int src_w, src_h;
-    shm_buf_t buf[2];
+    shm_buf_t buf[NUM_SHM_BUFS];
     int last_presented;
     int next_buf;
     int consec_skips;
@@ -363,7 +365,7 @@ static void xv_destroy_bufs(xv_ctx_t *xv)
         X.XvStopVideo(xv->dpy, xv->port, xv->win);
         X.XSync(xv->dpy, False);
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < NUM_SHM_BUFS; i++) {
         shm_buf_t *b = &xv->buf[i];
         if (b->attached && xv->dpy) {
             X.XShmDetach(xv->dpy, &b->shminfo);
@@ -517,7 +519,7 @@ static int alloc_one_shm_buf(xv_ctx_t *xv, shm_buf_t *b, int w, int h, int rmid_
 static int xv_alloc_bufs(xv_ctx_t *xv, int w, int h)
 {
     xv_destroy_bufs(xv);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < NUM_SHM_BUFS; i++) {
         int rc = alloc_one_shm_buf(xv, &xv->buf[i], w, h, 1);
         if (rc == -2) {
             /* Legacy Xorg servers may reject shmat-attach on already-RMID segment: fallback once */
@@ -883,11 +885,71 @@ static void paint_background(xv_ctx_t *xv, int dx, int dy, unsigned int dw, unsi
     xv->bg_dirty = 0;
 }
 
-/* Returns 1 if presented, 0 if skipped/unmapped, -21 on Xv/XError */
+static void drain_x_events(xv_ctx_t *xv);
+
+/* EMGD 1.18 Overlay2 supports ONLY ONE in-flight XvShmPutImage at a time (a 2nd overlapping put triggers
+ * kernel "Overlay2 Check failed" flood & screen flicker!). Wait boundedly until no other buffer is in-flight.
+ * Returns 0 if idle, 1 if still busy (caller should skip cleanly), -21 on fatal XError. */
+static int wait_overlay_idle(xv_ctx_t *xv, int skip_idx)
+{
+    if (xv->use_xsync_pacing) return 0;
+    drain_x_events(xv);
+    if (!xv->mapped || !xv->port_grabbed) return 1;
+    int busy = 0;
+    for (int i = 0; i < NUM_SHM_BUFS; i++) {
+        if (i != skip_idx && xv->buf[i].in_flight) { busy = 1; break; }
+    }
+    if (!busy) return 0;
+
+    int xfd = X.p_ConnectionNumber(xv->dpy);
+    uint64_t wait_ms = (!xv->saw_shm_completion) ? 200ULL : 35ULL;
+    uint64_t limit_ms = mono_ms() + wait_ms;
+    while (!g_quit && xv->mapped && xv->port_grabbed) {
+        drain_x_events(xv);
+        if (!xv->mapped || !xv->port_grabbed) return 1;
+        busy = 0;
+        for (int i = 0; i < NUM_SHM_BUFS; i++) {
+            if (i != skip_idx && xv->buf[i].in_flight) { busy = 1; break; }
+        }
+        if (!busy) return 0;
+        uint64_t now = mono_ms();
+        if (now >= limit_ms) break;
+        int rem = (int)(limit_ms - now);
+        if (rem > 35) rem = 35;
+        struct pollfd pfd = { xfd, POLLIN, 0 };
+        poll(&pfd, 1, rem);
+    }
+    if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
+        g_xerr = 0;
+        X.XSync(xv->dpy, False);
+        if (g_xerr) {
+            lg("ERROR: XSync probe failed (xerr=%d)", g_xerr);
+            return -21;
+        }
+        drain_x_events(xv);
+        if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
+            lg("Xv driver omits ShmCompletion -> switching to XSync pacing");
+            xv->use_xsync_pacing = 1;
+            for (int i = 0; i < NUM_SHM_BUFS; i++) xv->buf[i].in_flight = 0;
+            return 0;
+        }
+        busy = 0;
+        for (int i = 0; i < NUM_SHM_BUFS; i++) {
+            if (i != skip_idx && xv->buf[i].in_flight) { busy = 1; break; }
+        }
+        return busy ? 1 : 0;
+    }
+    return 1;
+}
+
+/* Returns 1 if presented, 0 if skipped/unmapped/busy, -21 on Xv/XError */
 static int xv_put_buf(xv_ctx_t *xv, int idx)
 {
-    if (!xv->mapped || !xv->win || !xv->port_grabbed || idx < 0 || idx > 1 || !xv->buf[idx].attached)
+    if (!xv->mapped || !xv->win || !xv->port_grabbed || idx < 0 || idx >= NUM_SHM_BUFS || !xv->buf[idx].attached)
         return 0;
+    int irc = wait_overlay_idle(xv, idx);
+    if (irc < 0) return irc;
+    if (irc > 0) return 0;
     int dx = 0, dy = 0;
     unsigned int dw = 1, dh = 1;
     calc_dst_rect(xv, &dx, &dy, &dw, &dh);
@@ -943,7 +1005,7 @@ static void drain_x_events(xv_ctx_t *xv)
         X.XNextEvent(xv->dpy, &ev);
         if (ev.type == xv->shm_ev_base + ShmCompletion) {
             const XShmCompletionEvent *se = (const XShmCompletionEvent *)&ev;
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < NUM_SHM_BUFS; i++) {
                 if (xv->buf[i].attached && xv->buf[i].in_flight &&
                     xv->buf[i].shminfo.shmseg == se->shmseg) {
                     xv->buf[i].in_flight = 0;
@@ -983,7 +1045,7 @@ static int check_shm_timeout(xv_ctx_t *xv)
 {
     if (!xv->mapped || !xv->port_grabbed || xv->use_xsync_pacing || !xv->saw_shm_completion) return 0;
     uint64_t now = mono_ms();
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < NUM_SHM_BUFS; i++) {
         if (xv->buf[i].in_flight && now - xv->buf[i].put_ms >= 2000) {
             /* Attempt one bounded XSync + drain recovery before declaring stall */
             g_xerr = 0;
@@ -997,21 +1059,21 @@ static int check_shm_timeout(xv_ctx_t *xv)
     return 0;
 }
 
-/* Returns 0/1 buffer index, -1 to skip frame, or -21 on fatal Xv/XError */
+/* Returns 0..NUM_SHM_BUFS-1 buffer index, -1 to skip frame, or -21 on fatal Xv/XError */
 static int acquire_free_buf(xv_ctx_t *xv)
 {
     drain_x_events(xv);
     if (!xv->mapped || !xv->port_grabbed) return -1;
     if (xv->use_xsync_pacing) {
-        int idx = xv->next_buf & 1;
-        xv->next_buf = idx ^ 1;
+        int idx = xv->next_buf % NUM_SHM_BUFS;
+        xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
         xv->buf[idx].in_flight = 0;
         return idx;
     }
-    for (int k = 0; k < 2; k++) {
-        int idx = (xv->next_buf + k) & 1;
+    for (int k = 0; k < NUM_SHM_BUFS; k++) {
+        int idx = (xv->next_buf + k) % NUM_SHM_BUFS;
         if (!xv->buf[idx].in_flight) {
-            xv->next_buf = idx ^ 1;
+            xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
             return idx;
         }
     }
@@ -1021,10 +1083,10 @@ static int acquire_free_buf(xv_ctx_t *xv)
     while (!g_quit && xv->mapped && xv->port_grabbed) {
         drain_x_events(xv);
         if (!xv->mapped || !xv->port_grabbed) return -1;
-        for (int k = 0; k < 2; k++) {
-            int idx = (xv->next_buf + k) & 1;
+        for (int k = 0; k < NUM_SHM_BUFS; k++) {
+            int idx = (xv->next_buf + k) % NUM_SHM_BUFS;
             if (!xv->buf[idx].in_flight) {
-                xv->next_buf = idx ^ 1;
+                xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
                 return idx;
             }
         }
@@ -1046,16 +1108,15 @@ static int acquire_free_buf(xv_ctx_t *xv)
         if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
             lg("Xv driver omits ShmCompletion -> switching to XSync pacing");
             xv->use_xsync_pacing = 1;
-            xv->buf[0].in_flight = 0;
-            xv->buf[1].in_flight = 0;
-            int idx = xv->next_buf & 1;
-            xv->next_buf = idx ^ 1;
+            for (int i = 0; i < NUM_SHM_BUFS; i++) xv->buf[i].in_flight = 0;
+            int idx = xv->next_buf % NUM_SHM_BUFS;
+            xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
             return idx;
         }
-        for (int k = 0; k < 2; k++) {
-            int idx = (xv->next_buf + k) & 1;
+        for (int k = 0; k < NUM_SHM_BUFS; k++) {
+            int idx = (xv->next_buf + k) % NUM_SHM_BUFS;
             if (!xv->buf[idx].in_flight) {
-                xv->next_buf = idx ^ 1;
+                xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
                 return idx;
             }
         }
@@ -1164,8 +1225,7 @@ int main(int argc, char **argv)
     xv.keep_aspect = keep_aspect;
     xv.win_name = win_name;
     xv.last_presented = -1;
-    xv.buf[0].shminfo.shmid = -1;
-    xv.buf[1].shminfo.shmid = -1;
+    for (int i = 0; i < NUM_SHM_BUFS; i++) xv.buf[i].shminfo.shmid = -1;
     xv.bg_dirty = 1;
 
     if (!bench_mode) {
@@ -1175,15 +1235,16 @@ int main(int argc, char **argv)
         crc32_init();
     }
 
-    /* Enforce Intel Atom E6xx (Bonnell) max ISA even if benchmarked on a newer CPU */
+    /* Enforce Intel Atom E6xx (Bonnell) max ISA (CMOV + MMX..SSSE3) even if benchmarked on a newer CPU */
     av_log_set_level(AV_LOG_FATAL);
     {
         int cf = av_get_cpu_flags();
-        av_force_cpu_flags(cf & (AV_CPU_FLAG_MMX | AV_CPU_FLAG_MMXEXT | AV_CPU_FLAG_SSE |
-                                 AV_CPU_FLAG_SSE2 | AV_CPU_FLAG_SSE3 | AV_CPU_FLAG_SSSE3 |
-                                 AV_CPU_FLAG_ATOM));
+        av_force_cpu_flags(cf & (AV_CPU_FLAG_CMOV | AV_CPU_FLAG_MMX | AV_CPU_FLAG_MMXEXT |
+                                 AV_CPU_FLAG_SSE | AV_CPU_FLAG_SSE2 | AV_CPU_FLAG_SSE3 |
+                                 AV_CPU_FLAG_SSSE3 | AV_CPU_FLAG_ATOM));
         if (!bench_mode)
-            lg("cpu flags clamped to 0x%x (Atom SSSE3 max; raw=0x%x)", av_get_cpu_flags(), cf);
+            lg("cpu flags clamped to 0x%x (Atom CMOV+SSSE3 max; raw=0x%x; bufs=%d)",
+               av_get_cpu_flags(), cf, NUM_SHM_BUFS);
     }
 
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
@@ -1257,24 +1318,28 @@ int main(int argc, char **argv)
             drain_x_events(&xv);
             if (g_quit) break;
             if (check_shm_timeout(&xv) != 0) { exit_code = 23; break; }
-            /* Retry deferred mapping even on a static screen so post-camera never stays black */
-            if (has_pending_frame && !xv.mapped) {
-                uint64_t now = mono_ms();
-                int wrc = xv_ensure_ready_and_mapped(&xv, pending_frame->width, pending_frame->height, now, 0);
-                if (wrc < 0) { exit_code = -wrc; break; }
-                if (wrc == 0 && xv.mapped) {
-                    int bidx = acquire_free_buf(&xv);
-                    if (bidx == -21) { exit_code = 21; break; }
-                    if (bidx >= 0) {
-                        copy_frame_to_xv(pending_frame, xv.buf[bidx].img, xv.fmt_id);
-                        int prc = xv_put_buf(&xv, bidx);
-                        if (prc < 0) { exit_code = -prc; break; }
-                        if (prc > 0) {
-                            xv.disp_frames++;
-                            win_disp_frames++;
-                            xv.consec_skips = 0;
-                            av_frame_unref(pending_frame);
-                            has_pending_frame = 0;
+            /* Retry deferred mapping OR flush a skipped static frame once Overlay2 becomes idle */
+            if (has_pending_frame) {
+                int any_busy = 0;
+                for (int i = 0; i < NUM_SHM_BUFS; i++) if (xv.buf[i].in_flight) { any_busy = 1; break; }
+                if (!xv.mapped || !any_busy) {
+                    uint64_t now = mono_ms();
+                    int wrc = xv_ensure_ready_and_mapped(&xv, pending_frame->width, pending_frame->height, now, 0);
+                    if (wrc < 0) { exit_code = -wrc; break; }
+                    if (wrc == 0 && xv.mapped) {
+                        int bidx = acquire_free_buf(&xv);
+                        if (bidx == -21) { exit_code = 21; break; }
+                        if (bidx >= 0) {
+                            copy_frame_to_xv(pending_frame, xv.buf[bidx].img, xv.fmt_id);
+                            int prc = xv_put_buf(&xv, bidx);
+                            if (prc < 0) { exit_code = -prc; break; }
+                            if (prc > 0) {
+                                xv.disp_frames++;
+                                win_disp_frames++;
+                                xv.consec_skips = 0;
+                                av_frame_unref(pending_frame);
+                                has_pending_frame = 0;
+                            }
                         }
                     }
                 }

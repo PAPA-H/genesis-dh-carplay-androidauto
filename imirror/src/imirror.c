@@ -722,7 +722,16 @@ static int usb_bulk_write_all(libusb_device_handle *h, uint8_t ep, const uint8_t
         int chunk = (int)((len - off > MAX_USB_BULK) ? MAX_USB_BULK : (len - off));
         int done = 0;
         int r = U.bulk_transfer(h, ep, (uint8_t *)(buf + off), chunk, &done, timeout_ms);
-        if (r != 0 || done <= 0) return (r != 0) ? r : -1;
+        if (r == -9 /* LIBUSB_ERROR_PIPE */) {
+            int cr = U.clear_halt(h, ep);
+            lg("bulk write ep=0x%02x STALL (-9) -> clear_halt rc=%d, retrying", ep, cr);
+            done = 0;
+            r = U.bulk_transfer(h, ep, (uint8_t *)(buf + off), chunk, &done, timeout_ms);
+        }
+        if (r != 0 || done <= 0) {
+            lg("bulk write error ep=0x%02x r=%d done=%d chunk=%d", ep, r, done, chunk);
+            return (r != 0) ? r : -1;
+        }
         off += (size_t)done;
     }
     if (len > 0 && (len % 512) == 0) {
@@ -737,19 +746,24 @@ typedef struct {
     int tcp_fd; /* >=0 for TCP loopback test mode */
     libusb_device_handle *uh;
     uint8_t ep_in, ep_out;
+    int last_err;
 } xport_t;
 
 static int xp_write(xport_t *x, const uint8_t *buf, size_t len)
 {
+    x->last_err = 0;
     if (x->tcp_fd >= 0) {
         return write_fd_timeout(x->tcp_fd, buf, len, 5000);
     }
-    return usb_bulk_write_all(x->uh, x->ep_out, buf, len, 3000);
+    int r = usb_bulk_write_all(x->uh, x->ep_out, buf, len, 3000);
+    if (r != 0) x->last_err = r;
+    return r;
 }
 
 /* Read up to MAX_USB_BULK bytes. Returns >0 bytes, 0 on timeout, <0 on fatal error */
 static int xp_read(xport_t *x, uint8_t *buf, size_t cap, unsigned timeout_ms)
 {
+    x->last_err = 0;
     if (cap > MAX_USB_BULK) cap = MAX_USB_BULK;
     if (x->tcp_fd >= 0) {
         struct pollfd pfd = { x->tcp_fd, POLLIN, 0 };
@@ -760,10 +774,21 @@ static int xp_read(xport_t *x, uint8_t *buf, size_t cap, unsigned timeout_ms)
         ssize_t r = read(x->tcp_fd, buf, cap);
         return (r <= 0) ? -1 : (int)r;
     }
-    int done = 0;
-    int r = U.bulk_transfer(x->uh, x->ep_in, buf, (int)cap, &done, timeout_ms);
-    if (r == 0) return done;
-    if (r == -7 /* LIBUSB_ERROR_TIMEOUT */) return done;
+    for (int tries = 0; tries < 3; tries++) {
+        int done = 0;
+        int r = U.bulk_transfer(x->uh, x->ep_in, buf, (int)cap, &done, timeout_ms);
+        if (r == 0) return done;
+        if (r == -7 /* LIBUSB_ERROR_TIMEOUT */) return done;
+        if (r == -9 /* LIBUSB_ERROR_PIPE / STALL */) {
+            int cr = U.clear_halt(x->uh, x->ep_in);
+            lg("bulk read ep=0x%02x STALL (-9) -> clear_halt rc=%d (try %d/3)", x->ep_in, cr, tries + 1);
+            if (cr == 0) { usleep(30000); continue; }
+        }
+        x->last_err = r;
+        lg("bulk read error ep=0x%02x r=%d done=%d", x->ep_in, r, done);
+        return -1;
+    }
+    x->last_err = -9;
     return -1;
 }
 
@@ -1817,6 +1842,8 @@ static int cmio_dispatch(cmio_t *c, const uint8_t *d, size_t n)
     uint32_t magic = rd_le32(d);
     uint8_t out[512];
     if (magic == M_PING) {
+        static int ping_logged = 0;
+        if (!ping_logged) { lg("CMIO PING received -> replying"); ping_logged = 1; }
         wr_le32(out, 16); wr_le32(out + 4, M_PING); wr_le64(out + 8, 0x0000000100000000ULL);
         return xp_write(c->xp, out, 16);
     }
@@ -1907,7 +1934,10 @@ static int run_cmio_loop(xport_t *qt_xp, int enforce_want_active)
 
     buf_t rx = { 0 };
     uint8_t tmp[MAX_USB_BULK];
-    uint64_t last_rx_ms = mono_ms();
+    uint64_t loop_start_ms = mono_ms();
+    uint64_t last_rx_ms = loop_start_ms;
+    int got_any_rx = 0;
+    int kicked_halt = 0;
     int rc = 0;
 
     while (running && !session_abort && (!enforce_want_active || want_active)) {
@@ -1918,22 +1948,48 @@ static int run_cmio_loop(xport_t *qt_xp, int enforce_want_active)
             if (xp_write(qt_xp, nbuf, nlen) != 0) { rc = -1; break; }
         }
         int r = xp_read(qt_xp, tmp, sizeof tmp, c.need_pending ? 20 : 300);
-        if (r < 0) { lg("CMIO transport read error"); rc = -1; break; }
+        if (r < 0) { lg("CMIO transport read error (err=%d got_rx=%d)", qt_xp->last_err, got_any_rx); rc = -1; break; }
         if (r == 0) {
-            if (c.wait_next_idr && c.wait_idr_since_ms > 0 && mono_ms() - c.wait_idr_since_ms > 3000) {
+            uint64_t now_r = mono_ms();
+            if (!got_any_rx && qt_xp->uh) {
+                uint64_t wait_el = now_r - loop_start_ms;
+                if (!kicked_halt && wait_el >= 4000) {
+                    kicked_halt = 1;
+                    int cchk = -1;
+                    int gr = U.get_configuration(qt_xp->uh, &cchk);
+                    int c1 = U.control_transfer(qt_xp->uh, 0x02, 0x01, 0, qt_xp->ep_in, NULL, 0, 1000);
+                    int c2 = U.control_transfer(qt_xp->uh, 0x02, 0x01, 0, qt_xp->ep_out, NULL, 0, 1000);
+                    lg("CMIO waiting for PING (4s): active_cfg=%d(rc=%d) clear_feat_in=%d out=%d",
+                       cchk, gr, c1, c2);
+                    if (gr != 0 || (cchk > 0 && cchk != 5)) { rc = -1; break; }
+                } else if (wait_el >= 12000) {
+                    int cchk = -1;
+                    int gr = U.get_configuration(qt_xp->uh, &cchk);
+                    lg("CMIO no PING after 12s (active_cfg=%d rc=%d) -> retrying session cleanly", cchk, gr);
+                    rc = -1;
+                    break;
+                }
+            }
+            if (c.wait_next_idr && c.wait_idr_since_ms > 0 && now_r - c.wait_idr_since_ms > 3000) {
                 lg("idle wait_next_idr >3s -> requesting clean CMIO reconnect for fresh IDR");
                 rc = -1;
                 break;
             }
             /* Static/locked iPhone sends 0 packets when HPA1 is omitted; probe USB liveness instead of killing! */
-            if (mono_ms() - last_rx_ms > 5000) {
-                last_rx_ms = mono_ms();
+            if (now_r - last_rx_ms > 5000) {
+                last_rx_ms = now_r;
                 if (qt_xp->uh) {
                     int cchk = -1;
                     if (U.get_configuration(qt_xp->uh, &cchk) != 0) { lg("USB device gone"); rc = -1; break; }
                 }
             }
             continue;
+        }
+        if (!got_any_rx) {
+            got_any_rx = 1;
+            lg("CMIO first RX: %d bytes (hdr=%02x %02x %02x %02x %02x %02x %02x %02x)",
+               r, r > 0 ? tmp[0] : 0, r > 1 ? tmp[1] : 0, r > 2 ? tmp[2] : 0, r > 3 ? tmp[3] : 0,
+               r > 4 ? tmp[4] : 0, r > 5 ? tmp[5] : 0, r > 6 ? tmp[6] : 0, r > 7 ? tmp[7] : 0);
         }
         last_rx_ms = mono_ms();
         if (b_put(&rx, tmp, (size_t)r) != 0) { rc = -1; break; }
@@ -2170,7 +2226,7 @@ static int run_usb_session(void)
         if (pair_cfg != orig_cfg) cfg_changed = 1;
         claimed_mux = pair_if;
         U.clear_halt(h, min_ep); U.clear_halt(h, mout_ep);
-        xport_t mxp = { -1, h, min_ep, mout_ep };
+        xport_t mxp = { -1, h, min_ep, mout_ep, 0 };
         int prc = ensure_iphone_paired(&mxp, target_udid);
         U.release_interface(h, claimed_mux); claimed_mux = -1;
         if (prc != 0 || !want_active || session_abort || !running) {
@@ -2207,13 +2263,28 @@ static int run_usb_session(void)
         }
     }
 
-    /* Step 3: Select Valeria config, claim FF:2A (+ FF:FE if present), stream CMIO */
+    /* Step 3: Select Valeria config, run post-0x52 usbmux/StartSession on cfg=5 (wakes iOS lockdownd/Valeria
+     * after USB re-enumeration!), claim FF:2A, clear endpoint halts, and stream CMIO */
     if (switch_usb_config(h, qt_cfg.cfg_val, det_ifs, &ndet, 16) != 0) {
         set_status("ERROR USB_BUSY");
         pthread_mutex_lock(&ctrl_lock); want_active = 0; pthread_mutex_unlock(&ctrl_lock);
         goto teardown;
     }
     if (qt_cfg.cfg_val != orig_cfg) cfg_changed = 1;
+    if (switched_mode && qt_cfg.mux_iface >= 0) {
+        /* After 0x52 re-enumeration, iOS expects a fresh usbmux v2 + StartSession on the new cfg=5 bus instance */
+        if (claim_if_safe(h, qt_cfg.mux_iface, det_ifs, &ndet, 16) == 0) {
+            claimed_mux = qt_cfg.mux_iface;
+            U.clear_halt(h, qt_cfg.mux_in);
+            U.clear_halt(h, qt_cfg.mux_out);
+            xport_t mxp2 = { -1, h, qt_cfg.mux_in, qt_cfg.mux_out, 0 };
+            int prc2 = ensure_iphone_paired(&mxp2, target_udid);
+            lg("post-0x52 StartSession on cfg=%d if=%d -> rc=%d", qt_cfg.cfg_val, qt_cfg.mux_iface, prc2);
+            /* Keep mux_iface claimed during Valeria streaming so OEM usbfs/iPod cannot fight for cfg2 */
+        }
+    } else if (qt_cfg.mux_iface >= 0 && claim_if_safe(h, qt_cfg.mux_iface, det_ifs, &ndet, 16) == 0) {
+        claimed_mux = qt_cfg.mux_iface;
+    }
     if (claim_if_safe(h, qt_cfg.qt_iface, det_ifs, &ndet, 16) != 0) {
         lg("cannot claim Valeria interface %d", qt_cfg.qt_iface);
         set_status("ERROR USB_BUSY");
@@ -2221,15 +2292,16 @@ static int run_usb_session(void)
         goto teardown;
     }
     claimed_qt = qt_cfg.qt_iface;
-    if (qt_cfg.mux_iface >= 0 && claim_if_safe(h, qt_cfg.mux_iface, det_ifs, &ndet, 16) == 0) {
-        claimed_mux = qt_cfg.mux_iface;
+    {
+        int ch_in = U.clear_halt(h, qt_cfg.qt_in);
+        int ch_out = U.clear_halt(h, qt_cfg.qt_out);
+        /* Match QVH ClearFeature(ENDPOINT_HALT) on both Valeria bulk endpoints */
+        int cf_in = U.control_transfer(h, 0x02, 0x01, 0, qt_cfg.qt_in, NULL, 0, 1000);
+        int cf_out = U.control_transfer(h, 0x02, 0x01, 0, qt_cfg.qt_out, NULL, 0, 1000);
+        lg("Valeria streaming started on cfg=%d if=%d ep_in=0x%02x ep_out=0x%02x (ch=%d/%d cf=%d/%d)",
+           qt_cfg.cfg_val, qt_cfg.qt_iface, qt_cfg.qt_in, qt_cfg.qt_out, ch_in, ch_out, cf_in, cf_out);
     }
-    U.clear_halt(h, qt_cfg.qt_in);
-    U.clear_halt(h, qt_cfg.qt_out);
-
-    lg("Valeria streaming started on cfg=%d if=%d ep_in=0x%02x ep_out=0x%02x",
-       qt_cfg.cfg_val, qt_cfg.qt_iface, qt_cfg.qt_in, qt_cfg.qt_out);
-    xport_t qxp = { -1, h, qt_cfg.qt_in, qt_cfg.qt_out };
+    xport_t qxp = { -1, h, qt_cfg.qt_in, qt_cfg.qt_out, 0 };
     rc = run_cmio_loop(&qxp, 1);
 
 teardown:
@@ -2237,8 +2309,8 @@ teardown:
         if (claimed_mux >= 0) { U.release_interface(h, claimed_mux); claimed_mux = -1; }
         if (claimed_qt >= 0) { U.release_interface(h, claimed_qt); claimed_qt = -1; }
     }
-    /* Bounded mode-0 rollback on cancel/timeout/exit whenever we triggered 0x52 */
-    if (switched_mode || (h && (!want_active || !running))) {
+    /* Bounded mode-0 rollback ONLY when stopping/exiting (NEVER kill Valeria during a transient retry!) */
+    if (!want_active || !running || session_abort) {
         if (!h && switched_mode && target_udid[0]) {
             uint64_t rb_end = mono_ms() + 1500;
             while (!h && mono_ms() < rb_end) {
@@ -2247,13 +2319,17 @@ teardown:
             }
         }
         if (h) {
-            send_apple_mode_switch(h, 0);
+            if (switched_mode || qt_cfg.qt_iface >= 0) {
+                send_apple_mode_switch(h, 0);
+            } else {
+                if (cfg_changed && orig_cfg > 0) U.set_configuration(h, orig_cfg);
+                reattach_ifaces(h, det_ifs, ndet);
+            }
             U.close(h);
             h = NULL;
         }
     } else if (h) {
-        if (cfg_changed && orig_cfg > 0) U.set_configuration(h, orig_cfg);
-        reattach_ifaces(h, det_ifs, ndet);
+        /* Mid-session retry: keep Valeria cfg=5 alive so retry reconnects cleanly without killing Valeria! */
         U.close(h);
         h = NULL;
     }
@@ -2332,7 +2408,7 @@ int main(int argc, char **argv)
         if (tcp_mux) {
             int mfd = tcp_connect_host(tcp_mux);
             if (mfd < 0) { lg("TCP mux connect failed"); return 1; }
-            xport_t mxp = { mfd, NULL, 0, 0 };
+            xport_t mxp = { mfd, NULL, 0, 0, 0 };
             int prc = ensure_iphone_paired(&mxp, "00008120-TESTUDID0001");
             close(mfd);
             if (prc != 0) { lg("test pairing FAILED"); return 1; }
@@ -2341,7 +2417,7 @@ int main(int argc, char **argv)
         if (tcp_qt) {
             int qfd = tcp_connect_host(tcp_qt);
             if (qfd < 0) { lg("TCP qt connect failed"); return 1; }
-            xport_t qxp = { qfd, NULL, 0, 0 };
+            xport_t qxp = { qfd, NULL, 0, 0, 0 };
             int rc = run_cmio_loop(&qxp, 0);
             close(qfd);
             /* Let video sink drain remaining queued AU in test mode */

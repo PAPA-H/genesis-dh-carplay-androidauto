@@ -701,10 +701,10 @@ static void mix_prewarm(void)
 static int disp_w = 1280, disp_h = 720, dpi = 140;
 static volatile int running = 1;
 
-/* ---------- AA-first persistent voice/system PCM streamer + software gain (v7.4) ----------
- * Holds plughw:0,0 open continuously for the duration of an AA session so stock AppNavi can
- * NEVER steal the single playback substream mid-drive (0 EBUSY fork storms, 0 cutoffs, 0 DMA
- * repeat loops). Outputs zero-silence while idle (100% silent because Micom 0x70 mix is OFF).
+/* ---------- AA-first on-demand voice/system PCM streamer + software gain (v7.5-beta2) ----------
+ * Opens plughw:0,0 on demand when AA speaks (with 4s ring buffer + 220ms lead cushion so 0ms is
+ * ever clipped) and releases plughw:0,0 after 2.0s of silence so OEM AppNavi / GSTAudioRouter
+ * never hit permanent EBUSY or mute Line-Out Playback Switch!
  * Independent AA Navi volume (0..30) scales PCM 0%..200% in real time without touching amp vol. */
 #define VOICE_RING_SZ (131072)  /* ~4.0s @ 16kHz mono S16LE */
 static pthread_mutex_t voice_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -814,6 +814,7 @@ static void *voice_thread(void *arg)
     uint8_t chunk[640];
     int fail_logged = 0;
     uint64_t stall_since = 0;
+    uint64_t idle_since = 0;
     while (running) {
         const char *vcmd = audio_cmd[CH_SPEECH] ? audio_cmd[CH_SPEECH] : audio_cmd[CH_SYSTEM];
         if (!voice_session_live || !vcmd) {
@@ -823,8 +824,35 @@ static void *voice_thread(void *arg)
             }
             fail_logged = 0;
             stall_since = 0;
+            idle_since = 0;
             usleep(100000);
             continue;
+        }
+        pthread_mutex_lock(&voice_lock);
+        int active = (voice_len > 0 || voice_speaking_mask != 0 || voice_stop_mask != 0);
+        pthread_mutex_unlock(&voice_lock);
+        if (!active) {
+            if (voice_fd < 0) {
+                fail_logged = 0;
+                stall_since = 0;
+                idle_since = 0;
+                usleep(20000);
+                continue;
+            }
+            uint64_t now_i = mono_ms();
+            if (idle_since == 0) {
+                idle_since = now_i;
+            } else if (now_i - idle_since >= 2000ULL) {
+                voice_close_sink();
+                lg("voice streamer idle 2s -> released plughw:0,0 for OEM");
+                fail_logged = 0;
+                stall_since = 0;
+                idle_since = 0;
+                usleep(20000);
+                continue;
+            }
+        } else {
+            idle_since = 0;
         }
         if (voice_fd < 0) {
             int fd = -1;
@@ -836,7 +864,8 @@ static void *voice_thread(void *arg)
                 voice_pid = (pid_t)pid;
                 fail_logged = 0;
                 stall_since = 0;
-                lg("voice streamer persistent open: %s (pid=%d)", vcmd, pid);
+                idle_since = 0;
+                lg("voice streamer opened on demand: %s (pid=%d)", vcmd, pid);
             } else {
                 if (!fail_logged) { lg("voice streamer spawn failed, retrying every 500ms"); fail_logged = 1; }
                 voice_reconcile_mix_off();
@@ -1011,7 +1040,7 @@ static void send_video_focus(int on, int unrequested);
 /* ---------- Async bounded video writer thread (v7.5-beta: HD 720p default + hidden force-480p) ----------
  * Keeps blocking decoder pipe writes completely off the USB/TLS RX thread so IDR stalls
  * NEVER freeze audio, HUD, touch, or control pings. Never auto-downgrades HD -> 480p! */
-#define VWR_SLOTS 6
+#define VWR_SLOTS 12
 typedef struct { uint8_t *buf; size_t len; int is_frame; int is_idr; unsigned gen; } vwr_item_t;
 static pthread_mutex_t vwr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vwr_not_empty;
@@ -1028,6 +1057,8 @@ static volatile int v_stats_reset = 1;
 static unsigned long v_wr_sum_ms, v_wr_max_ms, v_wr_cnt, v_drops;
 static int v_wait_next_idr = 0;
 static uint64_t v_wait_idr_ms = 0;
+static uint64_t v_last_idr_pulse_ms = 0;
+static uint64_t v_last_ovf_log_ms = 0;
 static int v_idr_pulsed_once = 0;
 static uint8_t v_sps_nal[2048];
 static size_t v_sps_nlen = 0;
@@ -1198,17 +1229,23 @@ static int vwr_enqueue(const uint8_t *d, size_t dn, int add_aud)
             return 0;
         }
         v_drops++;
-        uint64_t pulse_delay = v_idr_pulsed_once ? 2500ULL : 500ULL;
-        if (v_idr_urgent) {
+        /* Never hammer Samsung/AA VideoFocus(0->1) at 500ms on momentary queue pressure (causes av ch3 restart storm!):
+         * - Urgent (actual sink restart): pulse once with >=2.5s cooldown.
+         * - Congestion wait_next_idr: wait >=4.0s for phone's natural IDR, then rate-limit pulses to >=6.0s. */
+        uint64_t pulse_delay = v_idr_pulsed_once ? 6000ULL : 4000ULL;
+        int cool_ok = (v_last_idr_pulse_ms == 0 || now - v_last_idr_pulse_ms >= 2500ULL);
+        if (v_idr_urgent && cool_ok) {
             v_idr_urgent = 0;
             v_idr_pulsed_once = 1;
             v_wait_idr_ms = now;
+            v_last_idr_pulse_ms = now;
             need_idr_pulse = 1;
         } else if (v_wait_idr_ms == 0) {
             v_wait_idr_ms = now;
-        } else if (now - v_wait_idr_ms >= pulse_delay) {
+        } else if (now - v_wait_idr_ms >= pulse_delay && cool_ok) {
             v_idr_pulsed_once = 1;
             v_wait_idr_ms = now;
+            v_last_idr_pulse_ms = now;
             need_idr_pulse = 1;
         }
         pthread_mutex_unlock(&vwr_lock);
@@ -1259,12 +1296,15 @@ static int vwr_enqueue(const uint8_t *d, size_t dn, int add_aud)
             pthread_mutex_unlock(&vwr_lock);
             return 0;
         } else {
+            int log_ovf = (v_last_ovf_log_ms == 0 || now - v_last_ovf_log_ms >= 5000ULL);
+            if (log_ovf) v_last_ovf_log_ms = now;
             v_wait_next_idr = 1;
             v_wait_idr_ms = now;
             v_idr_pulsed_once = 0;
             v_need_sps_replay = 1;
             v_drops++;
             pthread_mutex_unlock(&vwr_lock);
+            if (log_ovf) lg("video queue full (%d slots) -> waiting cleanly for next IDR", VWR_SLOTS);
             return 0;
         }
     }
@@ -2585,6 +2625,8 @@ int main(int argc, char **argv)
         v_need_sps_replay = 0;
         v_idr_pulsed_once = 0;
         v_idr_urgent = 0;
+        v_last_idr_pulse_ms = 0;
+        v_last_ovf_log_ms = 0;
         native_fail_cnt = 0;
         pthread_mutex_unlock(&vwr_lock);
         voice_session_live = 1;

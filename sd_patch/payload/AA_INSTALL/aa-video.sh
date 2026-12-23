@@ -32,8 +32,10 @@ if [ -r /tmp/aa-active-res ]; then
   case "$R" in 480*) ACT_RES=480p ;; *) ACT_RES=720p ;; esac
 fi
 
-# 1. Try VA-API HW decode on 720p HD unless disabled or already failed this boot
+# 1. Legacy GStreamer VA-API is opt-in ONLY (/rw_data/aahu/enable-vaapi): real-car EMGD 1.18
+#    libva 0.32.0 vaapidecode crashes with SIGSEGV (rc=137), so default straight to native dh-h264dec!
 if [ "$ACT_RES" = "720p" ] \
+   && [ -e /rw_data/aahu/enable-vaapi ] \
    && [ -f /tmp/aa-has-vaapi ] \
    && [ ! -f /tmp/aa-hwdec-failed ] \
    && [ ! -e /rw_data/aahu/disable-hwdec ] \

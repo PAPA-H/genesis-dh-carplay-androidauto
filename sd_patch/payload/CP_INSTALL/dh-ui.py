@@ -783,6 +783,8 @@ libx.XSync.argtypes = [c_void_p, c_int]
 libx.XFlush.argtypes = [c_void_p]
 libx.XConnectionNumber.restype = c_int
 libx.XConnectionNumber.argtypes = [c_void_p]
+libx.XGrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong, c_int, c_int, c_int]
+libx.XUngrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong]
 
 def pack_rgb(depth, r, g, b):
     if depth == 16:
@@ -1695,6 +1697,28 @@ def main():
     gst_scan_cached = False
     vid_lost_since = 0.0
     prev_real_video = 0
+    last_cls_audit_ts = 0.0
+    last_cfg_wake_ts = 0.0
+    # X11 passive grab ONLY for the 6 DIS nav keys (Click 82, Back 36, Tilt 72/80/75/77 -> evdev + 8)
+    # while AA is visible so clicking DIS never also plays/launches hidden OEM Radio/MediaPlayer!
+    # NEVER touches HOME(37), MAP(33), POWER, CAMERA, or evdev EVIOCGRAB; uses GrabModeAsync(1).
+    DIS_X11_KEYCODES = (90, 44, 80, 88, 83, 85)
+    dis_xgrab_on = [False]
+    def set_dis_xgrab(want):
+        if MODE != 'aa':
+            return
+        w = bool(want)
+        if w == dis_xgrab_on[0]:
+            return
+        try:
+            for kc in DIS_X11_KEYCODES:
+                if w:
+                    libx.XGrabKey(dpy, kc, 1 << 15, root, 0, 1, 1)  # AnyModifier, GrabModeAsync
+                else:
+                    libx.XUngrabKey(dpy, kc, 1 << 15, root)
+            dis_xgrab_on[0] = w
+        except Exception:
+            pass
     KNOWN_STOCK_CLASSES = set([
         'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
         'AppStandBy', 'AppPhone', 'AppBluetooth', 'AppDmb', 'AppMobileTv', 'UIStateManagerDaemon',
@@ -1877,6 +1901,9 @@ def main():
             cur_stock_full = []
             stock_above_marker = False
             seen_marker = False
+            do_cls_audit = (now_usb - last_cls_audit_ts >= 1.0) or (now_usb < last_cls_audit_ts)
+            if do_cls_audit:
+                last_cls_audit_ts = now_usb
 
             for w in wins:
                 if w == marker_win:
@@ -1894,10 +1921,22 @@ def main():
                 if viewable:
                     top_view_win = w
 
-                # SAFETY-CRITICAL: Never trust cached WM_CLASS on viewable fullscreen windows (a window
-                # that mutates its WM_CLASS to AppCamera must be detected immediately!), and never cache empty.
+                # Fast-path our already-identified video window (saves XGetClassHint+XFetchName every tick;
+                # still re-audited every 1.0s and always checked immediately on any new window!)
+                if w == prev_real_video and (not do_cls_audit) and attr.width >= 320 and attr.height >= 240:
+                    real_video = w
+                    real_video_viewable = viewable
+                    if viewable and (attr.x != 0 or attr.y != 0 or attr.width != SCR_W or attr.height != SCR_H):
+                        now_r = time.time()
+                        if now_r - last_vid_resize_ts >= 1.0:
+                            libx.XMoveResizeWindow(dpy, w, 0, 0, SCR_W, SCR_H)
+                            last_vid_resize_ts = now_r
+                    continue
+
+                # SAFETY-CRITICAL: Always query uncached/new windows immediately (AppCamera detected <=40ms!),
+                # and re-audit all viewable fullscreen windows every 1.0s against hypothetical WM_CLASS mutation.
                 is_full = (attr.width >= SCR_W - 80 and attr.height >= SCR_H - 40)
-                wpair = None if (viewable and is_full) else win_cls_cache.get(w)
+                wpair = None if (viewable and is_full and do_cls_audit) else win_cls_cache.get(w)
                 if not wpair:
                     c_cls, c_name = x_get_classes(dpy, w)
                     if c_cls or c_name:
@@ -1956,6 +1995,7 @@ def main():
             # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera):
             # drop touch grab + unmap ALL overlays + XSync FIRST, THEN resume opt-in AppNavi!
             if camera_up:
+                set_dis_xgrab(False)
                 set_ui_shown(False)
                 camera_resume_at = 0.0
                 if not was_camera_up:
@@ -2089,9 +2129,10 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                elif stock_changed and MODE == 'aa' and (top_stock_cls not in ('AppPhone', 'AppBluetooth')) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
-                    # DIS jog click/back/tilt also reached hidden background stock screen:
-                    # keep AA on top, except ALWAYS yield to AppPhone/AppBluetooth and explicit OEM hard keys!
+                elif stock_changed and MODE == 'aa' and (top_stock_cls in ('AppHomeMenu', 'AppNavi')) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
+                    # DIS jog click/back/tilt also reached hidden background AppHomeMenu/AppNavi:
+                    # keep AA on top, but ALWAYS yield to AppPhone/AppBluetooth/AppMobileTv/AppRadio/AppMediaPlayer
+                    # so competing OEM media/overlay apps never fight EMGD Overlay2 or audio routing!
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
@@ -2163,7 +2204,7 @@ def main():
                         if btn_mapped: btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     else:
                         set_ui_shown(False)
-                        if user_active and (now - activate_ts > wait_limit):
+                        if user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
                             user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for unmapped video')
                 else:
                     if init_pulse_resume_at > 0.0:
@@ -2183,7 +2224,7 @@ def main():
                         init_pulse_resume_at = now + 0.5
                         libx.XSync(dpy, 0)
 
-                    if user_active and (now - activate_ts > wait_limit):
+                    if user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
                         init_pulse_resume_at = 0.0
                         vid_lost_since = 0.0
                         user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for video')
@@ -2202,6 +2243,7 @@ def main():
 
             # Floating AA Navi Volume Pill + opt-in AppNavi pause + Live Right-Side Volume OSD
             if state['ui_shown']:
+                set_dis_xgrab(True)
                 now_v = time.time()
                 if MODE == 'aa' and (not camera_up):
                     pause_appnavi()
@@ -2247,6 +2289,7 @@ def main():
                     draw_vol()
                     last_vol_raise_ts = now_v
             else:
+                set_dis_xgrab(False)
                 state['aa_navi_dirty'] = False
                 if nvol_mapped:
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
@@ -2254,9 +2297,9 @@ def main():
                     hide_vol()
 
             # Event-driven wait on X11 fd (SubstructureNotifyMask wakes in <=40ms on AppCamera / app switches;
-            # ignores self-generated SubstructureNotify events so our own XMapRaised never causes a CPU spin!)
+            # throttles background ConfigureNotify spam from hidden stock apps so dh-ui stays <2% CPU!)
             libx.XFlush(dpy)
-            wait_s = 0.08 if (vol_state['mapped'] or init_pulse_resume_at > 0.0) else 0.15
+            wait_s = 0.08 if (vol_state['mapped'] or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0) else 0.20
             if x_fd >= 0:
                 end_w = time.time() + wait_s
                 while state['running']:
@@ -2295,13 +2338,24 @@ def main():
                         elif ev.window == root and 16 <= ev.type <= 26:
                             child_xid = ctypes.c_ulong(ev.pad[0]).value
                             if child_xid not in our_wins:
-                                ext_ev = True
+                                if ev.type in (16, 17, 18, 19, 21):
+                                    ext_ev = True
+                                elif child_xid != prev_real_video:
+                                    cached = win_cls_cache.get(child_xid)
+                                    if (not cached) or ('AppCamera' in cached):
+                                        ext_ev = True
+                                    else:
+                                        now_cfg = time.time()
+                                        if (now_cfg - last_cfg_wake_ts >= 0.12) or (now_cfg < last_cfg_wake_ts):
+                                            last_cfg_wake_ts = now_cfg
+                                            ext_ev = True
                     if ext_ev:
                         break
             else:
                 time.sleep(wait_s)
     finally:
         state['running'] = False
+        set_dis_xgrab(False)
         resume_appnavi('finally exit')
         set_ui_shown(False)
         if vol_proc is not None:

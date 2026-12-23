@@ -12,9 +12,5 @@ for fd in /proc/$$/fd/*; do
   [ "$f" -gt 2 ] && [ "$f" -lt 10 ] && eval "exec $f>&-" 2>/dev/null
 done
 DEV=${AAHU_VOICE_DEV:-plughw:0,0}
-
-ERR=/tmp/aa-voice-err.log
-if [ -f "$ERR" ] && [ "$(wc -c < "$ERR" 2>/dev/null)" -gt 16384 ]; then
-  tail -n 20 "$ERR" > "$ERR.tmp" 2>/dev/null && mv -f "$ERR.tmp" "$ERR" 2>/dev/null
-fi
-exec aplay -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 --buffer-time=320000 --period-time=40000 - 2>>"$ERR"
+# Redirect LGE libasound "Calling My Poll" debug spam to /dev/null (0 tmpfs I/O overhead; aahu monitors pipe errors)
+exec aplay -q -D "$DEV" -t raw -f S16_LE -r 16000 -c 1 --buffer-time=320000 --period-time=40000 - 2>/dev/null

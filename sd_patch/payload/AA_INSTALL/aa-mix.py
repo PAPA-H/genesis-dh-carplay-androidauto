@@ -95,6 +95,8 @@ mix_on = False
 deferred_off = False
 stock_mix_on = False
 stock_mix_ts = 0.0
+reassert_used = False
+last_reassert_ts = 0.0
 in_buf = ''
 mon_buf = ''
 cur_sender = ''
@@ -104,19 +106,28 @@ def stock_active():
     return stock_mix_on and ((time.time() - stock_mix_ts) < 30.0)
 
 def flush_mon_msg():
-    global stock_mix_on, stock_mix_ts, deferred_off
+    global stock_mix_on, stock_mix_ts, deferred_off, reassert_used, last_reassert_ts
     if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] in (NAVI_MIX, 0):
         if cur_sender and cur_sender != my_unique:
-            on_val = (cur_ints[1] == NAVI_MIX) and (cur_ints[2] != 0)
+            ch_val = cur_ints[1]
+            on_val = (ch_val == NAVI_MIX) and (cur_ints[2] != 0)
             stock_mix_on = on_val
             stock_mix_ts = time.time() if on_val else 0.0
-            log('peer %s 0x%02x mix -> %s (aa_mix=%d)' % (cur_sender, cur_ints[1], 'on' if on_val else 'off', 1 if mix_on else 0))
-            if (not on_val) and mix_on and call is not None:
-                try:
-                    call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(1))
-                    log('re-asserted AA 0x70 mix on after peer closed')
-                except Exception:
-                    pass
+            log('peer %s 0x%02x mix -> %s (aa_mix=%d)' % (cur_sender, ch_val, 'on' if on_val else 'off', 1 if mix_on else 0))
+            # NEVER fight global close-all (0x00) or ping-pong against UIStateManagerDaemon!
+            # Allow at most ONE bounded re-assert per AA utterance (>=3.0s cooldown).
+            if (not on_val) and ch_val == NAVI_MIX and mix_on and call is not None:
+                now_r = time.time()
+                if (not reassert_used) and ((now_r - last_reassert_ts >= 3.0) or (now_r < last_reassert_ts)):
+                    reassert_used = True
+                    last_reassert_ts = now_r
+                    try:
+                        call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(1))
+                        log('re-asserted AA 0x70 mix on once after peer closed')
+                    except Exception:
+                        pass
+                else:
+                    log('yielding 0x70 mix off to peer (anti-pingpong guard)')
             elif (not on_val) and deferred_off and (not mix_on):
                 deferred_off = False
 
@@ -188,6 +199,8 @@ try:
                 try:
                     call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
                     mix_on = bool(on)
+                    if mix_on:
+                        reassert_used = False
                     deferred_off = False
                     log('navigation mix %s sent' % p[0])
                 except Exception:
