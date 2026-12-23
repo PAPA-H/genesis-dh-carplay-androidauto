@@ -420,7 +420,7 @@ if [ "$FAIL" = 0 ]; then
   VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.6")
   log "done"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.6 NativeDec + AdaptiveFPS + CarPlay + iMirror)"
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.7 NativeDec + AdaptiveFPS + CarPlay + iMirror)"
   exit 0
 else
   log "one or more bundles FAILED"

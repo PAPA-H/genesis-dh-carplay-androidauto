@@ -87,8 +87,8 @@ if [ "${DHCP_MIC-default}" != "off" ] && [ -n "${DHCP_MIC-default}" ]; then
     MIC_CMD="$DHCP_MIC"
   fi
   MIC_OPT="-M"
-  # CarPlay-only boots: run AA's one-time 8-path capture probe in the background ONLY when using cp-mic.sh + os mic
-  if [ "${DHCP_MIC_OWNER:-os}" = "os" ] && [ "${DHCP_MIC-default}" = "default" ] \
+  # CarPlay-only boots: run AA's one-time 8-path capture probe in the background ONLY in USB audio mode + os mic
+  if [ "${DHCP_BT_AUDIO:-0}" != 1 ] && [ "${DHCP_MIC_OWNER:-os}" = "os" ] && [ "${DHCP_MIC-default}" = "default" ] \
      && [ -x /rw_data/aahu/aa-mic.sh ] && [ ! -e /tmp/aa-mic-probed ] && [ -z "${DHCP_MIC_DEV:-}" ] \
      && [ ! -s /rw_data/dhcp/mic-dev ] && [ ! -s /rw_data/aahu/mic-dev ]; then
     ( /rw_data/aahu/aa-mic.sh --probe-boot </dev/null >/dev/null 2>&1 & )
@@ -101,10 +101,14 @@ MIX_OPT=""
 MIX_CMD=""
 if [ "${DHCP_BT_AUDIO:-0}" = 1 ]; then
   BT_OPT="-B"
-elif [ -x /rw_data/aahu/aa-mix.py ] && [ -x /usr/bin/python ] \
-     && [ ! -e /rw_data/dhcp/disable-mix ] && [ ! -e /navi/CP_INSTALL/disable-mix ]; then
-  MIX_OPT="-X"
-  MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
+elif [ -x /usr/bin/python ] && [ ! -e /rw_data/dhcp/disable-mix ] && [ ! -e /navi/CP_INSTALL/disable-mix ]; then
+  if [ -x "$D/aa-mix.py" ]; then
+    MIX_OPT="-X"
+    MIX_CMD="/usr/bin/python $D/aa-mix.py"
+  elif [ -x /rw_data/aahu/aa-mix.py ]; then
+    MIX_OPT="-X"
+    MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
+  fi
 fi
 
 APP=${DHCP_APP-DHSwitchHostCP}

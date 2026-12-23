@@ -50,8 +50,8 @@ SD카드 루트의 AppUpgrade 파일을 /tmp/AppUpgrade 로 복사해 root 권�
 쓰는 법
 - 동글을 콘솔 USB에 꽂아요 → 처음엔 iPhone 설정 > 일반 > CarPlay 에서 동글을 페어링해요.
 - 홈의 「미디어」를 누르면 CarPlay 화면이 떠요. 다른 순정 앱을 누르면 CarPlay 는 비켜요.
-- 소리: 기본은 동글을 거쳐 순정 스피커로 나와요.
-  차 블루투스로 듣고 싶으면 dhcp.conf 에서 DHCP_AUDIO="cat > /dev/null" 로 꺼요.
+- 소리: 기본은 USB 오버레이(0x70 믹스)로 AUX/FM 라디오와 동시 출력되며, 볼륨은 화면 우측 상단 [ - | CP | + ]로 조절해요.
+  차량 순정 블루투스로 직결해 물리 볼륨 노브·핸들 버튼으로 조절하려면 아이폰을 차 블루투스에 연결하고 오디오 소스를 BT로 둔 뒤 dhcp.conf 에 DHCP_BT_AUDIO=1 을 설정해요.
 
 설정 바꾸기
 - /rw_data/dhcp/dhcp.conf.example 를 dhcp.conf 로 복사해서 고쳐요

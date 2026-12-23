@@ -15,7 +15,9 @@
 # 마이크 장치는 기본 자동 선택(cp-mic.sh): mic-dev 파일 -> AA 부팅 프로브(/tmp/aa-mic-best-dev) -> plughw:1,0. 꼭 필요할 때만 지정
 #DHCP_MIC_DEV=plughw:1,0
 #DHCP_MIC=off
-# 소리를 동글 대신 차 블루투스로 보내려면 1 (CarLinkit 에 audioTransferOn=22 전송)
+# 오디오 모드:
+# - 기본(0, USB 오버레이): AUX/FM 라디오와 CarPlay 동시 출력(0x70 믹스), 볼륨은 화면 우측 상단 [ - | CP | + ]로 조절
+# - 블루투스 직결(1): 아이폰이 차량 순정 블루투스에 연결되고 오디오 소스를 BT로 둔 경우 차량 물리 볼륨 노브·핸들 버튼·순정 HFP 마이크 사용(로컬 출력 완전 차단으로 메아리 없음, 단 AUX 동시 출력 불가)
 #DHCP_BT_AUDIO=1
 # wifi 대역 (5 또는 24), 마이크 소유 (os=차 마이크, box=동글 마이크)
 #DHCP_WIFI=5

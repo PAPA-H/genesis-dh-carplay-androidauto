@@ -219,8 +219,10 @@ fi
 [ -n "$DEV" ] || DEV="plughw:1,0"
 
 if [ "$DEV" = "plughw:0,1" ] && command -v amixer >/dev/null 2>&1; then
-  if amixer -c 0 cget numid=10 2>/dev/null | grep -q 'values=off'; then
-    amixer -c 0 -q cset numid=10 on >/dev/null 2>&1 && IEC_RESTORE=1
+  CGET=$(amixer -c 0 cget numid=10 2>/dev/null || true)
+  if printf '%s\n' "$CGET" | grep -q 'IEC958' && printf '%s\n' "$CGET" | grep -q 'values=off'; then
+    IEC_RESTORE=1
+    amixer -c 0 -q cset numid=10 on >/dev/null 2>&1 || IEC_RESTORE=0
   fi
 fi
 

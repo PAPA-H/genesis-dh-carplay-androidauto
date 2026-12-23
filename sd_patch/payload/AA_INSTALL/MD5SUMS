@@ -1,13 +1,13 @@
-0b3768f0ce5fbe52913d796a0a5c35de  VERSION
+e11d6a7481e4322e932e878dd41f6471  VERSION
 2bed9a28686d5f59c6a1bc36a1b8329d  aa-hud.py
-dfb8001afb465fd34f9e68c30e2f3293  aa-mic.sh
-7fae49a9001c57aebefab69f37863f85  aa-mix.py
+1f12d33651451df2b438493720d0da51  aa-mic.sh
+a4aeb4eabcb96352a4765d11b107049b  aa-mix.py
 34b56f62ddac2fabdb891811f0d09b28  aa-video.sh
 3b88e090ea45a9b2498e1e20fa63e69c  aa-voice.sh
 f242f4f49da875cf18cc988a19d8694d  aahu
 6616646ab2929eba92695b2f164d15ac  aahu.conf.example
 8884a77f834f400fb5e1f198bfd2fa40  dh-h264dec
-f84c5f4f602fa901caf117d14b9e2637  dh-ui.py
+91758b90bd0614d23f6c72bcfe35f065  dh-ui.py
 8b089ec4564da8120bc9c646359e7fb7  install.sh
 285df20efcf2f8a89ca7e165257e95bd  run-aahu.sh
 a632c4df7e31e925f5660b0cbf61b8bf  start-aa.sh

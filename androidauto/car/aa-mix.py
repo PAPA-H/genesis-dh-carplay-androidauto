@@ -25,6 +25,8 @@ except Exception:
 
 NAVI_MIX = 0x70
 MIX_CMD = 0x112
+MAIN_CH_CMD = 0x110
+SRC_STATE_PATH = '/tmp/dh-audio-src.state'
 
 def log(s):
     sys.stderr.write('[aa-mix %.3f] %s\n' % (time.time(), s)); sys.stderr.flush()
@@ -100,6 +102,8 @@ route_live = False          # is 0x70 open? The last word on the bus counts, who
 reassert_due = False        # a peer closed 0x70 in the middle of AA speech: open it again as soon as allowed
 last_reassert_ts = 0.0
 deferred_off = False
+off_pending = False
+off_retry_ts = 0.0
 stock_mix_on = False
 stock_mix_ts = 0.0
 in_buf = ''
@@ -118,16 +122,38 @@ def reassert_wait():
     return 0.0
 
 def send_mix(on, what):
-    global route_live
+    global route_live, off_pending, off_retry_ts
     try:
         call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
         route_live = bool(on)
+        if not on:
+            off_pending = False
         log(what)
+        return True
     except Exception:
+        if not on:
+            off_pending = True
+            off_retry_ts = time.time() + 1.0
         log('mix %s failed: %s' % ('on' if on else 'off', sys.exc_info()[1]))
+        return False
+
+def record_main_src(ch_val, arg2):
+    tmp = SRC_STATE_PATH + '.tmp'
+    try:
+        f = open(tmp, 'w')
+        f.write('ch=0x%02x arg2=%s ts=%.3f\n' % (ch_val & 0xff, str(arg2), time.time()))
+        f.close()
+        os.rename(tmp, SRC_STATE_PATH)
+    except Exception:
+        pass
 
 def flush_mon_msg():
     global stock_mix_on, stock_mix_ts, deferred_off, route_live, reassert_due
+    if len(cur_ints) >= 2 and cur_ints[0] == MAIN_CH_CMD and cur_sender:
+        arg2 = cur_ints[2] if len(cur_ints) >= 3 else -1
+        log('peer %s main-ch 0x110 -> ch=0x%02x (arg2=%s)' % (cur_sender, cur_ints[1] & 0xff, str(arg2)))
+        record_main_src(cur_ints[1], arg2)
+        return
     if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] in (NAVI_MIX, 0) and cur_sender:
         if cur_sender == my_unique:
             return                  # NEVER let delayed self-echoes overwrite a newer local request!
@@ -141,6 +167,7 @@ def flush_mon_msg():
         if on_val:
             return
         deferred_off = False        # already closed: nothing left for us to close
+        off_pending = False
         if ch_val != NAVI_MIX:
             reassert_due = False    # NEVER fight a global close-all (0x00) of UIStateManagerDaemon!
         elif aa_requested and was_live:
@@ -151,8 +178,15 @@ try:
         rlist = [stdin_fd]
         if mon_fd >= 0:
             rlist.append(mon_fd)
+        tout = 2.0
+        if reassert_due:
+            tout = min(tout, reassert_wait())
+        if cur_sender:
+            tout = min(tout, 0.05)
+        if off_pending:
+            tout = min(tout, max(0.05, off_retry_ts - time.time()))
         try:
-            r, _, _ = select.select(rlist, [], [], reassert_wait() if reassert_due else 2.0)
+            r, _, _ = select.select(rlist, [], [], tout)
         except select.error:
             continue
 
@@ -182,6 +216,11 @@ try:
                             flush_mon_msg()
                             cur_ints = []
                             cur_sender = ''
+        elif cur_sender:
+            # Flush 2-argument calls (e.g. 0x0110 main-channel switch) promptly once monitor is idle
+            flush_mon_msg()
+            cur_ints = []
+            cur_sender = ''
 
         if stdin_fd in r:
             try:
@@ -198,6 +237,8 @@ try:
                 aa_requested = (p[0] == 'on')
                 reassert_due = False
                 deferred_off = False
+                if aa_requested:
+                    off_pending = False
                 if call is None:
                     log('mix %s (not sent)' % p[0])
                 elif aa_requested:
@@ -206,6 +247,7 @@ try:
                     deferred_off = True
                     log('deferred AA mix off (stock 0x70 still active)')
                 elif not route_live:
+                    off_pending = False
                     log('navigation mix already closed by a peer, off not sent')
                 else:
                     send_mix(0, 'navigation mix off sent')
@@ -214,6 +256,12 @@ try:
             deferred_off = False
             if route_live:
                 send_mix(0, 'navigation mix deferred off sent after stock holdoff expired')
+
+        if off_pending and (not aa_requested) and (not stock_active()) and call is not None and time.time() >= off_retry_ts:
+            if route_live:
+                send_mix(0, 'navigation mix off retry succeeded')
+            else:
+                off_pending = False
 
         if reassert_due and reassert_wait() <= 0.0:
             reassert_due = False

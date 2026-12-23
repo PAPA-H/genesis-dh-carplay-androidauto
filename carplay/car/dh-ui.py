@@ -403,9 +403,13 @@ BT_AUDIO   = (sys.argv[9] == '1') if len(sys.argv) > 9 else False
 
 # Empty black dead-space in dhavn_wm status bar between [Home] (8..140) and center clock (555..735)
 BTN_X, BTN_Y, BTN_W, BTN_H = 160, 22, 132, 48
-# Floating Independent AA Navigation Volume Pill (top-right corner, only shown while AA video is active)
+# Floating Independent Volume Pill (top-right corner: AA NAVI / CarPlay USB overlay, hidden in BT mode)
 NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1076, 12, 188, 46
-NAVI_VOL_PATH = '/rw_data/aahu/navi-vol'
+if MODE == 'cp':
+    NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1084, 6, 184, 38
+PILL_ENABLED = (MODE == 'aa') or (MODE == 'cp' and not BT_AUDIO)
+PILL_LABEL = 'NAV' if MODE == 'aa' else 'CP'
+NAVI_VOL_PATH = '/rw_data/aahu/navi-vol' if MODE == 'aa' else '/rw_data/dhcp/cp-vol'
 # Live Right-Side Vertical Volume OSD (76x420 on right edge: completely clear of AA left dock & top bar!)
 VOL_X, VOL_Y, VOL_W, VOL_H = 1192, 150, 76, 420
 VOL_OSD_PATH = '/tmp/dh-vol-%s.osd' % MODE
@@ -1019,10 +1023,9 @@ def touch_loop():
                     night_sig = (0, 0)
                 if writer.ensure():
                     night_sig, last_night_sent = sync_night(night_sig, last_night_sent)
-                if state['send_bt_audio'] and MODE == 'cp':
-                    if writer.send('c 22\n'):
-                        log('sent c 22 (audioTransferOn -> car Bluetooth)')
-                        state['send_bt_audio'] = False
+                if PILL_ENABLED and state['aa_navi_sync_send']:
+                    if writer.send('v %d\n' % state['aa_navi_vol']):
+                        state['aa_navi_sync_send'] = False
                 if state['send_vr_key']:
                     if MODE == 'aa' and writer.send('k 84 1\nk 84 0\n'):
                         log('sent AA KEYCODE_SEARCH(84) for steering VR')
@@ -1109,7 +1112,7 @@ def touch_loop():
         return (BTN_X <= px < (BTN_X + BTN_W)) and (BTN_Y <= py < (BTN_Y + BTN_H))
 
     def in_nvol(px, py):
-        return (MODE == 'aa') and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
+        return PILL_ENABLED and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
 
     def handle_nvol_tap(px, py):
         cur = state['aa_navi_vol']
@@ -1122,14 +1125,14 @@ def touch_loop():
                 state['aa_navi_prev'] = cur
                 nv = 0
             else:
-                nv = state['aa_navi_prev'] if state['aa_navi_prev'] > 0 else 18
+                nv = state['aa_navi_prev'] if state['aa_navi_prev'] > 0 else 15
         if nv > 0:
             state['aa_navi_prev'] = nv
         state['aa_navi_vol'] = nv
         state['aa_navi_dirty'] = True
         if not writer.send('v %d\n' % nv):
             state['aa_navi_sync_send'] = True
-        log('AA navi volume pill tap (%d,%d) -> %d/30' % (px, py, nv))
+        log('%s volume pill tap (%d,%d) -> %d/30' % (PILL_LABEL, px, py, nv))
 
     def emit_mt(act, idx, pts):
         if not pts:
@@ -1169,14 +1172,14 @@ def touch_loop():
             if writer.fd < 0:
                 night_sig = (0, 0)
                 last_night_chk = 0.0
-                if MODE == 'aa':
+                if PILL_ENABLED:
                     state['aa_navi_sync_send'] = True
             if writer.ensure():
                 now_nt = time.time()
                 if (now_nt - last_night_chk >= 1.0) or (now_nt < last_night_chk):
                     last_night_chk = now_nt
                     night_sig, last_night_sent = sync_night(night_sig, last_night_sent)
-                if MODE == 'aa' and state['aa_navi_sync_send']:
+                if PILL_ENABLED and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
                 if state['send_vr_key']:
@@ -1188,10 +1191,6 @@ def touch_loop():
                         if writer.send('c 5\n'):
                             log('sent c 5 (C_SIRI) for steering VR')
                             state['send_vr_key'] = False
-            if state['send_bt_audio'] and MODE == 'cp':
-                if writer.send('c 22\n'):
-                    log('sent c 22 (audioTransferOn -> car Bluetooth)')
-                    state['send_bt_audio'] = False
 
             want_grab = bool(state['ui_shown'])
             if (not want_grab) and cp_sel_down:
@@ -1420,7 +1419,7 @@ def touch_loop():
                             s = slots[sid]
                             if s['tid'] >= 0 and ((not dual_y) or s['ry'] < SCR_H):
                                 cand.append((sid, scale(s['rx'], min_x, max_x, SCR_W), scale(s['ry'], min_y, max_y, SCR_H)))
-                        if MODE == 'cp':
+                        if MODE == 'cp' and pill_owner is None:
                             # Lock onto one primary finger until it lifts so lifting Finger 0 never teleports to Finger 1
                             if cp_primary_slot is not None:
                                 prim = [c for c in cand if c[0] == cp_primary_slot]
@@ -1432,6 +1431,11 @@ def touch_loop():
                             elif cand:
                                 cp_primary_slot = cand[0][0]
                                 cur_active = [cand[0]]
+                        elif MODE == 'cp':
+                            # While volume pill owns the gesture, keep full cand list so a 2nd finger cancels cleanly
+                            cur_active = cand
+                            if not cand:
+                                cp_primary_slot = None
                         elif len(cand) > 5:
                             kept = [c for c in cand if c[0] in prev_ids]
                             extra = [c for c in cand if c[0] not in prev_ids]
@@ -1704,13 +1708,13 @@ def main():
         cur = max(0, min(99, vol_state['cur']))
         mx = max(1, vol_state['max'])
         mute = vol_state['mute']
-        accent = vol_red if mute else (vol_navi if lbl == 'NAVI' else vol_blue)
+        accent = vol_red if mute else (vol_navi if lbl in ('NAVI', 'CP') else vol_blue)
         # Outer border + colored top header band
         libx.XSetForeground(dpy, vol_gc, accent)
         libx.XFillRectangle(dpy, vol_win, vol_gc, 2, 2, VOL_W - 4, 24)
         libx.XSetForeground(dpy, vol_gc, white)
         libx.XDrawRectangle(dpy, vol_win, vol_gc, 1, 1, VOL_W - 3, VOL_H - 3)
-        htxt = ('MUTE' if mute else ('NAVI' if lbl == 'NAVI' else 'VOL')).encode('ascii')
+        htxt = ('MUTE' if mute else ('NAVI' if lbl == 'NAVI' else ('CP' if lbl == 'CP' else 'VOL'))).encode('ascii')
         hx = (VOL_W - len(htxt) * 6) // 2
         libx.XDrawString(dpy, vol_win, vol_gc, hx, 19, htxt, len(htxt))
 
@@ -1768,6 +1772,7 @@ def main():
     def draw_nvol():
         cur = state['aa_navi_vol']
         acc = nvol_mut if cur == 0 else nvol_org
+        cy = NVOL_H // 2
         libx.XSetForeground(dpy, nvol_gc, nvol_bg)
         libx.XFillRectangle(dpy, nvol_win, nvol_gc, 0, 0, NVOL_W, NVOL_H)
         # Left [-] and Right [+] buttons
@@ -1777,16 +1782,16 @@ def main():
         # Outer orange/red accent border
         libx.XSetForeground(dpy, nvol_gc, acc)
         libx.XDrawRectangle(dpy, nvol_win, nvol_gc, 1, 1, NVOL_W - 3, NVOL_H - 3)
-        # Crisp vector '-' and '+' glyphs
+        # Crisp vector '-' and '+' glyphs centered vertically for both 46px (AA) and 38px (CP) heights
         libx.XSetForeground(dpy, nvol_gc, white)
-        libx.XFillRectangle(dpy, nvol_win, nvol_gc, 19, 21, 16, 4)
-        libx.XFillRectangle(dpy, nvol_win, nvol_gc, NVOL_W - 35, 21, 16, 4)
-        libx.XFillRectangle(dpy, nvol_win, nvol_gc, NVOL_W - 29, 15, 4, 16)
-        # Center label ("NAV 18" or "MUTE")
-        txt = (b'MUTE' if cur == 0 else ('NAV %2d' % cur).encode('ascii'))
+        libx.XFillRectangle(dpy, nvol_win, nvol_gc, 19, cy - 2, 16, 4)
+        libx.XFillRectangle(dpy, nvol_win, nvol_gc, NVOL_W - 35, cy - 2, 16, 4)
+        libx.XFillRectangle(dpy, nvol_win, nvol_gc, NVOL_W - 29, cy - 8, 4, 16)
+        # Center label ("NAV 15" / "CP 15" or "MUTE")
+        txt = (b'MUTE' if cur == 0 else ('%s %2d' % (PILL_LABEL, cur)).encode('ascii'))
         libx.XSetForeground(dpy, nvol_gc, acc if cur == 0 else white)
         tx = 54 + (NVOL_W - 108 - len(txt) * 6) // 2
-        libx.XDrawString(dpy, nvol_win, nvol_gc, tx, 28, txt, len(txt))
+        libx.XDrawString(dpy, nvol_win, nvol_gc, tx, cy + 5, txt, len(txt))
         libx.XFlush(dpy)
 
     # 3. 1x1 override_redirect proxy host window (unique class per mode so stock AppMediaPlayer never fights AppCamera!)
@@ -1962,7 +1967,7 @@ def main():
             return False, last_btn_raise_ts
 
     def set_nvol(on, top_view_win):
-        if on and MODE == 'aa':
+        if on and PILL_ENABLED:
             now_n = time.time()
             state['nvol_visible'] = True
             if (not nvol_mapped) or (top_view_win != nvol_win and top_view_win != vol_win and (now_n - last_nvol_raise_ts >= 0.5)):
@@ -2032,14 +2037,12 @@ def main():
                 elif ev.window == root and ev.type == 2:
                     note_dis_keypress(ev)
 
-            # Tail dhcp.log for CarPlay native Exit, iPhone disconnect, & BT audio
+            # Tail dhcp.log for CarPlay native Exit & iPhone disconnect (BT c 22 is handled directly by dhcp -B)
             cp_exit_requested = False
             if tailer is not None:
                 for line in tailer.poll_lines():
                     if re.search(r'\bdongle command 3\b', line) or ('phone unplugged' in line) or ('phone disconnected' in line):
                         cp_exit_requested = True
-                    if BT_AUDIO and ('phone plugged' in line or 'session running' in line):
-                        state['send_bt_audio'] = True
 
             # Poll USB at most every 0.5s with exact elapsed-time 11.0s debounce (immune to X11 event storms!)
             now_usb = time.time()
@@ -2503,7 +2506,7 @@ def main():
                     if nvol_mapped:
                         draw_nvol()
                     nv = state['aa_navi_vol']
-                    vol_state['label'] = 'NAVI'
+                    vol_state['label'] = 'NAVI' if MODE == 'aa' else 'CP'
                     vol_state['cur'] = nv
                     vol_state['max'] = 30
                     vol_state['mute'] = 1 if nv == 0 else 0

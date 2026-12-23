@@ -1,5 +1,5 @@
 #!/bin/sh
-# CarPlay vehicle microphone capture wrapper (v7.6, shares Android Auto's mic auto-selection):
+# CarPlay vehicle microphone capture wrapper (v7.7, shares Android Auto's mic auto-selection):
 # 1. dhcp closes inherited FDs 3..63 before execl; never close shell-owned FDs >= 10!
 # 2. Records at once and NEVER probes (a Siri press may last only 1s). A running boot probe of
 #    aa-mic.sh (/tmp/aa-mic-probe.pid) is stopped first so Siri never races it.
@@ -65,27 +65,13 @@ if [ -z "$DEV" ] && [ -r /tmp/aa-mic-best-dev ]; then
 fi
 [ -n "$DEV" ] || DEV="plughw:1,0"
 
-# One-time card 0 capture-gain init per boot (only useful for the card 0 paths)
-case "$DEV" in
-  plughw:0,*)
-    if [ ! -f /tmp/cp-mic-inited ] && command -v amixer >/dev/null 2>&1; then
-      for c in 'Capture' 'Mic' 'Internal Mic' 'Front Mic' 'ADC'; do
-        SGET=$(amixer -c 0 sget "$c" 2>/dev/null) || continue
-        printf '%s\n' "$SGET" | grep -q 'Capture' || continue
-        if ! printf '%s\n' "$SGET" | grep 'Capture' | grep -q '\[[1-9][0-9]*%\]'; then
-          amixer -c 0 -q sset "$c" capture cap 80% 2>/dev/null || true
-        else
-          amixer -c 0 -q sset "$c" cap 2>/dev/null || true
-        fi
-      done
-      : > /tmp/cp-mic-inited 2>/dev/null || true
-    fi
-    ;;
-esac
-
+# Enable IEC958 Capture Switch ONLY when card 0 numid=10 is confirmed to be IEC958 and currently off.
+# Arm IEC_RESTORE=1 BEFORE cset on so SIGTERM mid-cset still restores it to off!
 if [ "$DEV" = "plughw:0,1" ] && command -v amixer >/dev/null 2>&1; then
-  if amixer -c 0 cget numid=10 2>/dev/null | grep -q 'values=off'; then
-    amixer -c 0 -q cset numid=10 on >/dev/null 2>&1 && IEC_RESTORE=1
+  CGET=$(amixer -c 0 cget numid=10 2>/dev/null || true)
+  if printf '%s\n' "$CGET" | grep -q 'IEC958' && printf '%s\n' "$CGET" | grep -q 'values=off'; then
+    IEC_RESTORE=1
+    amixer -c 0 -q cset numid=10 on >/dev/null 2>&1 || IEC_RESTORE=0
   fi
 fi
 
@@ -93,7 +79,7 @@ run_rec() {
   RDEV="$1"
   rm -f "$RCF"
   echo "$(date 2>/dev/null) [cp-mic] opening $RDEV" >> "$MLOG" 2>/dev/null
-  { ( arecord -q -D "$RDEV" -t raw -f S16_LE -r 16000 -c 1 - 1>&3 3>&-; echo $? > "$RCF" ) 2>&1 \
+  { ( arecord -q -D "$RDEV" -t raw -f S16_LE -r 16000 -c 1 --period-time=32000 --buffer-time=128000 - 1>&3 3>&-; echo $? > "$RCF" ) 2>&1 \
     | awk '!/pcm\.c:24/ && !/pcm\.c:67/ && ++n <= 80 { print substr($0, 1, 200) >> "/tmp/cp-mic-err.log"; close("/tmp/cp-mic-err.log") }' 3>&- >/dev/null 2>&1; } 3>&1
   RVAL=$(cat "$RCF" 2>/dev/null || echo 1)
   rm -f "$RCF"
@@ -111,6 +97,8 @@ if [ "$RC" -ne 0 ] && [ "$DT" -le 2 ] && [ "$DEV" != "plughw:1,0" ]; then
   echo "[cp-mic] $DEV failed (rc=$RC dt=${DT}s), trying fallback plughw:1,0" >> /tmp/cp-mic-err.log 2>/dev/null
   echo "$(date 2>/dev/null) [cp-mic] $DEV failed rc=$RC dt=${DT}s -> fallback plughw:1,0" >> "$MLOG" 2>/dev/null
   cleanup_mic
+  # Restore INT/TERM trap after cleanup_mic so fallback stop is immediate (no 400ms SIGKILL delay)
+  trap 'cleanup_mic; exit 0' INT TERM
   run_rec "plughw:1,0"
   RC=$?
 fi

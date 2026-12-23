@@ -44,6 +44,7 @@
 #include <dlfcn.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -1084,13 +1085,13 @@ static void vwr_shutdown(void)
 #define AWR_STREAM_MEDIA 2
 #define AWR_STREAM_NAVI  4
 #define AWR_STREAM_ALERT 8
-typedef struct { uint8_t *buf; size_t len; int rate, ch; unsigned long ms; unsigned gen; } awr_item_t;
+typedef struct { uint8_t *buf; size_t len; int rate, ch; int silent; unsigned long ms; unsigned gen; } awr_item_t;
 static pthread_mutex_t awr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t awr_cond;
 static int awr_mono;
 static awr_item_t awr_q[AWR_SLOTS];
 static int awr_head, awr_tail, awr_cnt;
-static int awr_busy, awr_close_req, awr_quit, awr_started;
+static int awr_busy, awr_close_req, awr_quit, awr_started, awr_sink_open;
 static unsigned awr_gen = 0;
 static int awr_stream_mask = 0;
 static unsigned long awr_ms, awr_drops, awr_drops_logged;
@@ -1108,6 +1109,110 @@ static int audio_templated;                 /* -A has %r/%c -> respawn the sink 
 static pthread_mutex_t mix_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *mix_pipe;
 static int mix_active;
+
+/* Independent CarPlay USB-overlay software PCM volume (0=mute .. 15=100% unity .. 30=+6dB clamped).
+ * Stored separately from AA's navi-vol so music & nav levels never collide. */
+#define CP_VOL_PATH "/rw_data/dhcp/cp-vol"
+static const uint16_t cp_vol_q8[31] = {
+      0,  10,  13,  16,  20,  26,  32,  41,  51,  64,
+     81, 102, 128, 162, 203, 256, 268, 281, 294, 308,
+    322, 337, 353, 370, 387, 406, 425, 445, 466, 488, 511
+};
+static pthread_mutex_t cp_vol_lock = PTHREAD_MUTEX_INITIALIZER;
+static int cp_vol = 15;
+static int cp_vol_saved = -1;
+
+static int cp_vol_get(void)
+{
+    pthread_mutex_lock(&cp_vol_lock);
+    int v = cp_vol;
+    pthread_mutex_unlock(&cp_vol_lock);
+    return v;
+}
+
+static void cp_vol_load(void)
+{
+    if (test_rfd >= 0) return;
+    FILE *f = fopen(CP_VOL_PATH, "r");
+    if (!f) return;
+    int v = 15;
+    if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 30) {
+        pthread_mutex_lock(&cp_vol_lock);
+        cp_vol = v;
+        cp_vol_saved = v;
+        pthread_mutex_unlock(&cp_vol_lock);
+        lg("loaded cp-vol=%d/30", v);
+    }
+    fclose(f);
+}
+
+static void awr_mute_release(void);
+
+static void cp_vol_set(int v)
+{
+    if (v < 0) v = 0;
+    if (v > 30) v = 30;
+    int need_save = 0;
+    pthread_mutex_lock(&cp_vol_lock);
+    cp_vol = v;
+    if (test_rfd < 0 && v != cp_vol_saved) need_save = 1;
+    pthread_mutex_unlock(&cp_vol_lock);
+    /* Request sink + 0x70 release BEFORE any flash I/O so mute takes effect immediately! */
+    if (v == 0) awr_mute_release();
+    if (need_save) {
+        const char *tmp = CP_VOL_PATH ".tmp";
+        FILE *f = fopen(tmp, "w");
+        if (f) {
+            int ok = (fprintf(f, "%d\n", v) > 0 && fflush(f) == 0);
+            if (fclose(f) != 0) ok = 0;
+            if (ok && rename(tmp, CP_VOL_PATH) == 0) {
+                pthread_mutex_lock(&cp_vol_lock);
+                if (cp_vol == v) cp_vol_saved = v;
+                pthread_mutex_unlock(&cp_vol_lock);
+            } else {
+                unlink(tmp);
+            }
+        }
+    }
+    lg("cp-vol set -> %d/30 (gain_q8=%u)", v, (unsigned)cp_vol_q8[v]);
+}
+
+static int pcm_is_silent(const uint8_t *pcm, size_t len)
+{
+    const int16_t *s = (const int16_t *)pcm;
+    size_t n = len / 2;
+    for (size_t i = 0; i < n; i++) {
+        int v = (int)s[i];
+        if (v > 2 || v < -2) return 0;
+    }
+    return 1;
+}
+
+static unsigned long cp_vol_scale_s16(int16_t *pcm, size_t samples, int vol)
+{
+    if (vol <= 0) {
+        memset(pcm, 0, samples * sizeof(int16_t));
+        return 0;
+    }
+    if (vol == 15) return 0; /* exact unity: bit-identical pass-through */
+    if (vol > 30) vol = 30;
+    int32_t g = (int32_t)cp_vol_q8[vol];
+    unsigned long clips = 0;
+    for (size_t i = 0; i < samples; i++) {
+        int32_t x = ((int32_t)pcm[i] * g + 128) >> 8;
+        if (x > 32767) { x = 32767; clips++; }
+        else if (x < -32768) { x = -32768; clips++; }
+        pcm[i] = (int16_t)x;
+    }
+    return clips;
+}
+
+static unsigned long isqrt64(uint64_t n)
+{
+    uint64_t x = n, y = (x + 1) >> 1;
+    while (y < x) { x = y; y = (x + n / x) >> 1; }
+    return (unsigned long)x;
+}
 
 static void mix_prewarm(void)
 {
@@ -1179,6 +1284,9 @@ static void audio_sink_close_wait(int wait_ms)
     if (audio_fd >= 0) { close(audio_fd); audio_fd = -1; }
     if (audio_pid > 0) { (void)reap_child_pg_rc(audio_pid, wait_ms); audio_pid = -1; }
     audio_rate = 0; audio_ch = 0;
+    pthread_mutex_lock(&awr_lock);
+    awr_sink_open = 0;
+    pthread_mutex_unlock(&awr_lock);
 }
 
 static int audio_sink_open(const char *cmd, int rate, int ch)
@@ -1190,6 +1298,9 @@ static int audio_sink_open(const char *cmd, int rate, int ch)
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     audio_fd = fd; audio_pid = (pid_t)pid;
     audio_rate = rate; audio_ch = ch;
+    pthread_mutex_lock(&awr_lock);
+    awr_sink_open = 1;
+    pthread_mutex_unlock(&awr_lock);
     return 1;
 }
 
@@ -1223,13 +1334,27 @@ static void awr_drop_oldest_locked(void)
 
 static void awr_enqueue(const uint8_t *pcm, size_t len, int rate, int ch)
 {
-    if (!awr_started || !audio_cmd || !len || rate <= 0 || ch <= 0) return;
-    uint8_t *cp = malloc(len);
-    if (!cp) return;
-    memcpy(cp, pcm, len);
-    unsigned long ms = (unsigned long)(len * 1000UL / ((size_t)rate * (size_t)ch * 2U));
-    if (ms == 0) ms = 1;
+    if (bt_audio || !awr_started || !audio_cmd || !len || len > 1048576U || rate <= 0 || ch <= 0) return;
+    if (cp_vol_get() <= 0) return;          /* muted: never open plughw:0,0 or 0x70 mix (preserves AUX!) */
+    int silent = (test_rfd < 0) ? pcm_is_silent(pcm, len) : 0;
+    uint64_t ms64 = ((uint64_t)len * 1000ULL) / ((uint64_t)rate * (uint64_t)ch * 2ULL);
+    unsigned long ms = (ms64 == 0ULL) ? 1UL : (unsigned long)ms64;
+    uint64_t now = mono_ms();
     pthread_mutex_lock(&awr_lock);
+    if (silent) {
+        /* Drop silent PCM when sink is closed, or once paused silence exceeds idle/stop grace so
+         * awr_thread wakes on timeout and releases plughw:0,0 + 0x70 mix cleanly (restores AUX!). */
+        if ((!awr_sink_open && !awr_busy && awr_cnt == 0) ||
+            (awr_last_pcm_ms == 0ULL) ||
+            (now >= awr_last_pcm_ms && now - awr_last_pcm_ms >= AWR_IDLE_MS) ||
+            (awr_stop_ms != 0ULL && awr_stream_mask == 0)) {
+            pthread_mutex_unlock(&awr_lock);
+            return;
+        }
+    }
+    uint8_t *cp = malloc(len);
+    if (!cp) { pthread_mutex_unlock(&awr_lock); return; }
+    memcpy(cp, pcm, len);
     if (test_rfd >= 0) {                    /* tests never drop: wait for room instead */
         for (int i = 0; i < 5000 && awr_cnt > 0 && (awr_cnt >= AWR_SLOTS || awr_ms + ms > AWR_MAX_MS); i++) {
             pthread_mutex_unlock(&awr_lock);
@@ -1245,12 +1370,14 @@ static void awr_enqueue(const uint8_t *pcm, size_t len, int rate, int ch)
     int log_drops = (cur_drops >= awr_drops_logged + 50);
     if (log_drops) awr_drops_logged = cur_drops;
     awr_item_t *it = &awr_q[awr_tail];
-    it->buf = cp; it->len = len; it->rate = rate; it->ch = ch; it->ms = ms; it->gen = awr_gen;
+    it->buf = cp; it->len = len; it->rate = rate; it->ch = ch; it->silent = silent; it->ms = ms; it->gen = awr_gen;
     awr_tail = (awr_tail + 1) % AWR_SLOTS;
     awr_cnt++;
     awr_ms += ms;
-    awr_last_pcm_ms = mono_ms();
-    awr_stop_ms = 0;                        /* new PCM cancels a pending "stream ended" release */
+    if (!silent) {
+        awr_last_pcm_ms = now;              /* all-zero paused silence NEVER resets idle release timer! */
+        awr_stop_ms = 0;                    /* non-silent PCM cancels a pending "stream ended" release */
+    }
     pthread_cond_signal(&awr_cond);
     pthread_mutex_unlock(&awr_lock);
     if (log_drops) lg("audio queue dropped %lu chunks (backpressure)", cur_drops);
@@ -1361,8 +1488,20 @@ static void *awr_thread(void *arg)
         awr_busy = 1;
         pthread_mutex_unlock(&awr_lock);
 
-        if (drop_stale) {
+        if (drop_stale || bt_audio) {
             free(it.buf);
+            pthread_mutex_lock(&awr_lock); awr_busy = 0; pthread_mutex_unlock(&awr_lock);
+            continue;
+        }
+        int cur_vol = cp_vol_get();
+        if (cur_vol <= 0) {
+            /* Muted: close sink & release 0x70 immediately so AUX/radio is never ducked by silence */
+            free(it.buf);
+            if (audio_fd >= 0 || mix_is_active()) {
+                audio_sink_close_wait(0);
+                mix_set(0);
+                playout_until_ms = 0;
+            }
             pthread_mutex_lock(&awr_lock); awr_busy = 0; pthread_mutex_unlock(&awr_lock);
             continue;
         }
@@ -1383,29 +1522,75 @@ static void *awr_thread(void *arg)
                 if (backoff_ms < 4000) backoff_ms *= 2;
             }
         } else {
+            int lead_in = 0;
             if (orc > 0) {
+                int was_mix = mix_is_active();
                 sink_open_ms = now;
                 playout_until_ms = now;
-                mix_set(1);
+                if (cp_vol_get() > 0) {
+                    mix_set(1);
+                    if (test_rfd < 0 && !was_mix && mix_is_active()) lead_in = 1;
+                }
             }
             if (audio_fd >= 0) {
-                int werr = write_fd_timeout(audio_fd, it.buf, it.len, 2000);
-                if (werr) {
+                int werr = 0;
+                int muted_mid = 0;
+                if (lead_in) {
+                    /* 220ms lead-in silence absorbs Micom 0x70 ~221ms open delay (no clipped first syllable!) */
+                    size_t fsz = (size_t)it.ch * 2U;
+                    size_t zbytes = ((size_t)it.rate * fsz * 220U / 1000U);
+                    zbytes -= (zbytes % fsz);
+                    uint8_t zbuf[4096];
+                    memset(zbuf, 0, sizeof zbuf);
+                    size_t sent = 0;
+                    while (sent < zbytes && !werr) {
+                        if (cp_vol_get() <= 0) { muted_mid = 1; break; }
+                        size_t n = zbytes - sent;
+                        if (n > sizeof zbuf) n = sizeof zbuf;
+                        werr = write_fd_timeout(audio_fd, zbuf, n, 1000);
+                        sent += n;
+                    }
+                    if (!werr && !muted_mid) playout_until_ms += 220ULL;
+                }
+                cur_vol = cp_vol_get();
+                if (muted_mid || cur_vol <= 0) {
+                    audio_sink_close_wait(0);
+                    mix_set(0);
+                    playout_until_ms = 0;
+                } else if (!werr) {
+                    static unsigned long clip_tot, clip_logged;
+                    if (cur_vol != 15) {
+                        clip_tot += cp_vol_scale_s16((int16_t *)it.buf, it.len / 2, cur_vol);
+                        if (clip_tot >= clip_logged + 50000UL) {
+                            clip_logged = clip_tot;
+                            vlg("cp-vol boost clipping samples=%lu (vol=%d/30)", clip_tot, cur_vol);
+                        }
+                    }
+                    werr = write_fd_timeout(audio_fd, it.buf, it.len, 2000);
+                    if (werr) {
+                        lg("audio sink %s; closing (backoff %ums)", werr == -2 ? "stalled >2s" : "broken", backoff_ms);
+                        audio_sink_close_wait(0);
+                        mix_set(0);
+                        playout_until_ms = 0;
+                        if (test_rfd < 0) {
+                            uint64_t nf = mono_ms();
+                            backoff_until_ms = nf + backoff_ms;
+                            if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 4000) backoff_ms *= 2;
+                            else backoff_ms = 500;
+                        }
+                    } else {
+                        uint64_t nw = mono_ms();
+                        if (sink_open_ms && nw - sink_open_ms >= 1000ULL) backoff_ms = 500;
+                        if (!it.silent) {
+                            if (playout_until_ms < nw) playout_until_ms = nw;
+                            playout_until_ms += it.ms;
+                        }
+                    }
+                } else {
                     lg("audio sink %s; closing (backoff %ums)", werr == -2 ? "stalled >2s" : "broken", backoff_ms);
                     audio_sink_close_wait(0);
                     mix_set(0);
                     playout_until_ms = 0;
-                    if (test_rfd < 0) {
-                        uint64_t nf = mono_ms();
-                        backoff_until_ms = nf + backoff_ms;
-                        if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 4000) backoff_ms *= 2;
-                        else backoff_ms = 500;
-                    }
-                } else {
-                    uint64_t nw = mono_ms();
-                    if (sink_open_ms && nw - sink_open_ms >= 1000ULL) backoff_ms = 500;
-                    if (playout_until_ms < nw) playout_until_ms = nw;
-                    playout_until_ms += it.ms;
                 }
             }
         }
@@ -1431,6 +1616,19 @@ static void awr_wait_drained(int ms)
         if (done || mono_ms() >= end) break;
         usleep(2000);
     }
+}
+
+/* mute (v=0): immediately drop queued PCM and request sink + 0x70 release without draining */
+static void awr_mute_release(void)
+{
+    if (!awr_started) return;
+    pthread_mutex_lock(&awr_lock);
+    while (awr_cnt > 0) awr_drop_oldest_locked();
+    awr_gen++;
+    awr_close_req = 1;
+    awr_stop_ms = 0;
+    pthread_cond_signal(&awr_cond);
+    pthread_mutex_unlock(&awr_lock);
 }
 
 /* unplug / disconnect / session end: forget queued PCM, invalidate any dequeued chunk, close sink + mix */
@@ -1466,44 +1664,124 @@ static void awr_shutdown(void)
  * ===================================================================== */
 #define MIC_OWN_CALL 1
 #define MIC_OWN_SIRI 2
+#define MIC_OWN_REC  4
 static pthread_mutex_t mic_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int mic_active;
+static int mic_active;
 static int mic_owners = 0;
-static int mic_running;
+static int mic_thread_live;     /* 1 while mic_worker() is executing */
+static int mic_joinable;        /* 1 while mic_th still needs pthread_join() */
 static pthread_t mic_th;
 static int mic_pipe_fd = -1;
 static pid_t mic_child_pid = -1;
+
+static int mic_is_active(void)
+{
+    pthread_mutex_lock(&mic_lock);
+    int a = mic_active;
+    pthread_mutex_unlock(&mic_lock);
+    return a;
+}
 
 static void kill_cp_mic_pg(pid_t pid, int sig)
 {
     if (pid > 0 && kill(-pid, sig) < 0 && errno == ESRCH) kill(pid, sig);
 }
 
+static void mic_log_diag(const char *msg)
+{
+    lg("%s", msg);
+    if (test_rfd >= 0) return;
+    const char *p = "/rw_data/dhcp/mic-diag.log";
+    struct stat st;
+    if (stat(p, &st) == 0 && st.st_size > 32768) {
+        (void)rename(p, "/rw_data/dhcp/mic-diag.log.old");
+    }
+    FILE *f = fopen(p, "a");
+    if (f) {
+        fprintf(f, "[dhcp %.3f] %s\n", (double)mono_ms() / 1000.0, msg);
+        fclose(f);
+    }
+}
+
 static void *mic_worker(void *arg)
 {
     (void)arg;
-    int16_t buf[1024];
+    int16_t acc_s16[512]; /* fixed 32ms frame = 512 S16LE mono samples (1024B, aligned int16_t!) */
+    uint8_t *acc = (uint8_t *)acc_s16;
+    size_t acc_len = 0;
+    uint64_t start_ms = mono_ms();
+    long first_pcm_ms = -1;
+    unsigned long frames = 0, total_bytes = 0, send_errs = 0;
+    unsigned long total_samples = 0, zero_samples = 0;
+    uint64_t sum_sq = 0;
+    int peak_abs = 0;
+
     for (;;) {
-        if (!mic_active) break;
+        pthread_mutex_lock(&mic_lock);
+        int active = mic_active;
         int fd = mic_pipe_fd;
-        if (fd < 0) break;
+        pthread_mutex_unlock(&mic_lock);
+        if (!active || fd < 0) break;
         struct pollfd pfd = { fd, POLLIN, 0 };
         int pr = poll(&pfd, 1, 100);
         if (pr <= 0) continue;
         if (pfd.revents & (POLLIN | POLLHUP)) {
-            ssize_t r = read(fd, buf, sizeof buf);
+            ssize_t r = read(fd, acc + acc_len, sizeof(acc_s16) - acc_len);
             if (r <= 0) break;
-            if (mic_active) send_mic(buf, (size_t)r / 2);
+            if (first_pcm_ms < 0) first_pcm_ms = (long)(mono_ms() - start_ms);
+            acc_len += (size_t)r;
+            if (acc_len == sizeof(acc_s16)) {
+                for (size_t i = 0; i < 512; i++) {
+                    int v = (int)acc_s16[i];
+                    int av = v < 0 ? -v : v;
+                    if (av > peak_abs) peak_abs = av;
+                    if (av == 0) zero_samples++;
+                    sum_sq += (uint64_t)av * (uint64_t)av;
+                }
+                total_samples += 512;
+                total_bytes += sizeof(acc_s16);
+                frames++;
+                if (mic_is_active() && send_mic(acc_s16, 512) != 0) send_errs++;
+                acc_len = 0;
+            }
         }
         if (pfd.revents & (POLLERR | POLLNVAL)) break;
     }
+    if (mic_is_active() && acc_len >= 2) {
+        /* Zero-pad partial EOF tail so every outgoing mic frame is strictly 1024B (32ms) */
+        size_t ns = acc_len / 2;
+        if (acc_len < sizeof(acc_s16)) memset(acc + acc_len, 0, sizeof(acc_s16) - acc_len);
+        for (size_t i = 0; i < ns; i++) {
+            int v = (int)acc_s16[i];
+            int av = v < 0 ? -v : v;
+            if (av > peak_abs) peak_abs = av;
+            if (av == 0) zero_samples++;
+            sum_sq += (uint64_t)av * (uint64_t)av;
+        }
+        total_samples += (unsigned long)ns;
+        total_bytes += sizeof(acc_s16);
+        frames++;
+        if (send_mic(acc_s16, 512) != 0) send_errs++;
+    }
+
     pthread_mutex_lock(&mic_lock);
+    mic_active = 0;
+    mic_thread_live = 0;
     int fd = mic_pipe_fd; mic_pipe_fd = -1;
     pid_t pid = mic_child_pid; mic_child_pid = -1;
     pthread_mutex_unlock(&mic_lock);
     if (fd >= 0) close(fd);
+    int rc = -1;
     /* Give cp-mic.sh up to 200ms to finish IEC958 amixer restore before escalating signals */
-    if (pid > 0) (void)reap_child_pg_rc(pid, 200);
+    if (pid > 0) rc = reap_child_pg_rc(pid, 200);
+
+    unsigned long rms = total_samples ? isqrt64(sum_sq / (uint64_t)total_samples) : 0;
+    double zero_pct = total_samples ? ((double)zero_samples * 100.0 / (double)total_samples) : 100.0;
+    char sbuf[256];
+    snprintf(sbuf, sizeof sbuf,
+             "cp-mic stats: frames=%lu bytes=%lu first_ms=%ld peak=%d rms=%lu zero=%.1f%% send_err=%lu rc=%d",
+             frames, total_bytes, first_pcm_ms, peak_abs, rms, zero_pct, send_errs, rc);
+    mic_log_diag(sbuf);
     return NULL;
 }
 
@@ -1513,9 +1791,9 @@ static void cp_mic_stop_all(void)
     mic_owners = 0;
     mic_active = 0;
     kill_cp_mic_pg(mic_child_pid, SIGTERM);
-    int was = mic_running;
+    int was = mic_joinable;
     pthread_t th = mic_th;
-    mic_running = 0;
+    mic_joinable = 0;
     pthread_mutex_unlock(&mic_lock);
     if (was) pthread_join(th, NULL);
 }
@@ -1531,9 +1809,9 @@ static void cp_mic_stop_owner(int owner)
     }
     mic_active = 0;
     kill_cp_mic_pg(mic_child_pid, SIGTERM);
-    int was = mic_running;
+    int was = mic_joinable;
     pthread_t th = mic_th;
-    mic_running = 0;
+    mic_joinable = 0;
     pthread_mutex_unlock(&mic_lock);
     if (was) pthread_join(th, NULL);
 }
@@ -1541,14 +1819,27 @@ static void cp_mic_stop_owner(int owner)
 static void cp_mic_start_owner(int owner)
 {
     if (!mic_cmd || cfg_boxmic) return;
+    if (bt_audio) {
+        static int bt_mic_logged;
+        if (!bt_mic_logged) {
+            bt_mic_logged = 1;
+            lg("BT audio mode: skipping host mic capture (OEM HFP owns mic)");
+        }
+        return;
+    }
     pthread_mutex_lock(&mic_lock);
-    int already = (mic_running && mic_active);
     mic_owners |= owner;
-    if (already) {
+    if (mic_thread_live && mic_active) {
         pthread_mutex_unlock(&mic_lock);
         return;
     }
+    /* If a previous worker died early (EOF/error), join it cleanly before respawning! */
+    int need_join = (!mic_thread_live && mic_joinable);
+    pthread_t old_th = mic_th;
+    if (need_join) mic_joinable = 0;
     pthread_mutex_unlock(&mic_lock);
+    if (need_join) pthread_join(old_th, NULL);
+
     int pfd[2];
     if (pipe(pfd) != 0) return;
     pid_t pid = fork();
@@ -1568,7 +1859,7 @@ static void cp_mic_start_owner(int owner)
     close(pfd[1]);
     fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     pthread_mutex_lock(&mic_lock);
-    if (mic_owners == 0) {
+    if (mic_owners == 0 || mic_thread_live) {
         pthread_mutex_unlock(&mic_lock);
         close(pfd[0]); (void)reap_child_pg_rc(pid, 200);
         return;
@@ -1576,13 +1867,14 @@ static void cp_mic_start_owner(int owner)
     mic_pipe_fd = pfd[0];
     mic_child_pid = pid;
     mic_active = 1;
+    mic_thread_live = 1;
     if (pthread_create(&mic_th, NULL, mic_worker, NULL) != 0) {
-        mic_active = 0; mic_pipe_fd = -1; mic_child_pid = -1;
+        mic_active = 0; mic_thread_live = 0; mic_pipe_fd = -1; mic_child_pid = -1;
         pthread_mutex_unlock(&mic_lock);
         close(pfd[0]); (void)reap_child_pg_rc(pid, 200);
         return;
     }
-    mic_running = 1;
+    mic_joinable = 1;
     pthread_mutex_unlock(&mic_lock);
 }
 
@@ -1805,6 +2097,11 @@ static void *fifo_thread(void *arg)
                 if (session_live) send_command(cfg_night ? C_NIGHT_ON : C_NIGHT_OFF);
                 continue;
             }
+            if (line[0] == 'v' && line[1] == ' ') {
+                /* Independent CP SW volume (0..30): handled BEFORE session_live gate for startup sync! */
+                cp_vol_set(atoi(line + 2));
+                continue;
+            }
             if (!session_live) { touch_held = 0; continue; }
             int a, cmd; float x, y;
             if (sscanf(line, "t %d %f %f", &a, &x, &y) == 3) {
@@ -1888,30 +2185,55 @@ static void handle_audio(const uint8_t *p, uint32_t n)
 {
     if (n < 12) return;
     uint32_t dt = get_u32(p + 0);
-    /* float volume at +4, audioType at +8 */
+    float vol_f = 0.0f;
+    memcpy(&vol_f, p + 4, 4);
+    uint32_t atype = get_u32(p + 8);
     uint32_t rest = n - 12;
     if (rest == 1) {
         int cmd = (int8_t)p[12];
         const char *name = "?";
         switch (cmd) {
-            case AC_OUT_START:   name="out-start";   awr_note_start(AWR_STREAM_OUT);   break;
-            case AC_OUT_STOP:    name="out-stop";    awr_note_stop(AWR_STREAM_OUT);    break;
-            case AC_IN_CONFIG:   name="in-config";   break;
+            case AC_OUT_START:   name="out-start";   if (!bt_audio) awr_note_start(AWR_STREAM_OUT);   break;
+            case AC_OUT_STOP:    name="out-stop";    if (!bt_audio) awr_note_stop(AWR_STREAM_OUT);    break;
+            case AC_IN_CONFIG: {
+                int ir, ic; audio_fmt(dt, &ir, &ic);
+                name="in-config";
+                lg("audio cmd in-config (dt %u -> %dHz %dch type=%u)", dt, ir, ic, atype);
+                return;
+            }
             case AC_CALL_START:  name="call-start";  cp_mic_start_owner(MIC_OWN_CALL); break;
             case AC_CALL_STOP:   name="call-stop";   cp_mic_stop_owner(MIC_OWN_CALL);  break;
-            case AC_NAVI_START:  name="navi-start";  awr_note_start(AWR_STREAM_NAVI);  break;
-            case AC_NAVI_STOP:   name="navi-stop";   awr_note_stop(AWR_STREAM_NAVI);   break;
+            case AC_NAVI_START:  name="navi-start";  if (!bt_audio) awr_note_start(AWR_STREAM_NAVI);  break;
+            case AC_NAVI_STOP:   name="navi-stop";   if (!bt_audio) awr_note_stop(AWR_STREAM_NAVI);   break;
             case AC_SIRI_START:  name="siri-start";  cp_mic_start_owner(MIC_OWN_SIRI); break;
             case AC_SIRI_STOP:   name="siri-stop";   cp_mic_stop_owner(MIC_OWN_SIRI);  break;
-            case AC_MEDIA_START: name="media-start"; awr_note_start(AWR_STREAM_MEDIA); break;
-            case AC_MEDIA_STOP:  name="media-stop";  awr_note_stop(AWR_STREAM_MEDIA);  break;
-            case AC_ALERT_START: name="alert-start"; awr_note_start(AWR_STREAM_ALERT); break;
-            case AC_ALERT_STOP:  name="alert-stop";  awr_note_stop(AWR_STREAM_ALERT);  break;
+            case AC_MEDIA_START: name="media-start"; if (!bt_audio) awr_note_start(AWR_STREAM_MEDIA); break;
+            case AC_MEDIA_STOP:  name="media-stop";  if (!bt_audio) awr_note_stop(AWR_STREAM_MEDIA);  break;
+            case AC_ALERT_START: name="alert-start"; if (!bt_audio) awr_note_start(AWR_STREAM_ALERT); break;
+            case AC_ALERT_STOP:  name="alert-stop";  if (!bt_audio) awr_note_stop(AWR_STREAM_ALERT);  break;
         }
-        vlg("audio cmd %s (dt %u)", name, dt);
+        vlg("audio cmd %s (dt %u type=%u vol=%.2f)", name, dt, atype, (double)vol_f);
         return;
     }
-    if (rest == 4) { vlg("audio volumeDuration"); return; }
+    if (rest == 4) {
+        uint32_t dur = get_u32(p + 12);
+        vlg("audio volumeDuration (dt=%u type=%u vol=%.2f dur=%u)", dt, atype, (double)vol_f, dur);
+        return;
+    }
+    if (bt_audio) {
+        /* C-level enforcement: NEVER play local PCM or open 0x70 mix in BT Direct mode (zero echo!) */
+        static unsigned long bt_pcm_pkts, bt_pcm_bytes;
+        static uint64_t bt_pcm_log_ms;
+        bt_pcm_pkts++;
+        bt_pcm_bytes += (unsigned long)rest;
+        uint64_t now = mono_ms();
+        if (bt_pcm_pkts == 1 || (now >= bt_pcm_log_ms && now - bt_pcm_log_ms >= 5000ULL)) {
+            bt_pcm_log_ms = now;
+            lg("BT mode: suppressed residual USB PCM pkts=%lu bytes=%lu (dt=%u type=%u)",
+               bt_pcm_pkts, bt_pcm_bytes, dt, atype);
+        }
+        return;
+    }
     /* PCM samples: S16LE, rate/ch from decodeType; queued for awr_thread, never written here */
     int rate, ch; audio_fmt(dt, &rate, &ch);
     awr_enqueue(p + 12, rest, rate, ch);
@@ -1970,7 +2292,13 @@ static void handle_message(uint32_t type, const uint8_t *p, uint32_t n)
         case T_MFI:      vlg("manufacturer info"); break;
         case T_BOXSETTINGS: vlg("box settings: %.*s", (int)n, p); break;
         case T_SWVER:    lg("dongle firmware: %.*s", (int)n, p); break;
-        case T_COMMAND:  vlg("dongle command %u", n>=4?get_u32(p):0); break;
+        case T_COMMAND: {
+            uint32_t dcmd = n>=4?get_u32(p):0;
+            vlg("dongle command %u", dcmd);
+            if (dcmd == C_STARTREC) cp_mic_start_owner(MIC_OWN_REC);
+            else if (dcmd == C_STOPREC) cp_mic_stop_owner(MIC_OWN_REC);
+            break;
+        }
         default:         vlg("msg type %02x len %u", type, n); break;
     }
 }
@@ -2079,6 +2407,7 @@ int main(int argc, char **argv)
     }
 
     if (audio_cmd) { audio_templated = strstr(audio_cmd, "%r") || strstr(audio_cmd, "%c"); }
+    cp_vol_load();
 
     vwr_mono = cond_init_mono(&vwr_not_empty);
     awr_mono = cond_init_mono(&awr_cond);
@@ -2091,7 +2420,7 @@ int main(int argc, char **argv)
         if (pthread_create(&vwr_th, NULL, vwr_thread, NULL) == 0) vwr_started = 1;
         else lg("FATAL-WARN: vwr_thread creation failed");
     }
-    if (audio_cmd) {
+    if (audio_cmd && !bt_audio) {
         if (pthread_create(&awr_th, NULL, awr_thread, NULL) == 0) awr_started = 1;
         else lg("FATAL-WARN: awr_thread creation failed");
     }
@@ -2099,7 +2428,7 @@ int main(int argc, char **argv)
         if (pthread_create(&ctrl_th, NULL, ctrl_tx_thread, NULL) == 0) ctrl_started = 1;
         else lg("FATAL-WARN: ctrl_tx_thread creation failed");
     }
-    mix_prewarm();
+    if (!bt_audio) mix_prewarm();
 
     if (touch_dev)   { pthread_t t; pthread_create(&t, NULL, touch_thread, NULL); pthread_detach(t); }
     if (touch_fifo)  { pthread_t t; pthread_create(&t, NULL, fifo_thread, NULL); pthread_detach(t); }
