@@ -128,7 +128,8 @@ TR="-s /dev/ttyS0"
 echo "transport: $TR" >&2
 
 export AAHU_VOICE_DEV=${AAHU_VOICE_DEV:-plughw:0,0}
-export AAHU_MIC_DEV=${AAHU_MIC_DEV:-plughw:0,0}
+# No default here: an exported device switches off the automatic choice in aa-mic.sh
+[ -n "${AAHU_MIC_DEV:-}" ] && export AAHU_MIC_DEV
 SPEECH="$D/aa-voice.sh speech"
 SYSTEM="$D/aa-voice.sh system"
 
@@ -150,7 +151,11 @@ echo "front app: ${APP:-<always shown>} (fifo=$FIFO)" >&2
 MIC_OPT=""
 if [ -x "$D/aa-mic.sh" ] && [ ! -e "$D/disable-mic" ] && [ ! -e /navi/AA_INSTALL/disable-mic ]; then
   MIC_OPT="$D/aa-mic.sh"
-  echo "mic capture: $MIC_OPT (dev=${AAHU_MIC_DEV:-plughw:0,0})" >&2
+  echo "mic capture: $MIC_OPT (dev=${AAHU_MIC_DEV:-auto})" >&2
+  # Look for the live microphone once per boot, in the background: a Gemini press must never wait for it
+  if [ -z "${AAHU_MIC_DEV:-}" ] && [ ! -s /rw_data/aahu/mic-dev ] && [ ! -e /tmp/aa-mic-probed ]; then
+    ( "$D/aa-mic.sh" --probe-boot </dev/null >/dev/null 2>&1 & )
+  fi
 fi
 if [ -x "$D/aa-hud.py" ] && [ -x /usr/bin/python ] && [ ! -e "$D/disable-hud" ] && [ ! -e /navi/AA_INSTALL/disable-hud ]; then
   echo "hud helper: $D/aa-hud.py (enabled)" >&2

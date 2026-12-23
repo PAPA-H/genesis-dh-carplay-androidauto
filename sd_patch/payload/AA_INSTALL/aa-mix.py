@@ -8,6 +8,8 @@
 #   UISM OpenNaviVoice uses ch 0x70 (navigation); 0 is used to close all mixing.
 # v7.3: Tracks competing OEM stock AppNavi 0x70 mix calls via dbus-monitor so AA never sends an
 # early OFF while stock AppNavi is speaking, and re-asserts ON if stock closes 0x70 during AA TTS.
+# v7.5-beta3: what aahu asked for (aa_requested) and whether 0x70 is open (route_live) are tracked separately.
+# An OEM speed camera chime closes 0x70 every 1.1s: AA opens it again each time, at most once per 0.35s.
 import os, sys, time, signal, select, fcntl, subprocess, re
 
 def _on_term(s, f):
@@ -91,12 +93,15 @@ try:
 except Exception:
     pass
 
-mix_on = False
+REASSERT_GAP = 0.35         # seconds between two re-asserts: covers every OEM chime, never becomes a D-Bus storm
+
+aa_requested = False        # the last thing aahu asked for
+route_live = False          # is 0x70 open? The last word on the bus counts, whoever said it
+reassert_due = False        # a peer closed 0x70 in the middle of AA speech: open it again as soon as allowed
+last_reassert_ts = 0.0
 deferred_off = False
 stock_mix_on = False
 stock_mix_ts = 0.0
-reassert_used = False
-last_reassert_ts = 0.0
 in_buf = ''
 mon_buf = ''
 cur_sender = ''
@@ -105,31 +110,41 @@ cur_ints = []
 def stock_active():
     return stock_mix_on and ((time.time() - stock_mix_ts) < 30.0)
 
+def reassert_wait():
+    # Seconds until the next re-assert is allowed, 0.0 = now (a clock jump never blocks it)
+    dt = time.time() - last_reassert_ts
+    if 0.0 <= dt < REASSERT_GAP:
+        return REASSERT_GAP - dt
+    return 0.0
+
+def send_mix(on, what):
+    global route_live
+    try:
+        call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
+        route_live = bool(on)
+        log(what)
+    except Exception:
+        log('mix %s failed: %s' % ('on' if on else 'off', sys.exc_info()[1]))
+
 def flush_mon_msg():
-    global stock_mix_on, stock_mix_ts, deferred_off, reassert_used, last_reassert_ts
-    if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] in (NAVI_MIX, 0):
-        if cur_sender and cur_sender != my_unique:
-            ch_val = cur_ints[1]
-            on_val = (ch_val == NAVI_MIX) and (cur_ints[2] != 0)
-            stock_mix_on = on_val
-            stock_mix_ts = time.time() if on_val else 0.0
-            log('peer %s 0x%02x mix -> %s (aa_mix=%d)' % (cur_sender, ch_val, 'on' if on_val else 'off', 1 if mix_on else 0))
-            # NEVER fight global close-all (0x00) or ping-pong against UIStateManagerDaemon!
-            # Allow at most ONE bounded re-assert per AA utterance (>=3.0s cooldown).
-            if (not on_val) and ch_val == NAVI_MIX and mix_on and call is not None:
-                now_r = time.time()
-                if (not reassert_used) and ((now_r - last_reassert_ts >= 3.0) or (now_r < last_reassert_ts)):
-                    reassert_used = True
-                    last_reassert_ts = now_r
-                    try:
-                        call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(1))
-                        log('re-asserted AA 0x70 mix on once after peer closed')
-                    except Exception:
-                        pass
-                else:
-                    log('yielding 0x70 mix off to peer (anti-pingpong guard)')
-            elif (not on_val) and deferred_off and (not mix_on):
-                deferred_off = False
+    global stock_mix_on, stock_mix_ts, deferred_off, route_live, reassert_due
+    if len(cur_ints) >= 3 and cur_ints[0] == MIX_CMD and cur_ints[1] in (NAVI_MIX, 0) and cur_sender:
+        if cur_sender == my_unique:
+            return                  # NEVER let delayed self-echoes overwrite a newer local request!
+        ch_val = cur_ints[1]
+        on_val = (ch_val == NAVI_MIX) and (cur_ints[2] != 0)
+        was_live = route_live
+        route_live = on_val
+        stock_mix_on = on_val
+        stock_mix_ts = time.time() if on_val else 0.0
+        log('peer %s 0x%02x mix -> %s (aa_mix=%d)' % (cur_sender, ch_val, 'on' if on_val else 'off', 1 if aa_requested else 0))
+        if on_val:
+            return
+        deferred_off = False        # already closed: nothing left for us to close
+        if ch_val != NAVI_MIX:
+            reassert_due = False    # NEVER fight a global close-all (0x00) of UIStateManagerDaemon!
+        elif aa_requested and was_live:
+            reassert_due = True     # decided in the main loop, after everything the monitor has to say
 
 try:
     while True:
@@ -137,17 +152,9 @@ try:
         if mon_fd >= 0:
             rlist.append(mon_fd)
         try:
-            r, _, _ = select.select(rlist, [], [], 2.0)
+            r, _, _ = select.select(rlist, [], [], reassert_wait() if reassert_due else 2.0)
         except select.error:
             continue
-
-        if deferred_off and (not mix_on) and (not stock_active()) and call is not None:
-            deferred_off = False
-            try:
-                call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(0))
-                log('navigation mix deferred off sent after stock holdoff expired')
-            except Exception:
-                pass
 
         if mon_fd >= 0 and (mon_fd in r):
             try:
@@ -188,25 +195,33 @@ try:
                 line, in_buf = in_buf.split('\n', 1)
                 p = line.split()
                 if not p or p[0] not in ('on', 'off'): continue
-                on = 1 if p[0] == 'on' else 0
+                aa_requested = (p[0] == 'on')
+                reassert_due = False
+                deferred_off = False
                 if call is None:
-                    log('mix %s (not sent)' % p[0]); continue
-                if (not on) and stock_active():
-                    mix_on = False
+                    log('mix %s (not sent)' % p[0])
+                elif aa_requested:
+                    send_mix(1, 'navigation mix on sent')
+                elif stock_active():
                     deferred_off = True
                     log('deferred AA mix off (stock 0x70 still active)')
-                    continue
-                try:
-                    call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
-                    mix_on = bool(on)
-                    if mix_on:
-                        reassert_used = False
-                    deferred_off = False
-                    log('navigation mix %s sent' % p[0])
-                except Exception:
-                    log('mix %s failed: %s' % (p[0], sys.exc_info()[1]))
+                elif not route_live:
+                    log('navigation mix already closed by a peer, off not sent')
+                else:
+                    send_mix(0, 'navigation mix off sent')
+
+        if deferred_off and (not stock_active()) and call is not None:
+            deferred_off = False
+            if route_live:
+                send_mix(0, 'navigation mix deferred off sent after stock holdoff expired')
+
+        if reassert_due and reassert_wait() <= 0.0:
+            reassert_due = False
+            if not route_live:      # else a peer has opened it again meanwhile
+                last_reassert_ts = time.time()
+                send_mix(1, 're-asserted AA 0x70 mix on after peer closed')
 finally:
-    if call is not None and mix_on and (not stock_active()):
+    if call is not None and (aa_requested or deferred_off) and route_live and (not stock_active()):
         try: call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(0))
         except Exception: pass
     if mon_proc is not None:

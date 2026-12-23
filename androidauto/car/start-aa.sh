@@ -247,7 +247,10 @@ dump_oplog() {
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
         echo "--- video mode log (tail 40) ---"
         tail -n 40 /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log 2>/dev/null || true
-        echo "--- audio / mic controls ---"
+        echo "--- audio now (live) ---"
+        echo "pcm0p: $(head -n 2 /proc/asound/card0/pcm0p/sub0/status 2>/dev/null | tr "\n" " ")"
+        amixer -c 0 cget numid=3 2>/dev/null | tr "\n" " "; echo
+        echo "--- audio / mic controls (cached dump, switches may differ now) ---"
         if [ ! -f /tmp/aa-audio-hw.txt ] || { [ -f /tmp/aa-mic-err.log ] && [ /tmp/aa-mic-err.log -nt /tmp/aa-audio-hw.txt ]; }; then
           {
             cat /etc/asound.conf 2>/dev/null || true

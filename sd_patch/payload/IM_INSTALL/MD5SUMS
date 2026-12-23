@@ -1,7 +1,7 @@
-65f08c2cc343567b553cf925613607ee  VERSION
+0b8008160d2f2035e089d1507e71f369  VERSION
 e27cad2e95024768a0c143ef27f41f07  im-ui.py
 c58f716da409ac19af1390654c871526  im-video.sh
-ec51c7358354a47c7b6b6a86d04dadc0  imirror
+e32c272ff45d3e09118ffd4c4f9e8a66  imirror
 90ec8000a0d61023f54ba36eab8a138d  imirror.conf.example
 3398e85a0b9611a564165ba143a2d4ef  install.sh
 a3f4e95ac17b4bad2531517dadfc06e2  run-imirror.sh

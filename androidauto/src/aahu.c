@@ -287,7 +287,11 @@ static int usb_write(const uint8_t *p, size_t n)
     while (n) {
         int got = 0, chunk = n > 16384 ? 16384 : (int)n;
         int r = U.bulk_transfer(uh, ep_out, (unsigned char *)p, chunk, &got, 5000);
-        if (r && !(r == -7 && got)) return -1;
+        if ((r && !(r == -7 && got > 0)) || got <= 0) {
+            if (r == -4) usb_no_device = 1;                /* unplugged: usb_open() skips the 3 s reset */
+            lg("usb write error %d (%d/%d bytes)%s", r, got, chunk, r == -4 ? " phone unplugged" : "");
+            return -1;
+        }
         p += got; n -= got;
     }
     return 0;
@@ -445,11 +449,10 @@ static int send_raw_frame(int ch, int flags, const uint8_t *p, size_t n, size_t 
     free(f.p);
     return r;
 }
-/* send message: ch, enc?, control?, msg id, body */
-static void send_msg(int ch, int enc, int ctl, uint16_t id, const uint8_t *body, size_t blen)
+/* send message: ch, enc?, control?, msg id, body (io_lock held by the caller) */
+static void send_msg_locked(int ch, int enc, int ctl, uint16_t id, const uint8_t *body, size_t blen)
 {
-    pthread_mutex_lock(&io_lock);
-    if (sess_broken) { pthread_mutex_unlock(&io_lock); return; }
+    if (sess_broken) return;
     buf_t m = { 0 };
     b_u16(&m, id); if (blen) b_put(&m, body, blen);
     size_t off = 0; int nfr = (int)((m.n + MAX_FRAME - 1) / MAX_FRAME); if (!nfr) nfr = 1;
@@ -471,6 +474,11 @@ static void send_msg(int ch, int enc, int ctl, uint16_t id, const uint8_t *body,
     }
     if (verbose > 1) lg("-> ch%d id %04x len %zu%s", ch, id, blen, enc ? " enc" : "");
     free(m.p);
+}
+static void send_msg(int ch, int enc, int ctl, uint16_t id, const uint8_t *body, size_t blen)
+{
+    pthread_mutex_lock(&io_lock);
+    send_msg_locked(ch, enc, ctl, id, body, blen);
     pthread_mutex_unlock(&io_lock);
 }
 static void send_pb(int ch, int ctl, uint16_t id, buf_t *b) { send_msg(ch, 1, ctl, id, b->p, b->n); b->n = 0; }
@@ -680,10 +688,11 @@ static void mix_set(int ch, int on)
     mix_set_locked(ch, on);
     pthread_mutex_unlock(&mix_lock);
 }
-static void mix_set_off_if_gen(int ch, unsigned gen)
+/* only if no newer prompt has started on ch since gen was read */
+static void mix_set_if_gen(int ch, int on, unsigned gen)
 {
     pthread_mutex_lock(&mix_lock);
-    if (audio_gen[ch] == gen) mix_set_locked(ch, 0);
+    if (audio_gen[ch] == gen) mix_set_locked(ch, on);
     pthread_mutex_unlock(&mix_lock);
 }
 
@@ -701,10 +710,12 @@ static void mix_prewarm(void)
 static int disp_w = 1280, disp_h = 720, dpi = 140;
 static volatile int running = 1;
 
-/* ---------- AA-first on-demand voice/system PCM streamer + software gain (v7.5-beta2) ----------
+/* ---------- AA-first on-demand voice/system PCM streamer + software gain (v7.5-beta3) ----------
  * Opens plughw:0,0 on demand when AA speaks (with 4s ring buffer + 220ms lead cushion so 0ms is
  * ever clipped) and releases plughw:0,0 after 2.0s of silence so OEM AppNavi / GSTAudioRouter
  * never hit permanent EBUSY or mute Line-Out Playback Switch!
+ * A sink that cannot open the device (OEM chime = EBUSY) costs nothing but delay: queued speech keeps
+ * the speaker mix open and is replayed from its first chunk, until no sink has worked for 3s.
  * Independent AA Navi volume (0..30) scales PCM 0%..200% in real time without touching amp vol. */
 #define VOICE_RING_SZ (131072)  /* ~4.0s @ 16kHz mono S16LE */
 static pthread_mutex_t voice_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -720,6 +731,19 @@ static int voice_tail_chunks = 0;             /* 20ms silence chunks remaining b
 static int voice_fd = -1;
 static pid_t voice_pid = -1;
 static int voice_started_thread = 0;
+/* voice_thread private state (never touched by another thread, no lock) */
+#define VOICE_CHUNK 640                       /* 20ms @ 16kHz mono S16LE */
+#define VOICE_PIPE_MAX 2560                   /* <=80ms waiting in the pipe of a working sink */
+#define VOICE_GIVE_UP_MS 3000
+static uint8_t voice_retry_buf[VOICE_CHUNK];  /* the one chunk (gain applied) no sink has read yet */
+static size_t voice_retry_len;
+static size_t voice_sent;                     /* bytes given to the current sink while it was unproven */
+static int voice_proven;                      /* current sink has read data, so it really opened the device */
+static uint64_t voice_open_ms;                /* when the current sink was started */
+static uint64_t voice_fail_since;             /* start of the current run of failing sinks, 0 = none */
+static int voice_fail_logged;
+static int voice_reopen_mask;                 /* channels still speaking when their mix was given up, ... */
+static unsigned voice_reopen_gen[8];          /* ... and which prompt that was */
 
 static void voice_load_vol(void)
 {
@@ -786,22 +810,69 @@ static void voice_close_sink(void)
     if (voice_pid > 0) { reap_child_pg(voice_pid, 200); voice_pid = -1; }
 }
 
-static void voice_reconcile_mix_off(void)
+/* The tail countdown in voice_thread only runs on a working sink, so after a failure the speaker mix is
+ * closed here: when nothing is left to say, or (give_up) when no sink has worked for VOICE_GIVE_UP_MS, which
+ * also drops the stale prompt. Speech still waiting in the ring keeps the mix open: the retry will play it.
+ * Returns 1 when no audio is pending any more. */
+static int voice_reconcile_mix_off(int give_up)
 {
-    int do_off_mask = 0;
+    int off_mask = 0, done = 0;
     unsigned off_gen[8] = { 0 };
+    pthread_mutex_lock(&mix_lock);
+    for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) off_gen[c] = audio_gen[c];
+    pthread_mutex_unlock(&mix_lock);
     pthread_mutex_lock(&voice_lock);
-    if (voice_stop_mask && !voice_speaking_mask) {
-        do_off_mask = voice_stop_mask;
-        for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) off_gen[c] = voice_stop_gen[c];
+    if (give_up || (voice_len == 0 && voice_retry_len == 0 && !voice_speaking_mask)) {
+        done = 1;
+        off_mask = voice_stop_mask | voice_speaking_mask;
+        voice_reopen_mask = voice_speaking_mask;
+        for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) {
+            voice_reopen_gen[c] = off_gen[c];
+            if (voice_stop_mask & (1 << c)) off_gen[c] = voice_stop_gen[c];
+        }
         voice_stop_mask = 0;
         voice_tail_chunks = 0;
+        voice_rpos = voice_wpos = voice_len = voice_speech_queued = 0;
     }
     pthread_mutex_unlock(&voice_lock);
-    if (do_off_mask) {
+    for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) {
+        if (off_mask & (1 << c)) mix_set_if_gen(c, 0, off_gen[c]);
+    }
+    return done;
+}
+
+/* The current sink could not start, closed, stalled or refused a write. Returns after the retry delay. */
+static void voice_sink_failed(void)
+{
+    uint64_t now = mono_ms();
+    if (voice_fail_since == 0) voice_fail_since = voice_proven ? now : voice_open_ms;
+    int give_up = (now - voice_fail_since >= VOICE_GIVE_UP_MS);
+    voice_close_sink();
+    voice_proven = 0;
+    if (voice_reconcile_mix_off(give_up)) voice_retry_len = 0;
+    if (give_up) {
+        lg("voice: no working sink for %ums -> prompt dropped, speaker mix closed", (unsigned)(now - voice_fail_since));
+        voice_fail_since = 0;
+    }
+    usleep(500000);
+}
+
+/* aplay opens the PCM before it reads stdin, so the first bytes it takes prove that the device is ours */
+static void voice_sink_proven(void)
+{
+    voice_proven = 1;
+    voice_retry_len = 0;
+    voice_fail_since = 0;
+    if (voice_fail_logged) { lg("voice streamer working again"); voice_fail_logged = 0; }
+    if (voice_reopen_mask) {
+        /* the mix was given up in the middle of a prompt: open it again if there is still something to hear */
+        pthread_mutex_lock(&voice_lock);
+        int live = voice_speaking_mask | ((voice_len > 0 || voice_retry_len > 0) ? voice_stop_mask : 0);
+        pthread_mutex_unlock(&voice_lock);
         for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) {
-            if (do_off_mask & (1 << c)) mix_set_off_if_gen(c, off_gen[c]);
+            if (voice_reopen_mask & live & (1 << c)) mix_set_if_gen(c, 1, voice_reopen_gen[c]);
         }
+        voice_reopen_mask = 0;
     }
 }
 
@@ -810,9 +881,8 @@ static void *voice_thread(void *arg)
     (void)arg;
     /* Audio MUST preempt video decoding on single-core Atom E6xx to prevent stutter/underrun */
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10);
-    static const uint8_t zero_chunk[640];  /* 20ms @ 16kHz mono S16LE */
-    uint8_t chunk[640];
-    int fail_logged = 0;
+    static const uint8_t zero_chunk[VOICE_CHUNK];
+    uint8_t chunk[VOICE_CHUNK];
     uint64_t stall_since = 0;
     uint64_t idle_since = 0;
     while (running) {
@@ -822,18 +892,24 @@ static void *voice_thread(void *arg)
                 voice_close_sink();
                 lg("voice streamer released plughw:0,0 (session idle)");
             }
-            fail_logged = 0;
+            voice_fail_logged = 0;
+            voice_fail_since = 0;
+            voice_retry_len = 0;
+            voice_reopen_mask = 0;
             stall_since = 0;
             idle_since = 0;
             usleep(100000);
             continue;
         }
         pthread_mutex_lock(&voice_lock);
-        int active = (voice_len > 0 || voice_speaking_mask != 0 || voice_stop_mask != 0);
+        int active = (voice_len > 0 || voice_retry_len > 0 || voice_speaking_mask != 0 || voice_stop_mask != 0);
         pthread_mutex_unlock(&voice_lock);
         if (!active) {
+            voice_retry_len = 0;        /* never replay the end of an old prompt into the next one */
+            voice_reopen_mask = 0;
             if (voice_fd < 0) {
-                fail_logged = 0;
+                voice_fail_logged = 0;
+                voice_fail_since = 0;
                 stall_since = 0;
                 idle_since = 0;
                 usleep(20000);
@@ -845,7 +921,8 @@ static void *voice_thread(void *arg)
             } else if (now_i - idle_since >= 2000ULL) {
                 voice_close_sink();
                 lg("voice streamer idle 2s -> released plughw:0,0 for OEM");
-                fail_logged = 0;
+                voice_fail_logged = 0;
+                voice_fail_since = 0;
                 stall_since = 0;
                 idle_since = 0;
                 usleep(20000);
@@ -856,20 +933,21 @@ static void *voice_thread(void *arg)
         }
         if (voice_fd < 0) {
             int fd = -1;
+            voice_open_ms = mono_ms();
+            voice_proven = 0;
+            voice_sent = 0;
             int pid = spawn_sink_pg(vcmd, &fd);
             if (pid > 0 && fd >= 0) {
                 int fl = fcntl(fd, F_GETFL, 0);
                 if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
                 voice_fd = fd;
                 voice_pid = (pid_t)pid;
-                fail_logged = 0;
                 stall_since = 0;
                 idle_since = 0;
-                lg("voice streamer opened on demand: %s (pid=%d)", vcmd, pid);
+                if (!voice_fail_logged) lg("voice streamer opened on demand: %s (pid=%d)", vcmd, pid);
             } else {
-                if (!fail_logged) { lg("voice streamer spawn failed, retrying every 500ms"); fail_logged = 1; }
-                voice_reconcile_mix_off();
-                usleep(500000);
+                if (!voice_fail_logged) { lg("voice streamer spawn failed, retrying every 500ms"); voice_fail_logged = 1; }
+                voice_sink_failed();
                 continue;
             }
         }
@@ -878,30 +956,34 @@ static void *voice_thread(void *arg)
             struct pollfd pfd = { voice_fd, POLLOUT, 0 };
             int pr = poll(&pfd, 1, 0);
             if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                if (!fail_logged) {
-                    lg("voice streamer sink closed (revents=0x%x), restarting", pfd.revents);
-                    fail_logged = 1;
+                if (!voice_fail_logged) {
+                    lg("voice streamer sink closed (revents=0x%x, %s), retrying every 500ms", pfd.revents,
+                       voice_proven ? "was playing" : "device busy?");
+                    voice_fail_logged = 1;
                 }
-                voice_close_sink();
-                voice_reconcile_mix_off();
+                voice_sink_failed();
                 stall_since = 0;
-                usleep(500000);
                 continue;
             }
         }
         /* Cap kernel pipe occupancy to <=80ms (2560B) BEFORE popping voice_ring or decrementing
-         * voice_tail_chunks! Enforce 2s monotonic stall deadline so a wedged sink always recovers. */
+         * voice_tail_chunks! A sink that has not read anything yet gets ONE chunk only, so a device that turns
+         * out to be busy cannot swallow the start of the prompt. Enforce 2s monotonic stall deadline so a
+         * wedged sink always recovers. */
         int pending = 0;
-        if (ioctl(voice_fd, FIONREAD, &pending) == 0 && pending >= 2560) {
+        if (ioctl(voice_fd, FIONREAD, &pending) != 0 || pending < 0) pending = 0;
+        if (!voice_proven && voice_sent > 0 && (size_t)pending < voice_sent) voice_sink_proven();
+        if (pending >= (voice_proven ? VOICE_PIPE_MAX : 1)) {
             uint64_t now = mono_ms();
-            if (stall_since == 0) {
-                stall_since = now;
-            } else if (now - stall_since >= 2000) {
-                lg("voice streamer pipe stalled >=2s (%dB pending), restarting sink", pending);
-                voice_close_sink();
-                voice_reconcile_mix_off();
+            if (stall_since == 0) stall_since = now;
+            int give_up_now = (!voice_proven && voice_fail_since && now - voice_fail_since >= VOICE_GIVE_UP_MS);
+            if (now - stall_since >= 2000 || give_up_now) {
+                if (!voice_fail_logged) {
+                    lg("voice streamer pipe stalled >=2s (%dB pending), restarting sink", pending);
+                    voice_fail_logged = 1;
+                }
+                voice_sink_failed();
                 stall_since = 0;
-                usleep(500000);
                 continue;
             }
             usleep(10000);
@@ -912,33 +994,38 @@ static void *voice_thread(void *arg)
         size_t got = 0;
         int do_off_mask = 0;
         unsigned off_gen[8] = { 0 };
-        pthread_mutex_lock(&voice_lock);
-        got = voice_ring_pop_locked(chunk, sizeof chunk);
-        if (got > 0 && voice_speech_queued > 0) {
-            if (got >= voice_speech_queued) voice_speech_queued = 0;
-            else voice_speech_queued -= got;
-        }
-        if (got == 0) {
-            if (voice_stop_mask && voice_tail_chunks > 0) {
-                voice_tail_chunks--;
-                if (voice_tail_chunks == 0) {
-                    do_off_mask = voice_stop_mask;
-                    for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) off_gen[c] = voice_stop_gen[c];
-                    voice_stop_mask = 0;
+        if (voice_retry_len == 0) {
+            pthread_mutex_lock(&voice_lock);
+            got = voice_ring_pop_locked(chunk, sizeof chunk);
+            if (got > 0 && voice_speech_queued > 0) {
+                if (got >= voice_speech_queued) voice_speech_queued = 0;
+                else voice_speech_queued -= got;
+            }
+            if (got == 0) {
+                if (voice_stop_mask && voice_tail_chunks > 0) {
+                    voice_tail_chunks--;
+                    if (voice_tail_chunks == 0) {
+                        do_off_mask = voice_stop_mask;
+                        for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) off_gen[c] = voice_stop_gen[c];
+                        voice_stop_mask = 0;
+                    }
                 }
             }
+            pthread_mutex_unlock(&voice_lock);
         }
-        pthread_mutex_unlock(&voice_lock);
 
         if (do_off_mask) {
             for (int c = CH_SPEECH; c <= CH_SYSTEM; c++) {
-                if (do_off_mask & (1 << c)) mix_set_off_if_gen(c, off_gen[c]);
+                if (do_off_mask & (1 << c)) mix_set_if_gen(c, 0, off_gen[c]);
             }
         }
 
         const uint8_t *outp = zero_chunk;
         size_t outn = sizeof zero_chunk;
-        if (got > 0) {
+        if (voice_retry_len > 0) {
+            outp = voice_retry_buf;     /* the previous sink never read this one; gain is already applied */
+            outn = voice_retry_len;
+        } else if (got > 0) {
             /* Write exact `got` bytes (NEVER zero-pad partial PCM packets mid-prompt!) */
             int v = voice_vol;
             int gain_q8 = (v <= 0) ? 0 : (v <= 15 ? (v * 256 / 15) : (256 + (v - 15) * 256 / 15));
@@ -957,18 +1044,21 @@ static void *voice_thread(void *arg)
             outn = got;
         }
         int wrc = write_fd_timeout(voice_fd, outp, outn, 2000);
+        int we = errno;
+        if (got > 0 && (wrc != 0 || !voice_proven)) {
+            /* keep this chunk for the next sink until we know that this one has read it */
+            memcpy(voice_retry_buf, chunk, got);
+            voice_retry_len = got;
+        }
         if (wrc != 0) {
-            int we = errno;
-            if (!fail_logged) {
+            if (!voice_fail_logged) {
                 lg("voice streamer write broken (rc=%d errno=%d %s), backing off 500ms", wrc, we, strerror(we));
-                fail_logged = 1;
+                voice_fail_logged = 1;
             }
-            voice_close_sink();
-            voice_reconcile_mix_off();
-            stall_since = 0;
-            usleep(500000);
-        } else if (got == 0) {
-            usleep(10000);
+            voice_sink_failed();
+        } else {
+            if (!voice_proven) voice_sent += outn;
+            if (outp == zero_chunk) usleep(10000);
         }
     }
     voice_close_sink();
@@ -1035,31 +1125,88 @@ static volatile int shown = 1;
 static const char *host_app;
 static volatile int video_ready;
 static volatile int dismissed;
-static void send_video_focus(int on, int unrequested);
 
-/* ---------- Async bounded video writer thread (v7.5-beta: HD 720p default + hidden force-480p) ----------
+/* Generation-stamped video MediaAck identity (transport + AV session).
+ * Updated under io_lock on every transport reconnect and CH_VIDEO STOP/START so delayed ACKs from a
+ * previous connection or previous AV session can NEVER leak or corrupt a new session! */
+typedef struct { int sess; unsigned tgen, avgen; } vack_t;
+static unsigned v_transport_gen = 0;
+static unsigned v_av_gen = 0;
+
+static void send_video_ack_safe(vack_t a)
+{
+    buf_t b = { 0 };
+    pb_int(&b, 1, a.sess); pb_int(&b, 2, 1);
+    pthread_mutex_lock(&io_lock);
+    if (video_ready && !sess_broken && a.tgen == v_transport_gen && a.avgen == v_av_gen && a.sess == session[CH_VIDEO])
+        send_msg_locked(CH_VIDEO, 1, 0, 0x8004, b.p, b.n);
+    pthread_mutex_unlock(&io_lock);
+    free(b.p);
+}
+static void send_video_acks(const vack_t *acks, int n)
+{
+    for (int i = 0; i < n; i++) send_video_ack_safe(acks[i]);
+}
+
+/* Unrequested VideoFocus, but only while AA is on screen. Checked under io_lock, so the UNFOCUSED that
+ * set_shown(0) sends after clearing `shown` can never be overtaken by our FOCUSED. */
+static int send_focus_if_shown(int on)
+{
+    buf_t b = { 0 };
+    pb_int(&b, 1, on ? 1 : 2); pb_int(&b, 2, 1);
+    pthread_mutex_lock(&io_lock);
+    int ok = (video_ready && shown && !dismissed && !sess_broken);
+    if (ok) send_msg_locked(CH_VIDEO, 1, 0, 0x8008, b.p, b.n);
+    pthread_mutex_unlock(&io_lock);
+    free(b.p);
+    return ok;
+}
+
+/* ---------- Async bounded video writer thread (v7.5-beta3: HD 720p default + hidden force-480p) ----------
  * Keeps blocking decoder pipe writes completely off the USB/TLS RX thread so IDR stalls
- * NEVER freeze audio, HUD, touch, or control pings. Never auto-downgrades HD -> 480p! */
-#define VWR_SLOTS 12
-typedef struct { uint8_t *buf; size_t len; int is_frame; int is_idr; unsigned gen; } vwr_item_t;
+ * NEVER freeze audio, HUD, touch, or control pings. Never auto-downgrades HD -> 480p!
+ * Flow control is the phone's own max_unacked=3 window: a packet is ACKed only after the decoder pipe took it,
+ * so a slow decoder slows the phone down instead of overflowing this queue. */
+#define VWR_SLOTS 6
+typedef struct {
+    uint8_t *buf; size_t len; int is_frame; int is_idr; unsigned gen;
+    int need_ack;
+    vack_t ack;                 /* MediaAck still owed to the phone for this packet, generation-stamped */
+} vwr_item_t;
 static pthread_mutex_t vwr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vwr_not_empty;
-static pthread_cond_t vwr_not_full;
 static int vwr_empty_mono = 0;
-static int vwr_cond_mono = 0;
 static vwr_item_t vwr_q[VWR_SLOTS];
 static int vwr_head, vwr_tail, vwr_cnt, vwr_reset_req, vwr_started_thread;
+static int vwr_inflight_need = 0;       /* ACK debt for the single dequeued item currently in vwr_thread */
+static vack_t vwr_inflight_ack;
 static unsigned vwr_gen = 0;
 static pid_t vwr_active_pid = -1;
 static int vwr_hidden = 0;
 static volatile int video_res_enum = 2;       /* 2=1280x720 (HD), 1=800x480 (480p) */
 static volatile int v_stats_reset = 1;
-static unsigned long v_wr_sum_ms, v_wr_max_ms, v_wr_cnt, v_drops;
+static unsigned long v_wr_sum_ms, v_wr_max_ms, v_wr_cnt;
+static unsigned long v_drops, v_drops_sess;  /* since the last stats line / since the phone connected */
+#define V_PULSE_FIRST_MS    1000ULL          /* P-frames without an IDR for this long: ask for one ... */
+#define V_PULSE_REPEAT_MS   3000ULL          /* ... and again every 3s */
+#define V_PULSE_COOLDOWN_MS 2500ULL          /* but never two pulses closer than this, whoever asks */
 static int v_wait_next_idr = 0;
 static uint64_t v_wait_idr_ms = 0;
 static uint64_t v_last_idr_pulse_ms = 0;
 static uint64_t v_last_ovf_log_ms = 0;
 static int v_idr_pulsed_once = 0;
+
+/* Focus off -> on makes the phone restart its encoder with SPS/PPS + IDR. Stamps cooldown at actual send time. */
+static void pulse_video_focus(const char *why)
+{
+    if (!send_focus_if_shown(0)) return;
+    lg("video: %s -> pulsing VideoFocus for a fresh IDR", why);
+    usleep(20000);
+    send_focus_if_shown(1);
+    pthread_mutex_lock(&vwr_lock);
+    v_last_idr_pulse_ms = mono_ms();
+    pthread_mutex_unlock(&vwr_lock);
+}
 static uint8_t v_sps_nal[2048];
 static size_t v_sps_nlen = 0;
 static uint8_t v_pps_nal[2048];
@@ -1170,30 +1317,93 @@ static void write_active_res_file(int is_480)
     }
 }
 
-static void vwr_flush_and_close_mode(int hide_val)
+/* Empty the queue (vwr_lock held). The phone still waits for an ACK of every removed packet: their identities go
+ * to acks[], to be sent by the caller AFTER unlocking. Returns how many. */
+static int vwr_drain_locked(vack_t acks[VWR_SLOTS])
 {
-    pid_t kpid = -1;
-    pthread_mutex_lock(&vwr_lock);
+    int n = 0;
     while (vwr_cnt > 0) {
-        free(vwr_q[vwr_head].buf);
-        vwr_q[vwr_head].buf = NULL;
+        vwr_item_t *it = &vwr_q[vwr_head];
+        if (it->need_ack) acks[n++] = it->ack;
+        it->need_ack = 0;
+        free(it->buf);
+        it->buf = NULL;
         vwr_head = (vwr_head + 1) % VWR_SLOTS;
         vwr_cnt--;
     }
-    if (hide_val >= 0) vwr_hidden = hide_val;
-    vwr_reset_req = 1;
-    vwr_gen++;
+    return n;
+}
+
+/* Reconcile ALL outstanding ACKs (queued + currently dequeued in-flight item) on CH_VIDEO STOP or
+ * replacement START BEFORE advancing v_av_gen / session[CH_VIDEO], so zero credits are ever leaked! */
+static void vwr_reconcile_acks_for_rollover(void)
+{
+    vack_t acks[VWR_SLOTS + 1];
+    int nack = 0;
+    pthread_mutex_lock(&vwr_lock);
+    nack = vwr_drain_locked(acks);
+    if (vwr_inflight_need) {
+        acks[nack++] = vwr_inflight_ack;
+        vwr_inflight_need = 0;
+    }
+    pthread_mutex_unlock(&vwr_lock);
+    send_video_acks(acks, nack);
+}
+
+/* Nothing but an IDR is decodable from here on (vwr_lock held) */
+static void vwr_await_idr_locked(void)
+{
     v_wait_next_idr = 1;
     v_wait_idr_ms = mono_ms();
     v_idr_pulsed_once = 0;
     v_need_sps_replay = 1;
-    kpid = vwr_active_pid;
-    pthread_cond_broadcast(&vwr_not_full);
+}
+
+/* The one gate for every IDR request (vwr_lock held): 1 = pulse VideoFocus now. Overflow, sink failure and
+ * vwr_thread's own retry all come through here, so no two pulses are ever closer than V_PULSE_COOLDOWN_MS. */
+static int vwr_idr_request_due_locked(uint64_t now)
+{
+    if (v_wait_idr_ms == 0) v_wait_idr_ms = now;
+    if (!v_idr_urgent && now - v_wait_idr_ms < (v_idr_pulsed_once ? V_PULSE_REPEAT_MS : V_PULSE_FIRST_MS)) return 0;
+    if (v_last_idr_pulse_ms != 0 && now - v_last_idr_pulse_ms < V_PULSE_COOLDOWN_MS) return 0;
+    v_idr_urgent = 0;
+    v_idr_pulsed_once = 1;
+    v_wait_idr_ms = now;
+    v_last_idr_pulse_ms = now;
+    return 1;
+}
+
+/* The decoder is gone (vwr_lock held): what is queued cannot be decoded any more, and a static screen sends
+ * nothing new by itself, so the request for an IDR is urgent. Returns the number of ACKs owed, see drain. */
+static int vwr_decoder_lost_locked(vack_t acks[VWR_SLOTS])
+{
+    vwr_active_pid = -1;
+    vwr_gen++;
+    v_drops += (unsigned long)vwr_cnt;
+    v_drops_sess += (unsigned long)vwr_cnt;
+    vwr_await_idr_locked();
+    v_idr_urgent = 1;
+    return vwr_drain_locked(acks);
+}
+
+static void vwr_flush_and_close_mode(int hide_val)
+{
+    vack_t acks[VWR_SLOTS];
+    pthread_mutex_lock(&vwr_lock);
+    int nack = vwr_drain_locked(acks);
+    if (hide_val >= 0) vwr_hidden = hide_val;
+    vwr_reset_req = 1;
+    vwr_gen++;
+    vwr_await_idr_locked();
+    v_idr_urgent = 0;           /* showing AA again (or a new session) brings an IDR by itself */
+    pid_t kpid = vwr_active_pid;
     pthread_cond_broadcast(&vwr_not_empty);
     pthread_mutex_unlock(&vwr_lock);
+    /* AppCamera safety: kill the decoder BEFORE any USB I/O, the ACKs below may have to wait for io_lock */
     if (kpid > 0) {
         if (kill(-kpid, SIGTERM) < 0 && errno == ESRCH) kill(kpid, SIGTERM);
     }
+    send_video_acks(acks, nack);
 }
 
 static void vwr_flush_and_close(void) { vwr_flush_and_close_mode(-1); }
@@ -1206,120 +1416,53 @@ static void arm_hwdec_sw_only(const char *reason)
     lg("video HW decode disabled (%s) -> staying in 720p SW ffdec_h264", reason);
 }
 
-/* Returns 1 if caller should pulse VideoFocus to request a fresh IDR keyframe */
-static int vwr_enqueue(const uint8_t *d, size_t dn, int add_aud)
+/* NAL types found in one packet, see h264_classify_annexb() */
+typedef struct { int idr, sps, pps, vcl, nonref; } nal_info_t;
+enum { VWR_QUEUED = 1, VWR_PULSE = 2, VWR_OVERFLOW = 4 };
+
+/* Queueing decision for vwr_enqueue() (vwr_lock held). Returns VWR_* bits; evicted packets go to acks[]. */
+static int vwr_enqueue_locked(const uint8_t *d, size_t dn, int add_aud, vack_t ack, const nal_info_t *ni,
+                              vack_t acks[VWR_SLOTS], int *nack)
 {
-    if (!video_cmd || !vwr_started_thread) return 0;
-    int has_idr = 0, has_sps = 0, has_pps = 0, has_vcl = 0, all_nonref = 0;
-    h264_classify_annexb(d, dn, &has_idr, &has_sps, &has_pps, &has_vcl, &all_nonref);
-    int has_sps_pps = (has_sps || has_pps);
     static const uint8_t h264_aud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xf0 };
-    int need_idr_pulse = 0;
+    int params_only = ((ni->sps || ni->pps) && !ni->vcl);
     uint64_t now = mono_ms();
 
-    pthread_mutex_lock(&vwr_lock);
-    if (has_sps_pps) h264_cache_sps_pps_locked(d, dn);
-    if (vwr_hidden || (host_app && !shown)) {
-        pthread_mutex_unlock(&vwr_lock);
-        return 0;
+    if (ni->sps || ni->pps) h264_cache_sps_pps_locked(d, dn);
+    if (!running || sess_broken || vwr_hidden || (host_app && !shown)) return 0;
+    if (v_wait_next_idr && !ni->idr) {
+        if (params_only) return 0;              /* cached above, replayed in front of the IDR */
+        v_drops++; v_drops_sess++;
+        return vwr_idr_request_due_locked(now) ? VWR_PULSE : 0;
     }
-    if (v_wait_next_idr && !has_idr) {
-        if (has_sps_pps && !has_vcl) {
-            pthread_mutex_unlock(&vwr_lock);
-            return 0;
-        }
-        v_drops++;
-        /* Never hammer Samsung/AA VideoFocus(0->1) at 500ms on momentary queue pressure (causes av ch3 restart storm!):
-         * - Urgent (actual sink restart): pulse once with >=2.5s cooldown.
-         * - Congestion wait_next_idr: wait >=4.0s for phone's natural IDR, then rate-limit pulses to >=6.0s. */
-        uint64_t pulse_delay = v_idr_pulsed_once ? 6000ULL : 4000ULL;
-        int cool_ok = (v_last_idr_pulse_ms == 0 || now - v_last_idr_pulse_ms >= 2500ULL);
-        if (v_idr_urgent && cool_ok) {
-            v_idr_urgent = 0;
-            v_idr_pulsed_once = 1;
-            v_wait_idr_ms = now;
-            v_last_idr_pulse_ms = now;
-            need_idr_pulse = 1;
-        } else if (v_wait_idr_ms == 0) {
-            v_wait_idr_ms = now;
-        } else if (now - v_wait_idr_ms >= pulse_delay && cool_ok) {
-            v_idr_pulsed_once = 1;
-            v_wait_idr_ms = now;
-            v_last_idr_pulse_ms = now;
-            need_idr_pulse = 1;
-        }
-        pthread_mutex_unlock(&vwr_lock);
-        return need_idr_pulse;
-    }
-
-    unsigned gen = vwr_gen;
-    if (vwr_cnt >= VWR_SLOTS && running && !sess_broken && !vwr_hidden) {
-        int wait_ms = (has_idr || has_sps_pps || !all_nonref) ? 250 : 12;
-        struct timespec ts;
-        if (vwr_cond_mono) {
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-        } else {
-            struct timeval tv;
-            gettimeofday(&tv, NULL);
-            ts.tv_sec = tv.tv_sec;
-            ts.tv_nsec = (long)tv.tv_usec * 1000L;
-        }
-        long nsec = ts.tv_nsec + (long)wait_ms * 1000000L;
-        ts.tv_sec += nsec / 1000000000L;
-        ts.tv_nsec = nsec % 1000000000L;
-        while (vwr_cnt >= VWR_SLOTS && running && !sess_broken && !vwr_hidden && vwr_gen == gen) {
-            if (pthread_cond_timedwait(&vwr_not_full, &vwr_lock, &ts) == ETIMEDOUT) break;
-        }
-    }
-    if (!running || sess_broken || vwr_hidden || (host_app && !shown) || vwr_gen != gen) {
-        pthread_mutex_unlock(&vwr_lock);
-        return 0;
-    }
-    if (vwr_cnt >= VWR_SLOTS) {
-        if (has_idr) {
+    if (vwr_cnt >= VWR_SLOTS) {                 /* only a phone that ignores max_unacked=3 gets here */
+        if (ni->idr) {
             /* Drain all older queued items so fresh IDR (+ cached SPS/PPS) enters cleanly */
-            while (vwr_cnt > 0) {
-                free(vwr_q[vwr_head].buf);
-                vwr_q[vwr_head].buf = NULL;
-                vwr_head = (vwr_head + 1) % VWR_SLOTS;
-                vwr_cnt--;
-                v_drops++;
-            }
-            vwr_head = vwr_tail = 0;
+            v_drops += (unsigned long)vwr_cnt;
+            v_drops_sess += (unsigned long)vwr_cnt;
+            *nack = vwr_drain_locked(acks);
             v_need_sps_replay = 1;
-        } else if (has_sps_pps && !has_vcl) {
+        } else if (params_only) {
             v_need_sps_replay = 1;
-            pthread_mutex_unlock(&vwr_lock);
-            return 0;
-        } else if (all_nonref) {
-            v_drops++;
-            pthread_mutex_unlock(&vwr_lock);
             return 0;
         } else {
-            int log_ovf = (v_last_ovf_log_ms == 0 || now - v_last_ovf_log_ms >= 5000ULL);
-            if (log_ovf) v_last_ovf_log_ms = now;
-            v_wait_next_idr = 1;
-            v_wait_idr_ms = now;
-            v_idr_pulsed_once = 0;
-            v_need_sps_replay = 1;
-            v_drops++;
-            pthread_mutex_unlock(&vwr_lock);
-            if (log_ovf) lg("video queue full (%d slots) -> waiting cleanly for next IDR", VWR_SLOTS);
-            return 0;
+            v_drops++; v_drops_sess++;
+            if (ni->nonref) return 0;           /* nothing refers to it: the stream stays decodable */
+            vwr_await_idr_locked();
+            if (v_last_ovf_log_ms != 0 && now - v_last_ovf_log_ms < 5000ULL) return 0;
+            v_last_ovf_log_ms = now;
+            return VWR_OVERFLOW;
         }
     }
-    int need_pre = (v_need_sps_replay || v_wait_next_idr || has_sps || has_pps);
-    int pre_sps = (has_idr && need_pre && !has_sps && v_sps_nlen > 0);
-    int pre_pps = (has_idr && need_pre && !has_pps && v_pps_nlen > 0);
+    int need_pre = (v_need_sps_replay || v_wait_next_idr || ni->sps || ni->pps);
+    int pre_sps = (ni->idr && need_pre && !ni->sps && v_sps_nlen > 0);
+    int pre_pps = (ni->idr && need_pre && !ni->pps && v_pps_nlen > 0);
     size_t pre = (pre_sps ? v_sps_nlen : 0) + (pre_pps ? v_pps_nlen : 0);
     size_t tot = pre + dn + (add_aud ? sizeof h264_aud : 0);
     uint8_t *cp = malloc(tot ? tot : 1);
     if (!cp) {
-        v_wait_next_idr = 1;
-        v_wait_idr_ms = now;
-        v_idr_pulsed_once = 0;
-        v_need_sps_replay = 1;
-        pthread_mutex_unlock(&vwr_lock);
+        v_drops++; v_drops_sess++;
+        vwr_await_idr_locked();
         return 0;
     }
     size_t p_off = 0;
@@ -1327,48 +1470,85 @@ static int vwr_enqueue(const uint8_t *d, size_t dn, int add_aud)
     if (pre_pps) { memcpy(cp + p_off, v_pps_nal, v_pps_nlen); p_off += v_pps_nlen; }
     if (dn) memcpy(cp + pre, d, dn);
     if (add_aud) memcpy(cp + pre + dn, h264_aud, sizeof h264_aud);
-    vwr_q[vwr_tail].buf = cp;
-    vwr_q[vwr_tail].len = tot;
-    vwr_q[vwr_tail].is_frame = add_aud;
-    vwr_q[vwr_tail].is_idr = has_idr;
-    vwr_q[vwr_tail].gen = gen;
+    vwr_item_t *it = &vwr_q[vwr_tail];
+    it->buf = cp;
+    it->len = tot;
+    it->is_frame = add_aud;
+    it->is_idr = ni->idr;
+    it->gen = vwr_gen;
+    it->need_ack = 1;                           /* vwr_thread owns the MediaAck from here on */
+    it->ack = ack;
     vwr_tail = (vwr_tail + 1) % VWR_SLOTS;
     vwr_cnt++;
-    if (has_idr) {
+    if (ni->idr) {
         v_wait_next_idr = 0;
         v_wait_idr_ms = 0;
         v_idr_pulsed_once = 0;
         v_idr_urgent = 0;
-        if ((has_sps || pre_sps) && (has_pps || pre_pps)) v_need_sps_replay = 0;
+        if ((ni->sps || pre_sps) && (ni->pps || pre_pps)) v_need_sps_replay = 0;
     }
     pthread_cond_signal(&vwr_not_empty);
+    return VWR_QUEUED;
+}
+
+/* Hand one video packet to vwr_thread. NEVER waits: audio, touch and HUD share this RX thread.
+ * MediaAck ownership: VWR_QUEUED means vwr_thread will ACK it once it is written; any other outcome (hidden,
+ * parameter sets only, waiting for an IDR, overflow, out of memory) has already been ACKed here.
+ * VWR_PULSE: the caller should call pulse_video_focus(), the cooldown has been checked. */
+static int vwr_enqueue(const uint8_t *d, size_t dn, int add_aud, vack_t ack)
+{
+    vack_t acks[VWR_SLOTS];
+    int nack = 0, res = 0;
+    if (video_cmd && vwr_started_thread) {
+        nal_info_t ni;
+        h264_classify_annexb(d, dn, &ni.idr, &ni.sps, &ni.pps, &ni.vcl, &ni.nonref);
+        pthread_mutex_lock(&vwr_lock);
+        res = vwr_enqueue_locked(d, dn, add_aud, ack, &ni, acks, &nack);
+        pthread_mutex_unlock(&vwr_lock);
+    }
+    send_video_acks(acks, nack);
+    if (!(res & VWR_QUEUED)) send_video_ack_safe(ack);
+    if (res & VWR_OVERFLOW) lg("video queue full (%d slots) -> waiting cleanly for next IDR", VWR_SLOTS);
+    return res;
+}
+
+/* vwr_thread is finished with a packet, written or dropped: free it and return its credit unless STOP/START already did */
+static void vwr_item_done(vwr_item_t *it)
+{
+    free(it->buf);
+    it->buf = NULL;
+    int do_ack = 0;
+    vack_t a = { 0, 0, 0 };
+    pthread_mutex_lock(&vwr_lock);
+    if (vwr_inflight_need) {
+        do_ack = 1;
+        a = vwr_inflight_ack;
+        vwr_inflight_need = 0;
+    }
     pthread_mutex_unlock(&vwr_lock);
-    return need_idr_pulse;
+    it->need_ack = 0;
+    if (do_ack) send_video_ack_safe(a);
 }
 
 static void vwr_handle_sink_failure(int *vfd_p, pid_t *vpid_p, int *broken_streak_p,
-                                    unsigned long *native_ok_p, unsigned cur_gen, int werr, const char *ctx_msg)
+                                    unsigned long *native_ok_p, unsigned cur_gen, int werr, int err,
+                                    const char *ctx_msg)
 {
     int intentional = 0;
     int do_pulse = 0;
+    vack_t acks[VWR_SLOTS];
+    int nack = 0;
     int vfd = *vfd_p;
     pid_t vpid = *vpid_p;
     *vfd_p = -1;
     *vpid_p = -1;
     *native_ok_p = 0;
-    lg("sink ch%d %s (errno=%d)", CH_VIDEO, ctx_msg, errno);
+    lg("sink ch%d %s (errno=%d)", CH_VIDEO, ctx_msg, err);
     pthread_mutex_lock(&vwr_lock);
     intentional = (vwr_hidden || vwr_reset_req || !running || vwr_gen != cur_gen);
-    if (!intentional) {
-        vwr_active_pid = -1;
-        vwr_gen++;
-        v_wait_next_idr = 1;
-        v_wait_idr_ms = mono_ms();
-        v_idr_pulsed_once = 0;
-        v_need_sps_replay = 1;
-        v_idr_urgent = 1;
-    }
+    if (!intentional) nack = vwr_decoder_lost_locked(acks);
     pthread_mutex_unlock(&vwr_lock);
+    send_video_acks(acks, nack);
     if (vfd >= 0) close(vfd);
     if (vpid > 0) reap_child_pg(vpid, 0);
     if (!intentional) {
@@ -1389,17 +1569,13 @@ static void vwr_handle_sink_failure(int *vfd_p, pid_t *vpid_p, int *broken_strea
                 *broken_streak_p = 0;
             }
         }
-        if (video_ready && shown && !dismissed && !sess_broken) {
-            do_pulse = 1;
-        }
+        /* Ask for an IDR unless one is already queued or a pulse went out <2.5s ago. In the second case
+         * v_idr_urgent stays set and vwr_thread (or the next P-frame) asks as soon as the cooldown is over. */
+        pthread_mutex_lock(&vwr_lock);
+        do_pulse = (v_idr_urgent && vwr_idr_request_due_locked(mono_ms()));
+        pthread_mutex_unlock(&vwr_lock);
     }
-    if (do_pulse) {
-        send_video_focus(0, 1);
-        usleep(20000);
-        if (video_ready && shown && !dismissed && !sess_broken) {
-            send_video_focus(1, 1);
-        }
-    }
+    if (do_pulse) pulse_video_focus("decoder restart");
     usleep(200000);
 }
 
@@ -1414,7 +1590,7 @@ static void *vwr_thread(void *arg)
     while (running) {
         pthread_mutex_lock(&vwr_lock);
         while (vwr_cnt == 0 && !vwr_reset_req && running) {
-            if (vfd >= 0) {
+            if (vfd >= 0 || v_idr_urgent) {     /* decoder health check / IDR request held by the cooldown */
                 struct timespec ts;
                 if (vwr_empty_mono) {
                     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1437,10 +1613,8 @@ static void *vwr_thread(void *arg)
         if (vwr_reset_req) {
             vwr_reset_req = 0;
             vwr_active_pid = -1;
-            v_wait_next_idr = 1;
-            v_wait_idr_ms = mono_ms();
-            v_idr_pulsed_once = 0;
-            v_need_sps_replay = 1;
+            /* vwr_flush_and_close_mode() armed "wait for an IDR" when it set the request. Do not arm it again
+             * here: an IDR accepted since then is in the queue, and all its P-frames would be thrown away. */
             pthread_mutex_unlock(&vwr_lock);
             if (vfd >= 0) { close(vfd); vfd = -1; }
             if (vpid > 0) { reap_child_pg(vpid, 0); vpid = -1; }
@@ -1450,30 +1624,35 @@ static void *vwr_thread(void *arg)
         }
         if (!running) { pthread_mutex_unlock(&vwr_lock); break; }
         if (vwr_cnt == 0) {
+            int do_pulse = (v_idr_urgent && vwr_idr_request_due_locked(mono_ms()));
             pthread_mutex_unlock(&vwr_lock);
+            if (do_pulse) pulse_video_focus("decoder restart (after cooldown)");
             if (vfd >= 0) {
                 struct pollfd pfd = { vfd, POLLOUT, 0 };
                 int pr = poll(&pfd, 1, 0);
                 if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                    vwr_handle_sink_failure(&vfd, &vpid, &broken_streak, &native_ok_frames, active_gen, -1, "idle POLLERR/HUP");
+                    vwr_handle_sink_failure(&vfd, &vpid, &broken_streak, &native_ok_frames, active_gen, -1, EPIPE,
+                                            "idle POLLERR/HUP");
                 }
             }
             continue;
         }
         vwr_item_t it = vwr_q[vwr_head];
         vwr_q[vwr_head].buf = NULL;
+        vwr_q[vwr_head].need_ack = 0;
+        vwr_inflight_need = it.need_ack;
+        vwr_inflight_ack = it.ack;
         vwr_head = (vwr_head + 1) % VWR_SLOTS;
         vwr_cnt--;
         int drop_stale = (vwr_hidden || it.gen != vwr_gen);
-        pthread_cond_signal(&vwr_not_full);
         pthread_mutex_unlock(&vwr_lock);
 
-        if (drop_stale || !video_cmd) { free(it.buf); continue; }
+        if (drop_stale || !video_cmd) { vwr_item_done(&it); continue; }
         if (vfd < 0) {
             pthread_mutex_lock(&vwr_lock);
             int cancel_spawn = (vwr_hidden || vwr_reset_req || it.gen != vwr_gen);
             pthread_mutex_unlock(&vwr_lock);
-            if (cancel_spawn) { free(it.buf); continue; }
+            if (cancel_spawn) { vwr_item_done(&it); continue; }
             unlink("/tmp/aa-active-dec");
             int fd = -1;
             int pid = spawn_sink_pg(video_cmd, &fd);
@@ -1487,7 +1666,7 @@ static void *vwr_thread(void *arg)
                 if (abort_new) {
                     close(fd);
                     reap_child_pg((pid_t)pid, 0);
-                    free(it.buf);
+                    vwr_item_done(&it);
                     continue;
                 }
                 vfd = fd; vpid = (pid_t)pid; active_gen = it.gen; native_ok_frames = 0;
@@ -1495,23 +1674,23 @@ static void *vwr_thread(void *arg)
                    video_res_enum == 1 ? "480p-A" : "720p-B");
             } else {
                 lg("sink ch%d: %s FAILED", CH_VIDEO, video_cmd);
+                vack_t acks[VWR_SLOTS];
                 pthread_mutex_lock(&vwr_lock);
-                v_wait_next_idr = 1;
-                v_wait_idr_ms = mono_ms();
-                v_idr_pulsed_once = 0;
-                v_need_sps_replay = 1;
+                int nack = vwr_decoder_lost_locked(acks);
                 pthread_mutex_unlock(&vwr_lock);
-                free(it.buf);
+                vwr_item_done(&it);
+                send_video_acks(acks, nack);
                 usleep(250000);
                 continue;
             }
         }
         uint64_t t0 = mono_ms();
         int werr = write_fd_timeout(vfd, it.buf, it.len, 3000);
+        int we = errno;
         uint64_t t1 = mono_ms();
-        free(it.buf);
+        vwr_item_done(&it);     /* the ACK goes out right after the write: this is what paces the phone */
         if (werr) {
-            vwr_handle_sink_failure(&vfd, &vpid, &broken_streak, &native_ok_frames, active_gen, werr,
+            vwr_handle_sink_failure(&vfd, &vpid, &broken_streak, &native_ok_frames, active_gen, werr, we,
                                     werr == -2 ? "stalled >3s" : "broken");
         } else {
             broken_streak = 0;
@@ -1597,9 +1776,7 @@ static void set_shown(int on)
     } else {
         pthread_mutex_lock(&vwr_lock);
         vwr_hidden = 0;
-        v_wait_next_idr = 1;
-        v_wait_idr_ms = mono_ms();
-        v_need_sps_replay = 1;
+        vwr_await_idr_locked();
         pthread_mutex_unlock(&vwr_lock);
         shown = 1;
         v_stats_reset = 1;
@@ -2252,7 +2429,11 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
             lg("av channel %d setup (max_unacked=%d)", ch, ch == CH_VIDEO ? 3 : 1);
             break;
         case 0x8001:            /* start */
+            if (ch == CH_VIDEO) vwr_reconcile_acks_for_rollover();
+            pthread_mutex_lock(&io_lock);           /* vwr_thread compares it in send_video_ack_safe() */
             session[ch] = pb_get(p, n, 1, &v) ? (int)v : 0;
+            if (ch == CH_VIDEO) v_av_gen++;
+            pthread_mutex_unlock(&io_lock);
             lg("av channel %d start session %d", ch, session[ch]);
             if (ch == CH_VIDEO) {
                 v_stats_reset = 1;
@@ -2262,7 +2443,12 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
             break;
         case 0x8002:
             lg("av channel %d stop", ch);
-            if (ch == CH_SPEECH || ch == CH_SYSTEM) {
+            if (ch == CH_VIDEO) {
+                vwr_reconcile_acks_for_rollover();
+                pthread_mutex_lock(&io_lock);
+                v_av_gen++;
+                pthread_mutex_unlock(&io_lock);
+            } else if (ch == CH_SPEECH || ch == CH_SYSTEM) {
                 voice_on_stop(ch);
             }
             break;
@@ -2277,58 +2463,57 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
             break;
         }
         case 0x0000: case 0x0001: {   /* media (0 = with 8-byte timestamp) */
-            static unsigned long v_frames, v_bytes, v_gap_sum_ms;
-            static uint64_t v_last_ack_ms, v_win_ms;
+            /* v_rx = frames received, v_frames / v_bytes = those that really went to the decoder */
+            static unsigned long v_rx, v_frames, v_bytes, v_gap_sum_ms;
+            static uint64_t v_last_rx_ms, v_win_ms;
             const uint8_t *d = p; size_t dn = n;
             if (id == 0 && dn >= 8) { d += 8; dn -= 8; }
             if (ch == CH_VIDEO) {
                 if (v_stats_reset) {
                     v_stats_reset = 0;
-                    v_frames = v_bytes = v_gap_sum_ms = 0;
-                    v_last_ack_ms = v_win_ms = 0;
+                    v_rx = v_frames = v_bytes = v_gap_sum_ms = 0;
+                    v_last_rx_ms = v_win_ms = 0;
                     pthread_mutex_lock(&vwr_lock);
-                    v_wr_sum_ms = v_wr_max_ms = v_wr_cnt = v_drops = 0;
+                    v_wr_sum_ms = v_wr_max_ms = v_wr_cnt = 0;  /* NOT v_drops: no drop may go unreported */
                     pthread_mutex_unlock(&vwr_lock);
                 }
                 if (id == 0) {
                     uint64_t t0_ms = mono_ms();
-                    if (v_last_ack_ms && t0_ms >= v_last_ack_ms) {
-                        uint64_t g = t0_ms - v_last_ack_ms;
+                    if (v_last_rx_ms && t0_ms >= v_last_rx_ms) {
+                        uint64_t g = t0_ms - v_last_rx_ms;
                         if (g < 2000) v_gap_sum_ms += (unsigned long)g;
                     }
                 }
                 /* P0 AppCamera safety: pass hidden frames through vwr_enqueue ONLY so SPS/PPS stay cached;
-                 * vwr_enqueue returns immediately without queueing or pulsing while hidden. */
-                int need_idr = vwr_enqueue(d, dn, id == 0);
-                pb_int(&b, 1, session[ch]); pb_int(&b, 2, 1); send_pb(ch, 0, 0x8004, &b);
-                if (need_idr && video_ready && shown && !dismissed && !sess_broken) {
-                    lg("video wait_next_idr -> pulsing VideoFocus for fresh IDR");
-                    send_video_focus(0, 1);
-                    usleep(20000);
-                    if (video_ready && shown && !dismissed && !sess_broken) {
-                        send_video_focus(1, 1);
-                    }
-                }
+                 * vwr_enqueue returns immediately without queueing or pulsing while hidden.
+                 * No MediaAck here: vwr_enqueue() and vwr_thread send exactly one per packet. */
+                pthread_mutex_lock(&io_lock);
+                vack_t cur_ack = { session[ch], v_transport_gen, v_av_gen };
+                pthread_mutex_unlock(&io_lock);
+                int vr = vwr_enqueue(d, dn, id == 0, cur_ack);
+                if (vr & VWR_PULSE) pulse_video_focus("still no IDR in the stream");
                 if (id == 0) {
                     uint64_t t1_ms = mono_ms();
-                    v_last_ack_ms = t1_ms;
+                    v_last_rx_ms = t1_ms;
                     if (!v_win_ms) v_win_ms = t1_ms;
-                    v_frames++; v_bytes += (unsigned long)dn;
+                    v_rx++;
+                    if (vr & VWR_QUEUED) { v_frames++; v_bytes += (unsigned long)dn; }
                     uint64_t dt_ms = t1_ms >= v_win_ms ? (t1_ms - v_win_ms) : 0;
                     if (dt_ms >= 5000) {
                         double fps = (double)v_frames * 1000.0 / (double)dt_ms;
                         double kbps = (double)v_bytes * 8.0 / (double)dt_ms;
-                        unsigned long avg_gap = v_frames ? (v_gap_sum_ms / v_frames) : 0;
+                        unsigned long avg_gap = v_rx ? (v_gap_sum_ms / v_rx) : 0;
                         pthread_mutex_lock(&vwr_lock);
                         unsigned long avg_wr = v_wr_cnt ? (v_wr_sum_ms / v_wr_cnt) : 0;
                         unsigned long max_wr = v_wr_max_ms;
-                        unsigned long drops = v_drops;
+                        unsigned long drops = v_drops, drops_sess = v_drops_sess;
                         int qlen = vwr_cnt;
                         v_wr_sum_ms = v_wr_max_ms = v_wr_cnt = v_drops = 0;
                         pthread_mutex_unlock(&vwr_lock);
-                        lg("video stats: mode=%s fps=%.1f frames=%lu kbps=%.0f wr=%lu/%lums gap=%lums q=%d drops=%lu",
-                           video_res_enum == 1 ? "480p-A" : "720p-B", fps, v_frames, kbps, avg_wr, max_wr, avg_gap, qlen, drops);
-                        v_win_ms = t1_ms; v_frames = 0; v_bytes = 0; v_gap_sum_ms = 0;
+                        lg("video stats: mode=%s fps=%.1f frames=%lu rx=%lu kbps=%.0f wr=%lu/%lums gap=%lums q=%d "
+                           "drops=%lu (session %lu)", video_res_enum == 1 ? "480p-A" : "720p-B", fps, v_frames, v_rx,
+                           kbps, avg_wr, max_wr, avg_gap, qlen, drops, drops_sess);
+                        v_win_ms = t1_ms; v_rx = 0; v_frames = 0; v_bytes = 0; v_gap_sum_ms = 0;
                     }
                 }
             } else if (ch == CH_SPEECH || ch == CH_SYSTEM) {
@@ -2575,12 +2760,10 @@ int main(int argc, char **argv)
         pthread_condattr_t ca;
         if (pthread_condattr_init(&ca) == 0) {
             if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0) {
-                if (pthread_cond_init(&vwr_not_full, &ca) == 0) vwr_cond_mono = 1;
                 if (pthread_cond_init(&vwr_not_empty, &ca) == 0) vwr_empty_mono = 1;
             }
             pthread_condattr_destroy(&ca);
         }
-        if (!vwr_cond_mono) pthread_cond_init(&vwr_not_full, NULL);
         if (!vwr_empty_mono) pthread_cond_init(&vwr_not_empty, NULL);
     }
     pthread_t th;
@@ -2614,6 +2797,9 @@ int main(int argc, char **argv)
         else usb_open();
         pthread_mutex_lock(&io_lock);
         sess_broken = sess_done = 0; tls_up = tls_ready = 0; input_open = 0; video_ready = 0; dismissed = 0; sensor_night_open = 0;
+        session[CH_VIDEO] = -1;
+        v_transport_gen++;
+        v_av_gen++;
         rxq.n = tls_in.n = tls_out.n = 0;
         for (int i = 0; i < 256; i++) asm_[i].n = 0;
         mbedtls_ssl_session_reset(&ssl);
@@ -2623,10 +2809,12 @@ int main(int argc, char **argv)
         v_sps_nlen = 0;
         v_pps_nlen = 0;
         v_need_sps_replay = 0;
+        v_wait_idr_ms = 0;              /* V_PULSE_FIRST_MS must not count from the last teardown */
         v_idr_pulsed_once = 0;
         v_idr_urgent = 0;
         v_last_idr_pulse_ms = 0;
         v_last_ovf_log_ms = 0;
+        v_drops = v_drops_sess = 0;
         native_fail_cnt = 0;
         pthread_mutex_unlock(&vwr_lock);
         voice_session_live = 1;
@@ -2653,9 +2841,15 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&voice_lock);
         vwr_flush_and_close();
         for (int i = 0; i < 8; i++) close_sink_sync(i, 0);
-        mix_set(CH_SPEECH, 0); mix_set(CH_SYSTEM, 0);   /* never leave the speakers on the mix */
+        pthread_mutex_lock(&mix_lock);                  /* never leave the speakers on the mix */
+        audio_gen[CH_SPEECH]++; audio_gen[CH_SYSTEM]++; /* voids a re-open that voice_thread is about to do */
+        mix_set_locked(CH_SPEECH, 0); mix_set_locked(CH_SYSTEM, 0);
+        pthread_mutex_unlock(&mix_lock);
         hud_send("reset\n");                            /* clear HUD arrow/text if we turned it on */
-        lg("session %d over%s", n, sess_done ? " (phone shut down)" : "");
+        pthread_mutex_lock(&vwr_lock);
+        unsigned long drops = v_drops_sess;
+        pthread_mutex_unlock(&vwr_lock);
+        lg("session %d over%s, video drops=%lu", n, sess_done ? " (phone shut down)" : "", drops);
         if (once) break;
         sleep(1);
     }

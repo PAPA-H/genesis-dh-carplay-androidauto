@@ -617,6 +617,8 @@ def disable_usb_suspend(dev_dir):
     _usb_tuned.add(dev_dir)
 
 _last_dmesg_ts = [0.0]
+_DMESG_STAMP = re.compile(r'^(?:<\d+>)?\[\s*\d+\.\d+\]\s*')
+_DMESG_USB_KEYS = ('usb ', 'ehci', 'ohci', 'hub ', 'over-current', '18d1', '04e8', '05ac', 'idvendor=1314', '1314:')
 def dump_dmesg_usb(tag):
     now = time.time()
     if now - _last_dmesg_ts[0] < 30.0:
@@ -630,13 +632,90 @@ def dump_dmesg_usb(tag):
         if not isinstance(out, str):
             out = out.decode('ascii', 'ignore')
         lines = out.splitlines()
-        keys = ('usb', 'ehci', 'ohci', 'uhci', 'hub', 'over-current', 'reset', 'disconnect', 'ucs', '18d1', '04e8', '1314')
-        hit = [ln for ln in lines if any(k in ln.lower() for k in keys)]
+        # Match the message only: a time stamp like [ 1008.513148] must never pass for the 1314 dongle
+        hit = [ln for ln in lines if any(k in _DMESG_STAMP.sub('', ln).lower() for k in _DMESG_USB_KEYS)]
         tail = hit[-12:] if hit else lines[-8:]
         for ln in tail:
             log('dmesg(%s): %s' % (tag, ln))
     except Exception:
         pass
+
+# ---------- ALSA snapshot: who holds plughw:0,0, and is Line-Out on? ----------
+# One compact line per show / hide / USB drop, so that a silent drive can be explained afterwards. Read-only (NEVER
+# changes the mixer), and on its own daemon thread: the main loop (AppCamera!) never waits for /proc or amixer.
+_snap_lock = threading.Lock()
+_snap = {'tag': '', 'run': False, 'last': 0.0}
+
+def _read_short(path):
+    try:
+        f = open(path, 'r')
+        try:
+            return f.read(1024)
+        finally:
+            f.close()
+    except Exception:
+        return ''
+
+def _run_bounded(argv, limit_s):
+    # stdout of a short helper ('' on failure), killed after limit_s even if the clock jumps
+    try:
+        dn = open('/dev/null', 'r+')
+        try:
+            p = subprocess.Popen(argv, stdin=dn, stdout=subprocess.PIPE, stderr=dn, close_fds=True)
+        finally:
+            dn.close()
+        end = time.time() + limit_s
+        while p.poll() is None and 0.0 <= end - time.time() <= limit_s:
+            time.sleep(0.02)
+        if p.poll() is None:
+            p.kill()
+        out = p.stdout.read()
+        p.stdout.close()
+        p.wait()
+        return out if isinstance(out, str) else out.decode('ascii', 'ignore')
+    except Exception:
+        return ''
+
+def _alsa_snap(tag):
+    st = _read_short('/proc/asound/card0/pcm0p/sub0/status')
+    m = re.search(r'state:\s*(\S+)', st)
+    pcm = m.group(1) if m else (st.strip()[:16] or '?')     # plain 'closed' when nobody has it open
+    owner = '-'
+    m = re.search(r'owner_pid\s*:\s*(\d+)', st)
+    if m:
+        owner = '%s(%s)' % (_read_short('/proc/%s/comm' % m.group(1)).strip() or '?', m.group(1))
+    m = re.search(r':\s*values=(\S+)', _run_bounded(['amixer', '-c', '0', 'cget', 'numid=3'], 0.6))
+    log('alsa(%s): pcm0p=%s owner=%s Line-Out=%s' % (tag, pcm, owner, m.group(1) if m else '?'))
+
+def _snap_worker():
+    while True:
+        # 0.3s: let the main loop finish the switch first. Snapshots stay >= 2s apart, the newest event wins.
+        time.sleep(min(2.0, max(0.3, 2.0 - (time.time() - _snap['last']))))
+        with _snap_lock:
+            tag = _snap['tag']
+            _snap['tag'] = ''
+        _snap['last'] = time.time()
+        try:
+            _alsa_snap(tag)
+        except Exception:
+            pass
+        with _snap_lock:
+            if not _snap['tag']:
+                _snap['run'] = False
+                return
+
+def log_alsa_snap(tag):
+    with _snap_lock:
+        _snap['tag'] = tag
+        if _snap['run']:
+            return
+        _snap['run'] = True
+    try:
+        t = threading.Thread(target=_snap_worker)
+        t.daemon = True
+        t.start()
+    except Exception:
+        _snap['run'] = False
 
 def is_usb_connected():
     for vf in glob.glob('/sys/bus/usb/devices/*/idVendor'):
@@ -736,8 +815,30 @@ class XAnyEvent(ctypes.Structure):
         ('pad', c_long * 24),
     ]
 
+class XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ('type', c_int), ('serial', c_ulong), ('send_event', c_int),
+        ('display', c_void_p), ('window', c_ulong),
+        ('root', c_ulong), ('subwindow', c_ulong), ('time', c_ulong),
+        ('x', c_int), ('y', c_int), ('x_root', c_int), ('y_root', c_int),
+        ('state', c_uint), ('keycode', c_uint), ('same_screen', c_int),
+    ]
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ('type', c_int), ('display', c_void_p), ('resourceid', c_ulong), ('serial', c_ulong),
+        ('error_code', ctypes.c_ubyte), ('request_code', ctypes.c_ubyte), ('minor_code', ctypes.c_ubyte),
+    ]
+
 ERRCB = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)
+xerr_state = {'code': 0}
 def _ignore_err(d, e):
+    # Never fatal (windows come and go), but set_dis_xgrab() needs to know if its request failed
+    try:
+        if e:
+            xerr_state['code'] = int(XErrorEvent.from_address(e).error_code)
+    except Exception:
+        pass
     return 0
 _err_cb = ERRCB(_ignore_err)
 
@@ -785,6 +886,7 @@ libx.XConnectionNumber.restype = c_int
 libx.XConnectionNumber.argtypes = [c_void_p]
 libx.XGrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong, c_int, c_int, c_int]
 libx.XUngrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong]
+libx.XUngrabKeyboard.argtypes = [c_void_p, c_ulong]
 
 def pack_rgb(depth, r, g, b):
     if depth == 16:
@@ -1702,23 +1804,58 @@ def main():
     # X11 passive grab ONLY for the 6 DIS nav keys (Click 82, Back 36, Tilt 72/80/75/77 -> evdev + 8)
     # while AA is visible so clicking DIS never also plays/launches hidden OEM Radio/MediaPlayer!
     # NEVER touches HOME(37), MAP(33), POWER, CAMERA, or evdev EVIOCGRAB; uses GrabModeAsync(1).
+    # EVERY way out of AA must end in set_dis_xgrab(False): deactivate(), AppCamera, USB loss, lost video, exit.
     DIS_X11_KEYCODES = (90, 44, 80, 88, 83, 85)
     dis_xgrab_on = [False]
+    grabbed_dis_kcs = set()     # keys the X server really gave us (BadAccess: another client already has the key)
+    dis_grab_logged = ['']
+    dis_key_seen = [False]
     def set_dis_xgrab(want):
         if MODE != 'aa':
             return
         w = bool(want)
         if w == dis_xgrab_on[0]:
             return
+        dis_xgrab_on[0] = w
         try:
-            for kc in DIS_X11_KEYCODES:
-                if w:
+            if w:
+                failed = []
+                libx.XSync(dpy, 0)      # flush out errors of earlier requests: they are not ours
+                for kc in DIS_X11_KEYCODES:
+                    xerr_state['code'] = 0
                     libx.XGrabKey(dpy, kc, 1 << 15, root, 0, 1, 1)  # AnyModifier, GrabModeAsync
-                else:
+                    libx.XSync(dpy, 0)
+                    err = xerr_state['code']
+                    if err == 0:
+                        grabbed_dis_kcs.add(kc)
+                    else:
+                        failed.append('%d:%s' % (kc, 'BadAccess' if err == 10 else 'error %d' % err))
+                res = 'ok=%s failed=%s' % (sorted(grabbed_dis_kcs), failed)
+                if res != dis_grab_logged[0]:       # once per boot, and again only if the outcome changes
+                    dis_grab_logged[0] = res
+                    log('DIS key grab (X keycode = evdev + 8): %s' % res)
+            elif grabbed_dis_kcs:
+                for kc in list(grabbed_dis_kcs):
                     libx.XUngrabKey(dpy, kc, 1 << 15, root)
-            dis_xgrab_on[0] = w
+                # A key held down right now has an ACTIVE keyboard grab, which XUngrabKey alone does not end
+                libx.XUngrabKeyboard(dpy, 0)
+                grabbed_dis_kcs.clear()
+                libx.XSync(dpy, 0)
         except Exception:
-            pass
+            log('DIS key grab(%d) error: %s' % (1 if w else 0, sys.exc_info()[1]))
+
+    def note_dis_keypress(ev):
+        # First grabbed key press of this boot: proves in the car log that the X11 grab really receives DIS clicks
+        if ev.type == 2 and not dis_key_seen[0]:
+            dis_key_seen[0] = True
+            kc = int(XKeyEvent.from_address(ctypes.addressof(ev)).keycode)
+            log('first grabbed DIS KeyPress on root: keycode=%d (evdev %d)' % (kc, kc - 8))
+
+    def dis_absorbs(cls, have_stock_win):
+        # Safe allowlist regardless of XGrabKey result: always yield to OEM media/TV/phone/camera/standby
+        # so competing OEM audio or Overlay2 apps never fight AA in the background!
+        return cls in ('AppHomeMenu', 'AppNavi')
+
     KNOWN_STOCK_CLASSES = set([
         'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
         'AppStandBy', 'AppPhone', 'AppBluetooth', 'AppDmb', 'AppMobileTv', 'UIStateManagerDaemon',
@@ -1779,7 +1916,9 @@ def main():
     def deactivate(reason, resume_now=True):
         if user_active or host_mapped or init_mapped or marker_mapped:
             log('deactivate: %s' % reason)
+            log_alsa_snap('hide')
         set_ui_shown(False)
+        set_dis_xgrab(False)
         state['user_active'] = False
         state['send_vr_key'] = False
         state['aa_navi_dirty'] = False
@@ -1817,6 +1956,8 @@ def main():
                     draw_vol()
                 elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                     draw_nvol()
+                elif ev.window == root and ev.type == 2:
+                    note_dis_keypress(ev)
 
             # Tail dhcp.log for CarPlay native Exit, iPhone disconnect, & BT audio
             cp_exit_requested = False
@@ -1838,6 +1979,7 @@ def main():
                     if was_connected:
                         if usb_miss_since <= 0.0 or now_usb < usb_miss_since:
                             usb_miss_since = now_usb
+                            log_alsa_snap('usb gone')
                         elif now_usb - usb_miss_since >= 11.0:
                             was_connected = False
                             usb_miss_since = 0.0
@@ -1850,16 +1992,18 @@ def main():
             if (not prev_connected) and connected and MODE == 'aa':
                 auto_activate_pending = True
                 aa_manual_exit = False
+            usb_just_dropped = False
             if prev_connected and (not connected):
                 auto_activate_pending = False
                 camera_resume_pending = False
                 camera_resume_at = 0.0
                 aa_manual_exit = False
                 session_lost = False
-                dump_dmesg_usb('usb_drop')
+                usb_just_dropped = True
             prev_connected = connected
 
             if not connected:
+                set_dis_xgrab(False)
                 _usb_tuned.clear()
                 if user_active or state['ui_shown'] or btn_mapped or nvol_mapped or host_mapped or init_mapped or vol_state['mapped']:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('USB disconnected')
@@ -1870,6 +2014,9 @@ def main():
                     state['trigger_deactivate'] = False
                     stock_dismissed = False
                     libx.XSync(dpy, 0)
+                if usb_just_dropped:
+                    dump_dmesg_usb('usb_drop')
+                    log_alsa_snap('usb drop')
                 time.sleep(0.5)
                 continue
 
@@ -1921,22 +2068,10 @@ def main():
                 if viewable:
                     top_view_win = w
 
-                # Fast-path our already-identified video window (saves XGetClassHint+XFetchName every tick;
-                # still re-audited every 1.0s and always checked immediately on any new window!)
-                if w == prev_real_video and (not do_cls_audit) and attr.width >= 320 and attr.height >= 240:
-                    real_video = w
-                    real_video_viewable = viewable
-                    if viewable and (attr.x != 0 or attr.y != 0 or attr.width != SCR_W or attr.height != SCR_H):
-                        now_r = time.time()
-                        if now_r - last_vid_resize_ts >= 1.0:
-                            libx.XMoveResizeWindow(dpy, w, 0, 0, SCR_W, SCR_H)
-                            last_vid_resize_ts = now_r
-                    continue
-
-                # SAFETY-CRITICAL: Always query uncached/new windows immediately (AppCamera detected <=40ms!),
-                # and re-audit all viewable fullscreen windows every 1.0s against hypothetical WM_CLASS mutation.
+                # SAFETY-CRITICAL: NEVER bypass or cache WM_CLASS on ANY visible fullscreen window (including
+                # prev_real_video in case of XID reuse/rename): AppCamera must ALWAYS be detected on this very scan!
                 is_full = (attr.width >= SCR_W - 80 and attr.height >= SCR_H - 40)
-                wpair = None if (viewable and is_full and do_cls_audit) else win_cls_cache.get(w)
+                wpair = None if (viewable and is_full) else win_cls_cache.get(w)
                 if not wpair:
                     c_cls, c_name = x_get_classes(dpy, w)
                     if c_cls or c_name:
@@ -1995,8 +2130,12 @@ def main():
             # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera):
             # drop touch grab + unmap ALL overlays + XSync FIRST, THEN resume opt-in AppNavi!
             if camera_up:
-                set_dis_xgrab(False)
                 set_ui_shown(False)
+                if real_video and real_video_viewable:
+                    # Uncover the camera picture first: the DIS grab release waits for an X round trip
+                    libx.XUnmapWindow(dpy, real_video)
+                    libx.XFlush(dpy)
+                set_dis_xgrab(False)
                 camera_resume_at = 0.0
                 if not was_camera_up:
                     recent_sw = (0.0 <= time.time() - last_stock_switch_ts <= 1.5) and (not aa_manual_exit)
@@ -2004,8 +2143,6 @@ def main():
                         camera_resume_pending = True
                         log('AppCamera entered: armed auto-resume to %s after reverse' % MODE)
                     was_camera_up = True
-                if real_video and real_video_viewable:
-                    libx.XUnmapWindow(dpy, real_video)
                 if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('AppCamera active', resume_now=False)
                     vid_lost_since = 0.0
@@ -2071,6 +2208,7 @@ def main():
                 elif time.time() - last_deactivate_ts >= 0.5:
                     state['trigger_activate'] = False
                     log('activating %s via switch/auto' % MODE)
+                    log_alsa_snap('activate')
                     user_active = True
                     state['user_active'] = True
                     just_activated = True
@@ -2129,10 +2267,9 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                elif stock_changed and MODE == 'aa' and (top_stock_cls in ('AppHomeMenu', 'AppNavi')) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
-                    # DIS jog click/back/tilt also reached hidden background AppHomeMenu/AppNavi:
-                    # keep AA on top, but ALWAYS yield to AppPhone/AppBluetooth/AppMobileTv/AppRadio/AppMediaPlayer
-                    # so competing OEM media/overlay apps never fight EMGD Overlay2 or audio routing!
+                elif stock_changed and MODE == 'aa' and state['ui_shown'] and dis_absorbs(top_stock_cls, bool(cur_stock_full)) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
+                    # DIS jog click/back/tilt also reached a hidden background OEM app: keep AA on top (see dis_absorbs).
+                    # Only while AA is on screen: during the 3s grace the driver sees, and controls, the stock UI.
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
@@ -2166,6 +2303,14 @@ def main():
                         now_vl = time.time()
                         if vid_lost_since <= 0.0 or now_vl < vid_lost_since:
                             vid_lost_since = now_vl
+                            # No picture, no input: the driver sees the stock UI now, so touch, DIS keys, and opt-in
+                            # AppNavi must be restored at once. Only host_win + init_win stay up for aahu recovery.
+                            set_ui_shown(False)
+                            set_dis_xgrab(False)
+                            resume_appnavi('video lost grace')
+                            hide_vol()
+                            nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                            libx.XFlush(dpy)
                             log('video window disappeared -> holding host for 3.0s decoder-recovery grace')
                         elif now_vl - vid_lost_since >= 3.0:
                             vid_lost_since = 0.0
@@ -2200,6 +2345,8 @@ def main():
                     init_pulse_resume_at = 0.0
                     if real_video_viewable:
                         video_was_live = True
+                        if not state['ui_shown']:
+                            log_alsa_snap('show')
                         set_ui_shown(True)
                         if btn_mapped: btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     else:
@@ -2207,6 +2354,7 @@ def main():
                         if user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
                             user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for unmapped video')
                 else:
+                    set_ui_shown(False)         # never hold touch or DIS keys without a picture on screen
                     if init_pulse_resume_at > 0.0:
                         if now >= init_pulse_resume_at:
                             init_mapped = set_init(True)
@@ -2217,8 +2365,8 @@ def main():
                         init_mapped = set_init(True)
                         if init_start_ts == 0.0:
                             init_start_ts = now
-                    elif (not init_pulsed) and (now - init_start_ts >= 5.5):
-                        # Non-blocking 0.5s VideoFocus pulse (never blocks AppCamera detection!)
+                    elif (not init_pulsed) and (MODE != 'aa' or vid_lost_since <= 0.0) and (now - init_start_ts >= 5.5):
+                        # Non-blocking 0.5s VideoFocus pulse (never bypasses aahu.c's cooldown during decoder recovery!)
                         log('pulsing VideoFocus to request fresh H.264 IDR keyframe')
                         init_mapped = set_init(False)
                         init_pulse_resume_at = now + 0.5
@@ -2299,7 +2447,7 @@ def main():
             # Event-driven wait on X11 fd (SubstructureNotifyMask wakes in <=40ms on AppCamera / app switches;
             # throttles background ConfigureNotify spam from hidden stock apps so dh-ui stays <2% CPU!)
             libx.XFlush(dpy)
-            wait_s = 0.08 if (vol_state['mapped'] or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0) else 0.20
+            wait_s = 0.08 if (vol_state['mapped'] or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0) else 0.10
             if x_fd >= 0:
                 end_w = time.time() + wait_s
                 while state['running']:
@@ -2335,6 +2483,8 @@ def main():
                             draw_vol()
                         elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                             draw_nvol()
+                        elif ev.window == root and ev.type == 2:
+                            note_dis_keypress(ev)
                         elif ev.window == root and 16 <= ev.type <= 26:
                             child_xid = ctypes.c_ulong(ev.pad[0]).value
                             if child_xid not in our_wins:

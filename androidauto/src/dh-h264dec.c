@@ -15,6 +15,11 @@
  * - SysV SHM zero-leak IPC_RMID before XShmAttach (with Xorg fallback), XShmCompletionEvent pacing
  *   with first-put XError verification & auto-adaptive XSync fallback, black aspect-border painter
  *   with colorkey-inside-video-rect safety.
+ * - Strict one-in-flight Overlay2 rule: every put (Expose redraws included) goes through
+ *   wait_overlay_idle(); X events only set flags and never put an image themselves.
+ * - Adaptive presentation pacer: 24/20/15/12 FPS from decode-time EMA + overlay refusals (or fixed with
+ *   -f N). A frame that arrives early skips both the 1.38MB SHM copy and XvShmPutImage; the newest one is
+ *   kept and flushed as soon as it is due, so a static screen always settles on its final frame.
  *
  * Exit codes:
  *   0      normal EOF / SIGTERM / SIGINT / DestroyNotify
@@ -310,6 +315,8 @@ typedef struct {
     int saw_shm_completion;
     int need_put_verify;
     int bg_dirty;
+    int expose_redraw;        /* Expose seen: main loop re-puts last_presented once the overlay is idle */
+    uint64_t last_present_ms; /* when a NEW frame was last shown (pacer reference; redraws do not count) */
     int last_dx, last_dy;
     unsigned int last_dw, last_dh;
     int last_bg_w, last_bg_h;
@@ -387,6 +394,8 @@ static void xv_destroy_bufs(xv_ctx_t *xv)
     }
     xv->src_w = xv->src_h = 0;
     xv->last_presented = -1;
+    xv->last_present_ms = 0;
+    xv->expose_redraw = 0;
     xv->consec_skips = 0;
     xv->need_put_verify = 0;
 }
@@ -885,75 +894,72 @@ static void paint_background(xv_ctx_t *xv, int dx, int dy, unsigned int dw, unsi
     xv->bg_dirty = 0;
 }
 
-static void drain_x_events(xv_ctx_t *xv);
+#define OVERLAY_WAIT_MS       12    /* steady state: never stall the decoder longer than this */
+#define OVERLAY_PROBE_WAIT_MS 200   /* only until the first ShmCompletion proves this Xv driver sends them */
 
-/* EMGD 1.18 Overlay2 supports ONLY ONE in-flight XvShmPutImage at a time (a 2nd overlapping put triggers
- * kernel "Overlay2 Check failed" flood & screen flicker!). Wait boundedly until no other buffer is in-flight.
- * Returns 0 if idle, 1 if still busy (caller should skip cleanly), -21 on fatal XError. */
-static int wait_overlay_idle(xv_ctx_t *xv, int skip_idx)
+/* 1 while the X server still owns any SHM buffer (XSync pacing finishes each put synchronously) */
+static int xv_any_in_flight(const xv_ctx_t *xv)
 {
-    if (xv->use_xsync_pacing) return 0;
-    drain_x_events(xv);
-    if (!xv->mapped || !xv->port_grabbed) return 1;
-    int busy = 0;
-    for (int i = 0; i < NUM_SHM_BUFS; i++) {
-        if (i != skip_idx && xv->buf[i].in_flight) { busy = 1; break; }
-    }
-    if (!busy) return 0;
-
-    int xfd = X.p_ConnectionNumber(xv->dpy);
-    uint64_t wait_ms = (!xv->saw_shm_completion) ? 200ULL : 35ULL;
-    uint64_t limit_ms = mono_ms() + wait_ms;
-    while (!g_quit && xv->mapped && xv->port_grabbed) {
-        drain_x_events(xv);
-        if (!xv->mapped || !xv->port_grabbed) return 1;
-        busy = 0;
-        for (int i = 0; i < NUM_SHM_BUFS; i++) {
-            if (i != skip_idx && xv->buf[i].in_flight) { busy = 1; break; }
-        }
-        if (!busy) return 0;
-        uint64_t now = mono_ms();
-        if (now >= limit_ms) break;
-        int rem = (int)(limit_ms - now);
-        if (rem > 35) rem = 35;
-        struct pollfd pfd = { xfd, POLLIN, 0 };
-        poll(&pfd, 1, rem);
-    }
-    if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
-        g_xerr = 0;
-        X.XSync(xv->dpy, False);
-        if (g_xerr) {
-            lg("ERROR: XSync probe failed (xerr=%d)", g_xerr);
-            return -21;
-        }
-        drain_x_events(xv);
-        if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
-            lg("Xv driver omits ShmCompletion -> switching to XSync pacing");
-            xv->use_xsync_pacing = 1;
-            for (int i = 0; i < NUM_SHM_BUFS; i++) xv->buf[i].in_flight = 0;
-            return 0;
-        }
-        busy = 0;
-        for (int i = 0; i < NUM_SHM_BUFS; i++) {
-            if (i != skip_idx && xv->buf[i].in_flight) { busy = 1; break; }
-        }
-        return busy ? 1 : 0;
-    }
-    return 1;
+    for (int i = 0; i < NUM_SHM_BUFS; i++)
+        if (xv->buf[i].in_flight) return 1;
+    return 0;
 }
 
-/* Returns 1 if presented, 0 if skipped/unmapped/busy, -21 on Xv/XError */
+/* EMGD 1.18 Overlay2 supports ONLY ONE in-flight XvShmPutImage at a time, so EVERY buffer counts here,
+ * including the one about to be re-put for an Expose. Waits boundedly for the server to finish.
+ * Returns 0 if idle, 1 if still busy or unmapped (caller skips without putting), -21 on fatal XError. */
+static int wait_overlay_idle(xv_ctx_t *xv)
+{
+    drain_x_events(xv);
+    if (!xv->mapped || !xv->port_grabbed) return 1;
+    if (!xv_any_in_flight(xv)) return 0;
+
+    int xfd = X.p_ConnectionNumber(xv->dpy);
+    uint64_t limit_ms = mono_ms() +
+        (uint64_t)(xv->saw_shm_completion ? OVERLAY_WAIT_MS : OVERLAY_PROBE_WAIT_MS);
+    while (!g_quit) {
+        uint64_t now = mono_ms();
+        if (now >= limit_ms) break;
+        struct pollfd pfd = { xfd, POLLIN, 0 };
+        poll(&pfd, 1, (int)(limit_ms - now));
+        drain_x_events(xv);
+        if (!xv->mapped || !xv->port_grabbed) return 1;
+        if (!xv_any_in_flight(xv)) return 0;
+    }
+    if (g_quit || xv->saw_shm_completion) return 1;
+
+    /* First put was never acknowledged: a round trip decides between a slow server and a mute driver */
+    g_xerr = 0;
+    X.XSync(xv->dpy, False);
+    if (g_xerr) {
+        lg("ERROR: XSync probe failed (xerr=%d)", g_xerr);
+        return -21;
+    }
+    drain_x_events(xv);
+    if (!xv->mapped || !xv->port_grabbed) return 1;
+    if (!xv->saw_shm_completion) {
+        lg("Xv driver omits ShmCompletion -> switching to XSync pacing");
+        xv->use_xsync_pacing = 1;
+        for (int i = 0; i < NUM_SHM_BUFS; i++) xv->buf[i].in_flight = 0;
+        return 0;
+    }
+    return xv_any_in_flight(xv);
+}
+
+/* Returns 1 if presented, 0 if skipped (unmapped or overlay busy), -21 on Xv/XError */
 static int xv_put_buf(xv_ctx_t *xv, int idx)
 {
-    if (!xv->mapped || !xv->win || !xv->port_grabbed || idx < 0 || idx >= NUM_SHM_BUFS || !xv->buf[idx].attached)
-        return 0;
-    int irc = wait_overlay_idle(xv, idx);
+    int irc = wait_overlay_idle(xv);
     if (irc < 0) return irc;
     if (irc > 0) return 0;
+    /* Checked after the wait: it drains events, and an UnmapNotify there has freed the buffers */
+    if (!xv->mapped || !xv->win || !xv->port_grabbed || idx < 0 || idx >= NUM_SHM_BUFS || !xv->buf[idx].attached)
+        return 0;
     int dx = 0, dy = 0;
     unsigned int dw = 1, dh = 1;
     calc_dst_rect(xv, &dx, &dy, &dw, &dh);
     paint_background(xv, dx, dy, dw, dh, 0);
+    xv->expose_redraw = 0; /* background + image are both refreshed by this put */
 
     int verify = xv->need_put_verify;
     if (verify) g_xerr = 0;
@@ -1016,6 +1022,9 @@ static void drain_x_events(xv_ctx_t *xv)
             /* Immediately release Xv overlay port & SHM buffers so AppCamera has zero contention */
             xv->mapped = 0;
             xv_release_port_and_bufs(xv);
+            /* Someone else took the screen: hold the next map attempt for one 150ms period so a frame that
+             * is still pending cannot pop the window back up before aahu's SIGTERM arrives */
+            xv->last_cam_chk_ms = mono_ms();
         } else if (xv->win && ev.type == DestroyNotify && ev.xdestroywindow.window == xv->win) {
             xv->mapped = 0;
             xv->win = 0;
@@ -1033,10 +1042,10 @@ static void drain_x_events(xv_ctx_t *xv)
                 xv->bg_dirty = 1;
             }
         } else if (xv->win && ev.type == Expose && ev.xexpose.window == xv->win && ev.xexpose.count == 0) {
+            /* Flag only: this runs inside wait_overlay_idle(), so a put from here would recurse and overlap.
+             * The main loop redraws last_presented once nothing is in flight. */
             xv->bg_dirty = 1;
-            if (xv->mapped && xv->port_grabbed && xv->last_presented >= 0 && !xv->buf[xv->last_presented].in_flight) {
-                (void)xv_put_buf(xv, xv->last_presented);
-            }
+            xv->expose_redraw = 1;
         }
     }
 }
@@ -1059,69 +1068,110 @@ static int check_shm_timeout(xv_ctx_t *xv)
     return 0;
 }
 
-/* Returns 0..NUM_SHM_BUFS-1 buffer index, -1 to skip frame, or -21 on fatal Xv/XError */
+/* Next writable SHM buffer, or -1 (unmapped, or still owned by the server). Never waits: the bounded wait
+ * and the ShmCompletion/XSync decision both live in wait_overlay_idle(). */
 static int acquire_free_buf(xv_ctx_t *xv)
 {
-    drain_x_events(xv);
     if (!xv->mapped || !xv->port_grabbed) return -1;
-    if (xv->use_xsync_pacing) {
-        int idx = xv->next_buf % NUM_SHM_BUFS;
-        xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
-        xv->buf[idx].in_flight = 0;
-        return idx;
-    }
     for (int k = 0; k < NUM_SHM_BUFS; k++) {
         int idx = (xv->next_buf + k) % NUM_SHM_BUFS;
-        if (!xv->buf[idx].in_flight) {
+        if (xv->buf[idx].attached && !xv->buf[idx].in_flight) {
             xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
             return idx;
-        }
-    }
-    int xfd = X.p_ConnectionNumber(xv->dpy);
-    uint64_t wait_ms = (!xv->saw_shm_completion) ? 200ULL : 40ULL;
-    uint64_t limit_ms = mono_ms() + wait_ms;
-    while (!g_quit && xv->mapped && xv->port_grabbed) {
-        drain_x_events(xv);
-        if (!xv->mapped || !xv->port_grabbed) return -1;
-        for (int k = 0; k < NUM_SHM_BUFS; k++) {
-            int idx = (xv->next_buf + k) % NUM_SHM_BUFS;
-            if (!xv->buf[idx].in_flight) {
-                xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
-                return idx;
-            }
-        }
-        uint64_t now = mono_ms();
-        if (now >= limit_ms) break;
-        int rem = (int)(limit_ms - now);
-        if (rem > 40) rem = 40;
-        struct pollfd pfd = { xfd, POLLIN, 0 };
-        poll(&pfd, 1, rem);
-    }
-    if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
-        g_xerr = 0;
-        X.XSync(xv->dpy, False);
-        if (g_xerr) {
-            lg("ERROR: XSync probe failed (xerr=%d)", g_xerr);
-            return -21;
-        }
-        drain_x_events(xv);
-        if (!xv->saw_shm_completion && xv->mapped && xv->port_grabbed) {
-            lg("Xv driver omits ShmCompletion -> switching to XSync pacing");
-            xv->use_xsync_pacing = 1;
-            for (int i = 0; i < NUM_SHM_BUFS; i++) xv->buf[i].in_flight = 0;
-            int idx = xv->next_buf % NUM_SHM_BUFS;
-            xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
-            return idx;
-        }
-        for (int k = 0; k < NUM_SHM_BUFS; k++) {
-            int idx = (xv->next_buf + k) % NUM_SHM_BUFS;
-            if (!xv->buf[idx].in_flight) {
-                xv->next_buf = (idx + 1) % NUM_SHM_BUFS;
-                return idx;
-            }
         }
     }
     return -1;
+}
+
+/* Show one decoded frame. The overlay is checked BEFORE the 1.38MB copy, so a refused frame costs no copy.
+ * Returns 1 if presented, 0 if busy or unmapped (caller keeps the frame pending), -21 on Xv/XError. */
+static int present_frame(xv_ctx_t *xv, const AVFrame *f)
+{
+    int irc = wait_overlay_idle(xv);
+    if (irc < 0) return irc;
+    if (irc > 0) return 0;
+    int idx = acquire_free_buf(xv);
+    if (idx < 0) return 0;
+    uint64_t t0 = mono_ms(); /* pace start-to-start, or copy + put time would stretch every interval */
+    copy_frame_to_xv(f, xv->buf[idx].img, xv->fmt_id);
+    int prc = xv_put_buf(xv, idx);
+    if (prc > 0) xv->last_present_ms = t0;
+    return prc;
+}
+
+/* ---------- Adaptive presentation pacer ----------
+ * Every AU is still decoded (H.264 references need it); only the SHM copy + XvShmPutImage is paced.
+ * One Atom core is shared by USB/TLS, decode, Xorg and the OEM shell, so when decoding slows down or the
+ * overlay keeps refusing frames the display rate drops at once, then climbs one tier per 1.5s of calm. */
+#define PACE_NORMAL       1     /* start tier (20 FPS) */
+#define PACE_BUSY_HEAVY   3     /* this many overlay refusals ... */
+#define PACE_BUSY_WIN_MS  1000  /* ... within this window count as heavy load */
+#define PACE_UP_STABLE_MS 1500
+
+static const struct { int fps; int interval_ms; double max_dec_ms; } pace_tiers[] = {
+    { 24, 42, 16.0 },           /* light: also needs an overlay that has not refused a frame lately */
+    { 20, 50, 24.0 },           /* normal */
+    { 15, 66, 36.0 },           /* moderate */
+    { 12, 83, 1e9 }             /* heavy */
+};
+#define PACE_TIERS ((int)(sizeof pace_tiers / sizeof pace_tiers[0]))
+
+typedef struct {
+    int fixed_fps;                      /* -f N (5..30); 0 = adaptive */
+    int tier;                           /* index into pace_tiers */
+    double dec_ema_ms;
+    uint64_t busy_ms[PACE_BUSY_HEAVY];  /* ring: when the overlay last refused a frame */
+    int busy_pos;                       /* oldest ring entry */
+    uint64_t calm_since_ms;             /* 0 = load does not justify a faster tier right now */
+} pacer_t;
+
+static int pacer_fps(const pacer_t *p)
+{
+    return p->fixed_fps > 0 ? p->fixed_fps : pace_tiers[p->tier].fps;
+}
+
+static void pacer_update(pacer_t *p, uint64_t now_ms)
+{
+    uint64_t oldest = p->busy_ms[p->busy_pos];
+    uint64_t latest = p->busy_ms[(p->busy_pos + PACE_BUSY_HEAVY - 1) % PACE_BUSY_HEAVY];
+    int want = 0;
+    while (want < PACE_TIERS - 1 && p->dec_ema_ms > pace_tiers[want].max_dec_ms) want++;
+    if (want < PACE_NORMAL && latest && now_ms - latest < PACE_UP_STABLE_MS) want = PACE_NORMAL;
+    if (oldest && now_ms - oldest < PACE_BUSY_WIN_MS) want = PACE_TIERS - 1;
+
+    if (want > p->tier) {               /* overload: step down immediately */
+        p->tier = want;
+        p->calm_since_ms = 0;
+    } else if (want == p->tier) {
+        p->calm_since_ms = 0;
+    } else if (p->calm_since_ms == 0) {
+        p->calm_since_ms = now_ms;
+    } else if (now_ms - p->calm_since_ms >= PACE_UP_STABLE_MS) {
+        p->tier--;
+        p->calm_since_ms = now_ms;
+    }
+}
+
+static void pacer_note_decode(pacer_t *p, double dec_ms, uint64_t now_ms)
+{
+    if (dec_ms > 100.0) dec_ms = 100.0; /* one preempted frame is not a trend */
+    p->dec_ema_ms += (dec_ms - p->dec_ema_ms) / 16.0;
+    pacer_update(p, now_ms);
+}
+
+static void pacer_note_busy(pacer_t *p, uint64_t now_ms)
+{
+    p->busy_ms[p->busy_pos] = now_ms;
+    p->busy_pos = (p->busy_pos + 1) % PACE_BUSY_HEAVY;
+    pacer_update(p, now_ms);
+}
+
+/* Earliest time the next new frame may be shown (0 = nothing on screen yet, show it now) */
+static uint64_t present_due_ms(const xv_ctx_t *xv, const pacer_t *p)
+{
+    if (xv->last_presented < 0 || xv->last_present_ms == 0) return 0;
+    int gap = p->fixed_fps > 0 ? (1000 + p->fixed_fps - 1) / p->fixed_fps : pace_tiers[p->tier].interval_ms;
+    return xv->last_present_ms + (uint64_t)gap;
 }
 
 static int pkt_has_idr(const uint8_t *d, int n)
@@ -1170,9 +1220,10 @@ int main(int argc, char **argv)
     const char *win_name = "gst-launch-0.10";
     const char *bench_file = NULL;
     int bench_mode = 0;
+    int fps_cap = 0;
     int o;
 
-    while ((o = getopt(argc, argv, "w:h:kt:T:l:n:b:B")) != -1) {
+    while ((o = getopt(argc, argv, "w:h:kt:T:l:n:f:b:B")) != -1) {
         switch (o) {
         case 'w': win_w = atoi(optarg); break;
         case 'h': win_h = atoi(optarg); break;
@@ -1188,13 +1239,18 @@ int main(int argc, char **argv)
             else loop_filter = AVDISCARD_DEFAULT;
             break;
         case 'n': win_name = optarg; break;
+        case 'f': fps_cap = atoi(optarg); break;
         case 'b': bench_mode = 1; bench_file = optarg; break;
         case 'B': bench_mode = 1; bench_file = "-"; break;
         default:
-            fprintf(stderr, "usage: dh-h264dec [-w W -h H] [-k] [-t N -T slice|frame] [-l default|nonref|all] [-n name] [-b file|-B]\n");
+            fprintf(stderr, "usage: dh-h264dec [-w W -h H] [-k] [-t N -T slice|frame] [-l default|nonref|all] [-n name]\n"
+                            "                  [-f max_fps (0=adaptive, 5..30)] [-b file|-B]\n");
             return 2;
         }
     }
+    if (fps_cap <= 0) fps_cap = 0;
+    else if (fps_cap < 5) fps_cap = 5;
+    else if (fps_cap > 30) fps_cap = 30;
     if (win_w < 160) win_w = 160;
     if (win_h < 120) win_h = 120;
     if (threads < 1) threads = 1;
@@ -1272,9 +1328,15 @@ int main(int argc, char **argv)
         xv_close(&xv);
         return 22;
     }
+    pacer_t pacer;
+    memset(&pacer, 0, sizeof pacer);
+    pacer.fixed_fps = fps_cap;
+    pacer.tier = PACE_NORMAL;
+    pacer.dec_ema_ms = 20.0;
     if (!bench_mode)
-        lg("decoder ready: threads=%d active_type=%d skip_lf=%d aspect=%d",
-           avctx->thread_count, avctx->active_thread_type, loop_filter, keep_aspect);
+        lg("decoder ready: threads=%d active_type=%d skip_lf=%d aspect=%d pacer=%s cap=%d",
+           avctx->thread_count, avctx->active_thread_type, loop_filter, keep_aspect,
+           fps_cap > 0 ? "fixed" : "adaptive", pacer_fps(&pacer));
 
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
@@ -1302,7 +1364,7 @@ int main(int argc, char **argv)
     uint64_t first_au_ms = 0, first_idr_ms = 0, last_frame_ms = 0;
     int aus_total = 0, aus_since_idr = 0, aus_since_last_frame = 0;
     unsigned long total_frames = 0;
-    unsigned long win_dec_frames = 0, win_disp_frames = 0, win_skips = 0;
+    unsigned long win_dec_frames = 0, win_disp_frames = 0, win_skips = 0, win_paced = 0;
     uint64_t win_t0_ms = mono_ms();
     uint64_t stats_interval_ms = 5000;
     uint64_t win_dec_us[512];
@@ -1318,45 +1380,59 @@ int main(int argc, char **argv)
             drain_x_events(&xv);
             if (g_quit) break;
             if (check_shm_timeout(&xv) != 0) { exit_code = 23; break; }
-            /* Retry deferred mapping OR flush a skipped static frame once Overlay2 becomes idle */
+            /* Something is waiting to be drawn but the very first put was never acknowledged: settle
+             * ShmCompletion vs XSync pacing now, or a static screen could wait forever */
+            if ((has_pending_frame || xv.expose_redraw) && !xv.saw_shm_completion && xv_any_in_flight(&xv)) {
+                int irc = wait_overlay_idle(&xv);
+                if (irc < 0) { exit_code = -irc; break; }
+            }
+            /* Retry a deferred mapping, or show the paced/skipped frame once it is due and Overlay2 is idle */
             if (has_pending_frame) {
-                int any_busy = 0;
-                for (int i = 0; i < NUM_SHM_BUFS; i++) if (xv.buf[i].in_flight) { any_busy = 1; break; }
-                if (!xv.mapped || !any_busy) {
-                    uint64_t now = mono_ms();
+                uint64_t now = mono_ms();
+                if (!xv.mapped || (now >= present_due_ms(&xv, &pacer) && !xv_any_in_flight(&xv))) {
                     int wrc = xv_ensure_ready_and_mapped(&xv, pending_frame->width, pending_frame->height, now, 0);
                     if (wrc < 0) { exit_code = -wrc; break; }
                     if (wrc == 0 && xv.mapped) {
-                        int bidx = acquire_free_buf(&xv);
-                        if (bidx == -21) { exit_code = 21; break; }
-                        if (bidx >= 0) {
-                            copy_frame_to_xv(pending_frame, xv.buf[bidx].img, xv.fmt_id);
-                            int prc = xv_put_buf(&xv, bidx);
-                            if (prc < 0) { exit_code = -prc; break; }
-                            if (prc > 0) {
-                                xv.disp_frames++;
-                                win_disp_frames++;
-                                xv.consec_skips = 0;
-                                av_frame_unref(pending_frame);
-                                has_pending_frame = 0;
-                            }
+                        int prc = present_frame(&xv, pending_frame);
+                        if (prc < 0) { exit_code = -prc; break; }
+                        if (prc > 0) {
+                            xv.disp_frames++;
+                            win_disp_frames++;
+                            xv.consec_skips = 0;
+                            av_frame_unref(pending_frame);
+                            has_pending_frame = 0;
                         }
                     }
                 }
+            }
+            /* Expose: redraw what is on screen (a new frame shown above has already cleared the flag) */
+            if (xv.expose_redraw && xv.last_presented >= 0 && xv.mapped && xv.port_grabbed &&
+                !xv_any_in_flight(&xv)) {
+                int prc = xv_put_buf(&xv, xv.last_presented);
+                if (prc < 0) { exit_code = -prc; break; }
             }
         }
 
         if (in_pos >= in_len && !eof) {
             struct pollfd pfds[2];
             int np = 0;
+            int tmo = 50;
             pfds[np].fd = infd; pfds[np].events = POLLIN; pfds[np].revents = 0; np++;
             if (!bench_mode && xv.dpy) {
                 pfds[np].fd = X.p_ConnectionNumber(xv.dpy);
                 pfds[np].events = POLLIN;
                 pfds[np].revents = 0;
                 np++;
+                if (has_pending_frame && xv.mapped) {
+                    /* Wake up in time to flush the paced frame, also when no further video arrives */
+                    uint64_t now = mono_ms(), due = present_due_ms(&xv, &pacer);
+                    tmo = 15;
+                    if (due > now && due - now < 15) tmo = (int)(due - now);
+                }
+                /* Events that a round trip already pulled into Xlib's queue do not wake poll() */
+                if (X.XPending(xv.dpy) > 0) tmo = 0;
             }
-            int pr = poll(pfds, np, 50);
+            int pr = poll(pfds, np, tmo);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 exit_code = 0;
@@ -1518,6 +1594,7 @@ int main(int argc, char **argv)
                     bench_crc = hash_frame_yuv420(bench_crc, frame);
                     cur_w = frame->width; cur_h = frame->height;
                 } else {
+                    pacer_note_decode(&pacer, (double)t_dec_us / 1000.0, last_frame_ms);
                     int wrc = xv_ensure_ready_and_mapped(&xv, frame->width, frame->height, last_frame_ms, 0);
                     if (wrc < 0) {
                         av_frame_unref(frame);
@@ -1526,50 +1603,44 @@ int main(int argc, char **argv)
                     }
                     cur_w = frame->width;
                     cur_h = frame->height;
+                    int was_shown = 0;
                     if (wrc == 0 && xv.mapped) {
-                        int bidx = acquire_free_buf(&xv);
-                        if (bidx == -21) {
-                            av_frame_unref(frame);
-                            exit_code = 21;
-                            break;
-                        }
-                        if (bidx < 0) {
-                            if (check_shm_timeout(&xv) != 0) {
-                                av_frame_unref(frame);
-                                exit_code = 23;
-                                break;
-                            }
-                            xv.pres_skips++;
-                            xv.consec_skips++;
-                            win_skips++;
-                            av_frame_unref(pending_frame);
-                            if (av_frame_ref(pending_frame, frame) == 0) has_pending_frame = 1;
+                        if (last_frame_ms < present_due_ms(&xv, &pacer)) {
+                            win_paced++; /* early: no SHM copy, no put; flushed from the main loop when due */
                         } else {
-                            copy_frame_to_xv(frame, xv.buf[bidx].img, xv.fmt_id);
-                            int prc = xv_put_buf(&xv, bidx);
+                            int prc = present_frame(&xv, frame);
                             if (prc < 0) {
                                 av_frame_unref(frame);
                                 exit_code = -prc;
                                 break;
                             }
                             if (prc > 0) {
-                                xv.disp_frames++;
-                                win_disp_frames++;
-                                xv.consec_skips = 0;
-                                if (has_pending_frame) {
-                                    av_frame_unref(pending_frame);
-                                    has_pending_frame = 0;
-                                }
-                            } else {
-                                av_frame_unref(pending_frame);
-                                if (av_frame_ref(pending_frame, frame) == 0) has_pending_frame = 1;
+                                was_shown = 1;
+                            } else if (xv.mapped) {
+                                /* Overlay still busy after the bounded wait (check_shm_timeout() at the top
+                                 * of the main loop handles a server that never finishes) */
+                                xv.pres_skips++;
+                                xv.consec_skips++;
+                                win_skips++;
+                                pacer_note_busy(&pacer, mono_ms());
                             }
                         }
-                    } else {
-                        /* Deferred (AppCamera active or awaiting MapNotify): keep latest frame */
-                        av_frame_unref(pending_frame);
-                        if (av_frame_ref(pending_frame, frame) == 0) has_pending_frame = 1;
                     }
+                    if (was_shown) {
+                        xv.disp_frames++;
+                        win_disp_frames++;
+                        xv.consec_skips = 0;
+                        if (has_pending_frame) {
+                            av_frame_unref(pending_frame);
+                            has_pending_frame = 0;
+                        }
+                    } else {
+                        /* Early, busy, or deferred (AppCamera / awaiting MapNotify): keep only the latest */
+                        av_frame_unref(pending_frame);
+                        av_frame_move_ref(pending_frame, frame);
+                        has_pending_frame = 1;
+                    }
+                    t_dec0 = mono_us(); /* presentation time must not count as decode time */
                 }
                 av_frame_unref(frame);
             }
@@ -1591,13 +1662,14 @@ int main(int argc, char **argv)
                     p95_ms = (double)win_dec_us[p95i] / 1000.0;
                     max_ms = (double)win_dec_us[win_dec_n - 1] / 1000.0;
                 }
-                lg("stats: res=%dx%d fmt=%s thr=%d(type=%d b=%d) dec_fps=%.1f disp_fps=%.1f dec_ms=%.1f/%.1f/%.1f(avg/p95/max) skips=%lu",
+                lg("stats: res=%dx%d fmt=%s thr=%d(type=%d b=%d) dec_fps=%.1f disp_fps=%.1f dec_ms=%.1f/%.1f/%.1f(avg/p95/max) skips=%lu paced=%lu cap=%d",
                    cur_w, cur_h, fmt_name(xv.fmt_id), avctx->thread_count, avctx->active_thread_type,
                    avctx->has_b_frames, (double)win_dec_frames * 1000.0 / dt,
-                   (double)win_disp_frames * 1000.0 / dt, avg_ms, p95_ms, max_ms, win_skips);
+                   (double)win_disp_frames * 1000.0 / dt, avg_ms, p95_ms, max_ms, win_skips, win_paced,
+                   pacer_fps(&pacer));
                 win_t0_ms = now;
                 stats_interval_ms = 30000;
-                win_dec_frames = win_disp_frames = win_skips = 0;
+                win_dec_frames = win_disp_frames = win_skips = win_paced = 0;
                 win_dec_n = 0;
             }
         }
