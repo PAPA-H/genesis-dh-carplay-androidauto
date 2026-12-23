@@ -1,10 +1,10 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.4`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.5`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
 > **다운로드·설치·사용으로 발생하는 모든 민·형사상 법적 책임, 차량/기기 오동작·손상, 보증 제한 및 사고에 대한 책임은 전적으로 다운로드 및 사용하는 사용자 본인에게 있으며, 제작자는 일체 책임을 지지 않습니다.** *(반드시 안전한 정차 상태에서만 설정·조작하세요.)*
 
-2015 제네시스 DH 9.2인치 순정 내비게이션에서 **기존 순정 기능(지도·후방카메라·라디오·블루링크)을 그대로 유지**하면서 **안드로이드 오토(유선)**와 **애플 카플레이(CarLinkit 동글 무선)**를 사용할 수 있게 해주는 패치입니다.
+2015 제네시스 DH 9.2인치 순정 내비게이션에서 **기존 순정 기능(지도·후방카메라·라디오·블루링크)을 그대로 유지**하면서 **안드로이드 오토(유선)**, **애플 카플레이(CarLinkit 동글 무선)**, 그리고 **동글 없는 아이폰 USB 화면 미러링(보기 전용)**을 사용할 수 있게 해주는 패치입니다.
 
 > ✅ **안심하세요**: 사용 중인 내비 SD카드를 포맷하지 않으며, 지도 파일은 전혀 건드리지 않습니다. 원할 때 버튼 한 번으로 원래 순정 상태로 되돌릴 수 있습니다.
 
@@ -38,7 +38,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 최신 **`Genesis_DH_CarPlay_AA_v7.4.zip`** 클릭 *(또는 오른쪽 위 초록색 `<> Code` → `Download ZIP`)*
+* 오른쪽 **`Releases`** 에서 최신 **`Genesis_DH_CarPlay_AA_v7.5.zip`** 클릭 *(또는 오른쪽 위 초록색 `<> Code` → `Download ZIP`)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -64,6 +64,7 @@
 
 * **안드로이드 폰 (Android Auto · 유선)**: USB 케이블만 꽂으면 자동 실행됩니다.
 * **아이폰 (CarPlay · 무선)**: **CarLinkit CPC200-CCPA** 동글을 차 USB에 꽂고 아이폰 블루투스/CarPlay 연결.
+* **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 보라색 **`[ iPhone Mirror ]`** 버튼 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
 * **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 화면 왼쪽 위 파란색 **`[ Android Auto ]`** / **`[ CarPlay ]`** 버튼으로 다시 복귀.
 
@@ -93,16 +94,23 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-22 oem-v7.4` / `dhcp 2026-12-22 oem-v6.3`
-* **주요 기능**: Mode B(720p VA-API HW 디코드)→Mode A(800×480@30 + EMGD Xv 업스케일) 자동 폴백, 2핑거 핀치 줌, **DIS 조그다이얼(좌·우·클릭·뒤로·홈) & 핸들 음성버튼(Gemini)**, **AA 독립 내비 볼륨 플로팅 바(`- | NAV | +`)**, 순정 HUD TBT 연동(톨게이트 오표기 수정, ADAS/SCC CAN 송신 전면 차단), AA 우선 상시 PCM 안내음성 스트리머, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
-* **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL` 3개 항목 복사.
-* **폴더 구성**: `androidauto/`(AA C 소스·빌드·배포), `carplay/`(CarPlay C 소스·빌드·배포), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록).
+* **최신 버전**: `aahu 2026-12-23 oem-v7.5` / `dhcp 2026-12-23 oem-v6.4` / `imirror 2026-12-23 v1.3`
+* **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD + 동적 FPS 페이서 `24↔20↔15↔12 FPS` + EMGD Overlay2 단일 인플라이트**), `MediaAck` 백프레셔, **DIS 조그다이얼(`XGrabKey` 라디오 오작동 차단) & 핸들 음성버튼(Gemini)**, **AA 독립 내비 볼륨 플로팅 바(`- | NAV | +`)**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 온디맨드 AA 안내음성 스트리머(유휴 2초 해제), 부팅 1회 8경로 내장 마이크 자동 프로브, 동글 없는 아이폰 USB 미러링(`imirror`), 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
+* **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
+* **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록).
 
 </details>
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `v7.4`)
+## ✅ 지금까지 개선된 내용 (`v1` → `v7.5`)
+
+* **네이티브 H.264 디코더 · 동적 FPS 페이서 · 안정성 전면 고도화 & 아이폰 USB 미러링 (`v7.5`)**:
+  * **최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`) 도입**: 2010년판 `gst-launch` / `ffdec_h264`를 대체하는 독립 i386 네이티브 디코더(Atom SSSE3+CMOV 최적화, SSE4/AVX 0개, SHM 누수 0개) 적용으로 **720p HD 선명도 유지** 및 실패 시 `gst-launch` 자동 폴백(일시 스트림 재시작 `rc=31` 오-블랙리스트 차단).
+  * **동적 FPS 제한(`24 ↔ 20 ↔ 15 ↔ 12 FPS`) & Overlay2 깜빡임·먹통 방지 (`dh-h264dec.c`, `aahu.c`)**: 디코드 시간 EMA·Overlay2 혼잡도에 따라 FPS를 자동 조절하고 이른 프레임의 SHM 복사·출력을 생략해 Atom CPU/Xorg 부하를 절감. 모든 SHM 버퍼 완료 대기(`wait_overlay_idle`) + 비재귀 `Expose` + 세대-안전 `MediaAck` 백프레셔(`max_unacked=3`)로 4초 정지·`VideoFocus` 폭풍 차단.
+  * **DIS 조그 클릭 시 라디오/재생 오작동 차단 & 후방카메라 최우선 안전 (`dh-ui.py`, `im-ui.py`)**: AA·iMirror 영상 표시 중 DIS 6키 `XGrabKey` 적용(키별 `BadAccess` 검증 + 모든 종료/후방카메라/3초 grace 경로에서 `XUngrabKeyboard` 즉시 해제), 모든 전체화면 창 `WM_CLASS` 매회 조회로 `AppCamera` 사각지대 제거.
+  * **AA 안내음성 온디맨드 전환 & 내장 마이크 부팅 자동 프로브 (`aahu.c`, `aa-mix.py`, `aa-mic.sh`, `start-aa.sh`)**: `plughw:0,0` 유휴 2초 해제(순정 `AppNavi`/오디오 침묵 충돌 방지), `aa-mix.py` 반복 경보음 재어설션(0.35초) 및 에코 역전 수정, 부팅 1회 8경로 내장 마이크 자동 프로브(`IEC958 Capture Switch` 자동 원복·녹음 시 즉시 양보), 화면 전환·USB 드롭 시 실시간 ALSA 점유 진단 로그.
+  * **동글 없는 아이폰 USB 화면 미러링 (`imirror v1.3`, 보기 전용)**: MFi 동글 없이 USB 직결 → 내장 usbmux v2 + lockdownd 페어링(차량별 RSA-2048 인증서 저장) → CoreMedia CMIO(Valeria) 720p H.264 미러링, 동적 USB 설정 전환·롤링 12초 마일스톤 타임아웃·상태바 X11 충돌 제거·후방카메라 즉시 양보.
 
 * **실차 로그 7종 전면 개선 & 3중 AI(Carbon + Astra 6.3 xhigh + Opus 5.6 max) 전수검증 반영 (`v7.4`)**:
   * **HUD 톨게이트/`10원` 고정 버그 100% 해결 (`aa-hud.py`)**: `BIN/APPNAVI` 역어셈블로 확정된 `0x0123 Byte 3=0x40`(톨게이트 요금 화면 강제 트리거) 제거 → 순정 일반 TBT 포맷(`00 00 00 00 FF FF 0F <bar>`) 적용 + `hud.log` 256KB `EACCES` 0바이트 초기화 방지(32KB 꼬리 보존).

@@ -413,10 +413,10 @@ if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
   touch /rw_data/home/meego/upgrade_pass 2>/dev/null || true
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-22 oem-v7.5-beta")
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.5")
   log "done"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.5-beta 720p NativeDec + iMirror v1.1)"
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.5 NativeDec + AdaptiveFPS + iMirror)"
   exit 0
 else
   log "one or more bundles FAILED"
