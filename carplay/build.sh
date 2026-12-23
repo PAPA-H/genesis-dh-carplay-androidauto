@@ -19,7 +19,7 @@ link_i386() {  # out interp [extra ld args]
   local out=$1 interp=$2; shift 2
   "$ZIG" ld.lld -m elf_i386 --sysroot="$G" -dynamic-linker "$interp" --hash-style=both -o "$out" \
     "$G/usr/lib/crt1.o" "$G/usr/lib/crti.o" "$GCC/crtbegin.o" "$OUT/dhcp-i386.o" "$@" \
-    -L"$G/lib" -L"$G/usr/lib" -L"$GCC" -lc -ldl -lpthread "$GCC/libgcc.a" "$GCC/crtend.o" "$G/usr/lib/crtn.o"
+    -L"$G/lib" -L"$G/usr/lib" -L"$GCC" -lc -ldl -lpthread -lrt "$GCC/libgcc.a" "$GCC/crtend.o" "$G/usr/lib/crtn.o"
 }
 link_i386 "$OUT/dhcp-i386" /lib/ld-linux.so.2
 echo "built $OUT/dhcp-i386 ($(stat -c %s "$OUT/dhcp-i386") bytes)"
@@ -27,5 +27,5 @@ link_i386 "$OUT/dhcp-i386-guesttest" "$G/lib/ld-linux.so.2" -rpath "$G/lib:$G/us
 echo "built $OUT/dhcp-i386-guesttest (guest libc test variant)"
 
 # WSL host build for quick tests
-"$ZIG" cc -target x86_64-linux-gnu $CFLAGS "$HERE/src/dhcp.c" -ldl -lpthread -o "$OUT/dhcp-host"
+"$ZIG" cc -target x86_64-linux-gnu $CFLAGS "$HERE/src/dhcp.c" -ldl -lpthread -lrt -o "$OUT/dhcp-host"
 echo "built $OUT/dhcp-host"

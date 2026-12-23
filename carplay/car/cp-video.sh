@@ -1,17 +1,74 @@
 #!/bin/sh
-# CarPlay video sink wrapper (optimized priority + cached gst-inspect):
-# 1. Closes all inherited FDs >= 3 (strictly < 10 for POSIX dash safety).
-# 2. Caches ffdec_h264 options once per boot (/tmp/cp-gst-probed) instead of running gst-inspect per spawn.
-# 3. Uses nice -n 0 (keeps audio at -10 above video decode on single-core Atom E6xx).
+# CarPlay video sink wrapper (v7.6: shared native dh-h264dec -> legacy gst-launch):
+# 1. Closes inherited FDs 3..9 (strictly < 10 for POSIX dash safety).
+# 2. Writes /tmp/cp-active-dec (custom|native|gst) so dhcp routes stalls/errors accurately.
+# 3. Persists diagnostics to /rw_data/dhcp/video-mode.log (rotated at 32KB).
+# 4. Shares /rw_data/aahu/dh-h264dec (dynamic adaptive FPS + Overlay2 single-in-flight) exactly like
+#    aa-video.sh / im-video.sh. Kill switches: /tmp/cp-nativedec-failed, /rw_data/aahu/disable-nativedec,
+#    /rw_data/dhcp/disable-nativedec, /navi/CP_INSTALL/disable-nativedec.
+# 5. Caches ffdec_h264 options once per boot (/tmp/cp-gst-dec.opt) instead of running gst-inspect per spawn.
+# 6. Uses nice -n 0 (keeps audio at -10 above video decode on single-core Atom E6xx).
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
 for fd in /proc/$$/fd/*; do
   f=${fd##*/}
   case "$f" in ''|*[!0-9]*) continue ;; esac
   [ "$f" -gt 2 ] && [ "$f" -lt 10 ] && eval "exec $f>&-" 2>/dev/null
 done
+
+set_active_dec() {
+  printf '%s\n' "$1" > /tmp/cp-active-dec.tmp 2>/dev/null && mv -f /tmp/cp-active-dec.tmp /tmp/cp-active-dec 2>/dev/null || true
+}
+
 if [ -n "${DHCP_VIDEO_CUSTOM:-}" ]; then
+  set_active_dec custom
   exec sh -c "$DHCP_VIDEO_CUSTOM"
 fi
+
+VLOG=/rw_data/dhcp/video-mode.log
+if [ -f "$VLOG" ] && [ "$(wc -c < "$VLOG" 2>/dev/null)" -gt 32768 ]; then
+  tail -n 60 "$VLOG" > "$VLOG.tmp" 2>/dev/null && mv -f "$VLOG.tmp" "$VLOG" 2>/dev/null
+fi
+
+N=/rw_data/aahu/dh-h264dec
+F=/tmp/cp-nativedec-failed
+FT=/tmp/cp-nativedec-transient
+if [ -x "$N" ] \
+   && [ ! -f "$F" ] \
+   && [ ! -e /rw_data/aahu/disable-nativedec ] \
+   && [ ! -e /rw_data/dhcp/disable-nativedec ] \
+   && [ ! -e /navi/CP_INSTALL/disable-nativedec ]; then
+  set_active_dec native
+  echo "$(date 2>/dev/null) running native CarPlay: dh-h264dec -w 1280 -h 720 -t 1 -l default (nice=0)" >> "$VLOG" 2>/dev/null
+  nice -n 0 "$N" -w 1280 -h 720 -t 1 -l default 2>>"$VLOG"
+  RC=$?
+  case "$RC" in
+    0|130|143)
+      rm -f "$FT" 2>/dev/null || true
+      exit 0
+      ;;
+    31)
+      echo "$(date 2>/dev/null) dh-h264dec transient restart (rc=31) -> keeping native enabled" >> "$VLOG" 2>/dev/null
+      exit 31
+      ;;
+    21|23|30)
+      if [ -f "$FT" ]; then
+        printf 'native_rc=%s_twice\n' "$RC" > "$F.tmp" 2>/dev/null && mv -f "$F.tmp" "$F" 2>/dev/null || true
+        echo "$(date 2>/dev/null) dh-h264dec transient rc=$RC twice -> disabled for boot, falling back to gst-launch" >> "$VLOG" 2>/dev/null
+      else
+        : > "$FT" 2>/dev/null || true
+        echo "$(date 2>/dev/null) dh-h264dec transient rc=$RC (1st strike) -> retrying native" >> "$VLOG" 2>/dev/null
+      fi
+      exit 1
+      ;;
+    *)
+      printf 'native_rc=%s\n' "$RC" > "$F.tmp" 2>/dev/null && mv -f "$F.tmp" "$F" 2>/dev/null || true
+      echo "$(date 2>/dev/null) dh-h264dec failed (rc=$RC) -> disabled for boot, falling back to gst-launch" >> "$VLOG" 2>/dev/null
+      exit 1
+      ;;
+  esac
+fi
+
+# Legacy gst-launch-0.10 fallback (ffdec_h264 -> xvimagesink -> ximagesink)
 DEC_OPT=""
 if [ -r /tmp/cp-gst-dec.opt ]; then
   DEC_OPT=$(cat /tmp/cp-gst-dec.opt 2>/dev/null)
@@ -22,5 +79,7 @@ elif [ ! -f /tmp/cp-gst-probed ]; then
   printf '%s' "$DEC_OPT" > /tmp/cp-gst-dec.opt.tmp 2>/dev/null && mv -f /tmp/cp-gst-dec.opt.tmp /tmp/cp-gst-dec.opt 2>/dev/null
   : > /tmp/cp-gst-probed 2>/dev/null || true
 fi
+set_active_dec gst
+echo "$(date 2>/dev/null) running legacy SW: ffdec_h264 $DEC_OPT ! xvimagesink (nice=0)" >> "$VLOG" 2>/dev/null
 nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 $DEC_OPT ! xvimagesink sync=false qos=false \
   || exec nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 $DEC_OPT ! ffmpegcolorspace ! ximagesink sync=false qos=false

@@ -76,7 +76,9 @@ else
   AUDIO=${DHCP_AUDIO:-"$D/cp-audio.sh %r %c"}
 fi
 
-export DHCP_MIC_DEV=${DHCP_MIC_DEV:-plughw:0,0}
+# Do NOT default DHCP_MIC_DEV (plughw:0,0 records silence): cp-mic.sh auto-selects the vehicle mic
+# (mic-dev files -> AA boot probe result -> plughw:1,0). Only an explicit dhcp.conf value is exported.
+[ -n "${DHCP_MIC_DEV:-}" ] && export DHCP_MIC_DEV
 MIC_OPT=""
 if [ "${DHCP_MIC-default}" != "off" ] && [ -n "${DHCP_MIC-default}" ]; then
   if [ "${DHCP_MIC-default}" = "default" ]; then
@@ -85,11 +87,27 @@ if [ "${DHCP_MIC-default}" != "off" ] && [ -n "${DHCP_MIC-default}" ]; then
     MIC_CMD="$DHCP_MIC"
   fi
   MIC_OPT="-M"
+  # CarPlay-only boots: run AA's one-time 8-path capture probe in the background ONLY when using cp-mic.sh + os mic
+  if [ "${DHCP_MIC_OWNER:-os}" = "os" ] && [ "${DHCP_MIC-default}" = "default" ] \
+     && [ -x /rw_data/aahu/aa-mic.sh ] && [ ! -e /tmp/aa-mic-probed ] && [ -z "${DHCP_MIC_DEV:-}" ] \
+     && [ ! -s /rw_data/dhcp/mic-dev ] && [ ! -s /rw_data/aahu/mic-dev ]; then
+    ( /rw_data/aahu/aa-mic.sh --probe-boot </dev/null >/dev/null 2>&1 & )
+  fi
+fi
+
+# Extra dhcp flags: -B (BT audio: dongle audio stays on the car's Bluetooth) or -X speaker mix helper
+BT_OPT=""
+MIX_OPT=""
+MIX_CMD=""
+if [ "${DHCP_BT_AUDIO:-0}" = 1 ]; then
+  BT_OPT="-B"
+elif [ -x /rw_data/aahu/aa-mix.py ] && [ -x /usr/bin/python ] \
+     && [ ! -e /rw_data/dhcp/disable-mix ] && [ ! -e /navi/CP_INSTALL/disable-mix ]; then
+  MIX_OPT="-X"
+  MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
 fi
 
 APP=${DHCP_APP-DHSwitchHostCP}
-DOPT=""
-[ -n "$APP" ] && DOPT="-D $APP"
 # Disable Linux 2.6.37 USB autosuspend so CarLinkit dongle is never suspended mid-session
 for pc in /sys/bus/usb/devices/*/power/control; do [ -w "$pc" ] && echo on > "$pc" 2>/dev/null; done
 for pa in /sys/bus/usb/devices/*/power/autosuspend; do [ -w "$pa" ] && echo -1 > "$pa" 2>/dev/null; done
@@ -97,14 +115,14 @@ for pa in /sys/bus/usb/devices/*/power/autosuspend; do [ -w "$pa" ] && echo -1 >
 echo "video: $VIDEO (${DHCP_VIDEO_CUSTOM:-auto xv->ximage})" >&2
 echo "audio: $AUDIO (bt=${DHCP_BT_AUDIO:-0})" >&2
 echo "mic: ${MIC_CMD:-disabled}" >&2
+echo "mix: ${MIX_CMD:-disabled} bt-flag: ${BT_OPT:-none}" >&2
 echo "front app: ${APP:-<always shown>} (fifo=$FIFO)" >&2
 # -U accepts any CarLinkit PID on VID 1314; -d logs control events ("dongle command 3" for native Exit)
-if [ -n "$MIC_OPT" ]; then
-  exec "$D/dhcp" -U -d -W "$SCR" -f "${DHCP_FPS:-30}" $DOPT -P "$FIFO" \
-    -V "$VIDEO" -A "$AUDIO" -M "$MIC_CMD" -w "${DHCP_WIFI:-5}" -m "${DHCP_MIC_OWNER:-os}" \
-    >>"$LOG" 2>&1
-else
-  exec "$D/dhcp" -U -d -W "$SCR" -f "${DHCP_FPS:-30}" $DOPT -P "$FIFO" \
-    -V "$VIDEO" -A "$AUDIO" -w "${DHCP_WIFI:-5}" -m "${DHCP_MIC_OWNER:-os}" \
-    >>"$LOG" 2>&1
-fi
+set -- -U -d -W "$SCR" -f "${DHCP_FPS:-30}"
+[ -n "$APP" ] && set -- "$@" -D "$APP"
+set -- "$@" -P "$FIFO" -V "$VIDEO" -A "$AUDIO"
+[ -n "$MIC_OPT" ] && set -- "$@" -M "$MIC_CMD"
+[ -n "$BT_OPT" ] && set -- "$@" "$BT_OPT"
+[ -n "$MIX_OPT" ] && set -- "$@" "$MIX_OPT" "$MIX_CMD"
+set -- "$@" -w "${DHCP_WIFI:-5}" -m "${DHCP_MIC_OWNER:-os}"
+exec "$D/dhcp" "$@" >>"$LOG" 2>&1

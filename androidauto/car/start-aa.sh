@@ -205,7 +205,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -234,7 +234,7 @@ dump_oplog() {
       {
         echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d" " -f1 /proc/uptime 2>/dev/null) ==="
         echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION /rw_data/imirror/VERSION 2>/dev/null
-        echo "--- res/im status ---"; printf "active-res=%s active-dec=%s nativedec-fail=%s im-nativedec-fail=%s im-status=%s\n" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/aa-active-dec 2>/dev/null || echo none)" "$(cat /tmp/aa-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)"
+        echo "--- res/im status ---"; printf "active-res=%s active-dec=%s nativedec-fail=%s im-nativedec-fail=%s im-status=%s cp-active-dec=%s cp-nativedec-fail=%s\n" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/aa-active-dec 2>/dev/null || echo none)" "$(cat /tmp/aa-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)" "$(cat /tmp/cp-active-dec 2>/dev/null || echo none)" "$(cat /tmp/cp-nativedec-failed 2>/dev/null || echo none)"
         echo "--- uptime / load / mem ---"
         cat /proc/uptime /proc/loadavg 2>/dev/null
         free 2>/dev/null || head -n 5 /proc/meminfo 2>/dev/null
@@ -246,7 +246,7 @@ dump_oplog() {
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
         echo "--- video mode log (tail 40) ---"
-        tail -n 40 /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log 2>/dev/null || true
+        tail -n 40 /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log /rw_data/dhcp/video-mode.log 2>/dev/null || true
         echo "--- audio now (live) ---"
         echo "pcm0p: $(head -n 2 /proc/asound/card0/pcm0p/sub0/status 2>/dev/null | tr "\n" " ")"
         amixer -c 0 cget numid=3 2>/dev/null | tr "\n" " "; echo
@@ -267,9 +267,17 @@ dump_oplog() {
           echo "--- mic-diag.log (tail 80) ---"
           tail -n 80 /rw_data/aahu/mic-diag.log 2>/dev/null
         fi
+        if [ -f /rw_data/dhcp/mic-diag.log ]; then
+          echo "--- dhcp mic-diag.log (tail 80) ---"
+          tail -n 80 /rw_data/dhcp/mic-diag.log 2>/dev/null
+        fi
         if [ -f /tmp/aa-mic-err.log ]; then
           echo "--- aa-mic-err (filtered) ---"
           tail -n 40 /tmp/aa-mic-err.log 2>/dev/null
+        fi
+        if [ -f /tmp/cp-mic-err.log ]; then
+          echo "--- cp-mic-err (filtered) ---"
+          tail -n 40 /tmp/cp-mic-err.log 2>/dev/null
         fi
         if [ -f /tmp/aa-voice-err.log ]; then
           echo "--- aa-voice-err (filtered) ---"

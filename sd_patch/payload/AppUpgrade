@@ -194,7 +194,7 @@ if [ -n "$LOGSD" ]; then
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
     echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' | tail -n 80
     echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
-    for tf in /rw_data/aahu/video-mode.log /rw_data/imirror/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /tmp/aa-active-dec /tmp/aa-nativedec-failed /tmp/im-nativedec-failed /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt; do
+    for tf in /rw_data/aahu/video-mode.log /rw_data/imirror/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /tmp/aa-active-dec /tmp/aa-nativedec-failed /tmp/im-nativedec-failed /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt /rw_data/dhcp/video-mode.log /tmp/cp-active-dec /tmp/cp-nativedec-failed /tmp/cp-mic-err.log; do
       [ -f "$tf" ] || continue
       echo "--- $tf ---"
       tail -n 120 "$tf" 2>/dev/null
@@ -202,6 +202,10 @@ if [ -n "$LOGSD" ]; then
     if [ -f /rw_data/aahu/mic-diag.log ]; then
       echo "--- /rw_data/aahu/mic-diag.log (tail 120) ---"
       tail -n 120 /rw_data/aahu/mic-diag.log 2>/dev/null
+    fi
+    if [ -f /rw_data/dhcp/mic-diag.log ]; then
+      echo "--- /rw_data/dhcp/mic-diag.log (tail 120) ---"
+      tail -n 120 /rw_data/dhcp/mic-diag.log 2>/dev/null
     fi
     for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
       [ -f "$lf" ] || continue
@@ -413,10 +417,10 @@ if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
   touch /rw_data/home/meego/upgrade_pass 2>/dev/null || true
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.5")
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.6")
   log "done"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.5 NativeDec + AdaptiveFPS + iMirror)"
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.6 NativeDec + AdaptiveFPS + CarPlay + iMirror)"
   exit 0
 else
   log "one or more bundles FAILED"

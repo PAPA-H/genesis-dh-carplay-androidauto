@@ -27,6 +27,11 @@ rotate_live() {
     cp -f "$LOG" "$LOG.old" 2>/dev/null
     : > "$LOG"
   fi
+  for _rl in /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log; do
+    if [ -f "$_rl" ] && [ "$(wc -c < "$_rl" 2>/dev/null)" -gt 65536 ]; then
+      cp -f "$_rl" "$_rl.old" 2>/dev/null && cp /dev/null "$_rl" 2>/dev/null
+    fi
+  done
 }
 has_carlinkit() {
   for f in /sys/bus/usb/devices/*/idVendor; do

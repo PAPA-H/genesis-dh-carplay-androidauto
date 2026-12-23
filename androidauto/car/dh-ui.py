@@ -432,6 +432,7 @@ state = {
     'deactivate_reason': '',
     'last_tap_ts': 0.0,
     'last_dis_input_ts': 0.0,
+    'dis_obs_ready': False,
     'running': True,
     'send_bt_audio': False,
     'send_vr_key': False,
@@ -1022,6 +1023,13 @@ def touch_loop():
                     if writer.send('c 22\n'):
                         log('sent c 22 (audioTransferOn -> car Bluetooth)')
                         state['send_bt_audio'] = False
+                if state['send_vr_key']:
+                    if MODE == 'aa' and writer.send('k 84 1\nk 84 0\n'):
+                        log('sent AA KEYCODE_SEARCH(84) for steering VR')
+                        state['send_vr_key'] = False
+                    elif MODE == 'cp' and writer.send('c 5\n'):
+                        log('sent c 5 (C_SIRI) for steering VR')
+                        state['send_vr_key'] = False
                 time.sleep(0.5)
         finally:
             writer.close()
@@ -1060,6 +1068,7 @@ def touch_loop():
     pill_slot = None
     pill_pt = None
     dis_held_keys = set()
+    cp_sel_down = False    # CarPlay: DIS Click is held (C_SELDOWN sent, C_SELUP still owed)
     last_drag_ts = 0.0
     pend_move = None       # list of (slot_id, px, py) waiting for 8ms coalesced deadline
     sample_logs = 0
@@ -1074,6 +1083,7 @@ def touch_loop():
                 obs_fds[os.open(p, os.O_RDONLY | os.O_NONBLOCK)] = evn
             except Exception:
                 pass
+    state['dis_obs_ready'] = bool(obs_fds)
     obs_logs = 0
 
     def set_grab(want):
@@ -1169,16 +1179,25 @@ def touch_loop():
                 if MODE == 'aa' and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
-                if MODE == 'aa' and state['send_vr_key']:
-                    if writer.send('k 84 1\nk 84 0\n'):
-                        log('sent AA KEYCODE_SEARCH(84) for steering VR')
-                        state['send_vr_key'] = False
+                if state['send_vr_key']:
+                    if MODE == 'aa':
+                        if writer.send('k 84 1\nk 84 0\n'):
+                            log('sent AA KEYCODE_SEARCH(84) for steering VR')
+                            state['send_vr_key'] = False
+                    elif MODE == 'cp':
+                        if writer.send('c 5\n'):
+                            log('sent c 5 (C_SIRI) for steering VR')
+                            state['send_vr_key'] = False
             if state['send_bt_audio'] and MODE == 'cp':
                 if writer.send('c 22\n'):
                     log('sent c 22 (audioTransferOn -> car Bluetooth)')
                     state['send_bt_audio'] = False
 
             want_grab = bool(state['ui_shown'])
+            if (not want_grab) and cp_sel_down:
+                # CarPlay picture left the screen with the DIS Click held: retry release if FIFO briefly full
+                if writer.send('c 105\n') or (writer.fd < 0):
+                    cp_sel_down = False
             any_raw_down = st_down or any(s.get('tid', -1) >= 0 for s in slots.values())
             if want_grab and not grabbed:
                 if (not any_raw_down) and (not prev_active):
@@ -1263,6 +1282,43 @@ def touch_loop():
                                     # Any non-AA hard key clears the 1.8s DIS guard and wakes opt-in AppNavi immediately
                                     state['last_dis_input_ts'] = 0.0
                                     resume_appnavi('DIS key %d' % ocode)
+                        elif MODE == 'cp':
+                            # CarPlay: jog dial -> focus left/right, Click -> select down/up, Back, tilt -> D-pad
+                            if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
+                                if state['ui_shown']:
+                                    state['last_dis_input_ts'] = time.time()
+                                    cp_cmd = 100 if oval < 0 else 101
+                                    for _cp_i in range(min(abs(oval), 4)):
+                                        writer.send('c %d\n' % cp_cmd)
+                            elif ev_name == 'event1' and otype == 1:
+                                _CP_DIS_KEY_MAP = {72: 113, 80: 114, 75: 100, 77: 101}
+                                if ocode == 82:
+                                    if oval == 1 and state['ui_shown']:
+                                        state['last_dis_input_ts'] = time.time()
+                                        cp_sel_down = True
+                                        writer.send('c 104\n')
+                                    elif oval == 0 and cp_sel_down:
+                                        if writer.send('c 105\n') or (writer.fd < 0):
+                                            cp_sel_down = False
+                                elif ocode == 36:
+                                    if oval == 1 and state['ui_shown']:
+                                        state['last_dis_input_ts'] = time.time()
+                                        writer.send('c 106\n')
+                                elif ocode in _CP_DIS_KEY_MAP:
+                                    if oval == 1 and state['ui_shown']:
+                                        state['last_dis_input_ts'] = time.time()
+                                        writer.send('c %d\n' % _CP_DIS_KEY_MAP[ocode])
+                                elif ocode == 37 and oval == 1 and (state['ui_shown'] or state['user_active']):
+                                    state['last_dis_input_ts'] = 0.0
+                                    state['deactivate_reason'] = 'DIS HOME key'
+                                    state['trigger_deactivate'] = True
+                                elif ocode == 33 and oval == 1 and (state['ui_shown'] or state['user_active']):
+                                    state['last_dis_input_ts'] = 0.0
+                                    state['deactivate_reason'] = 'DIS MAP/NAVI key'
+                                    state['trigger_deactivate'] = True
+                                elif oval == 1 and state['ui_shown']:
+                                    # Any other hard key clears the 1.8s DIS guard
+                                    state['last_dis_input_ts'] = 0.0
 
             # CRITICAL (C5): if wake pipe fired (AppCamera/hide), drain & restart loop immediately
             # so grab release + synthetic UP ALWAYS run before processing new evdev records!
@@ -1484,6 +1540,11 @@ def touch_loop():
                             press_in_btn = False
                     prev_active = cur_active
     finally:
+        state['dis_obs_ready'] = False
+        if cp_sel_down:
+            try: writer.send('c 105\n')
+            except Exception: pass
+            cp_sel_down = False
         for cfd in list(obs_fds.keys()):
             try: os.close(cfd)
             except Exception: pass
@@ -1516,12 +1577,19 @@ class LogTailer(object):
                 self.ino = st.st_ino
             if st.st_size == self.pos:
                 return []
-            f = open(self.path, 'r')
+            f = open(self.path, 'rb')
             f.seek(self.pos)
             data = f.read(65536)
-            self.pos = f.tell()
             f.close()
-            return data.splitlines()
+            # Keep any unfinished trailing line in place until its '\n' arrives (never split log tokens!)
+            nl = data.rfind(b'\n')
+            if nl < 0:
+                return []
+            self.pos += nl + 1
+            text = data[:nl + 1]
+            if not isinstance(text, str):
+                text = text.decode('ascii', 'ignore')
+            return text.splitlines()
         except Exception:
             return []
 
@@ -1802,7 +1870,7 @@ def main():
     last_cls_audit_ts = 0.0
     last_cfg_wake_ts = 0.0
     # X11 passive grab ONLY for the 6 DIS nav keys (Click 82, Back 36, Tilt 72/80/75/77 -> evdev + 8)
-    # while AA is visible so clicking DIS never also plays/launches hidden OEM Radio/MediaPlayer!
+    # while AA or CarPlay is visible so clicking DIS never also plays/launches hidden OEM Radio/MediaPlayer!
     # NEVER touches HOME(37), MAP(33), POWER, CAMERA, or evdev EVIOCGRAB; uses GrabModeAsync(1).
     # EVERY way out of AA must end in set_dis_xgrab(False): deactivate(), AppCamera, USB loss, lost video, exit.
     DIS_X11_KEYCODES = (90, 44, 80, 88, 83, 85)
@@ -1811,12 +1879,14 @@ def main():
     dis_grab_logged = ['']
     dis_key_seen = [False]
     def set_dis_xgrab(want):
-        if MODE != 'aa':
+        # AA and CarPlay both own the DIS jog/click/tilt keys while their picture is on screen
+        if MODE not in ('aa', 'cp'):
             return
         w = bool(want)
-        if w == dis_xgrab_on[0]:
+        if w and (not state['dis_obs_ready']):
             return
-        dis_xgrab_on[0] = w
+        if w == dis_xgrab_on[0] and (w or (not grabbed_dis_kcs)):
+            return
         try:
             if w:
                 failed = []
@@ -1830,17 +1900,20 @@ def main():
                         grabbed_dis_kcs.add(kc)
                     else:
                         failed.append('%d:%s' % (kc, 'BadAccess' if err == 10 else 'error %d' % err))
+                dis_xgrab_on[0] = True
                 res = 'ok=%s failed=%s' % (sorted(grabbed_dis_kcs), failed)
                 if res != dis_grab_logged[0]:       # once per boot, and again only if the outcome changes
                     dis_grab_logged[0] = res
                     log('DIS key grab (X keycode = evdev + 8): %s' % res)
-            elif grabbed_dis_kcs:
-                for kc in list(grabbed_dis_kcs):
-                    libx.XUngrabKey(dpy, kc, 1 << 15, root)
-                # A key held down right now has an ACTIVE keyboard grab, which XUngrabKey alone does not end
-                libx.XUngrabKeyboard(dpy, 0)
-                grabbed_dis_kcs.clear()
-                libx.XSync(dpy, 0)
+            else:
+                if grabbed_dis_kcs:
+                    for kc in list(grabbed_dis_kcs):
+                        libx.XUngrabKey(dpy, kc, 1 << 15, root)
+                        grabbed_dis_kcs.discard(kc)
+                    # A key held down right now has an ACTIVE keyboard grab, which XUngrabKey alone does not end
+                    libx.XUngrabKeyboard(dpy, 0)
+                    libx.XSync(dpy, 0)
+                dis_xgrab_on[0] = False
         except Exception:
             log('DIS key grab(%d) error: %s' % (1 if w else 0, sys.exc_info()[1]))
 
@@ -2182,7 +2255,7 @@ def main():
                         log('auto-resuming %s after AppCamera exit' % MODE)
                         state['trigger_activate'] = True
 
-            # Handle clean exit requested by DIS HOME hard key
+            # Handle clean exit requested by DIS HOME / MAP hard key (both button-activated and OEM Media-hosted CP!)
             if state['trigger_deactivate']:
                 state['trigger_deactivate'] = False
                 if user_active:
@@ -2192,6 +2265,12 @@ def main():
                     vr_intercept_active = False
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
                     aa_manual_exit = True
+                if stock_media_up:
+                    stock_dismissed = True
+                    video_was_live = False
+                    vid_lost_since = 0.0
+                    set_ui_shown(False)
+                    set_dis_xgrab(False)
 
             # Auto-activate AA once on fresh LIVE USB plug-in (usb_miss_since == 0.0 prevents dead-bus thrashing!)
             if auto_activate_pending and cur_stock_full and (not camera_resume_pending) and (usb_miss_since == 0.0):
@@ -2239,16 +2318,18 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                if stock_changed and MODE == 'aa' and (top_stock_cls in ('AppVR', 'AppVoice')):
-                    # Steering-wheel Voice button opened stock AppVR/AppVoice while AA active:
-                    # intercept and route to AA Gemini (KEYCODE_SEARCH=84) instead of leaving AA!
+                if stock_changed and MODE in ('aa', 'cp') and state['ui_shown'] and (top_stock_cls in ('AppVR', 'AppVoice')):
+                    # Steering-wheel Voice button opened stock AppVR/AppVoice while AA/CarPlay active:
+                    # intercept and route to AA Gemini (KEYCODE_SEARCH=84) / CarPlay Siri (C_SIRI=5)
+                    # instead of leaving the phone UI!
                     if not vr_intercept_active:
                         pre_vr_stock_wins = set(bg_stock_wins)
                         vr_intercept_active = True
                     now_vr = time.time()
                     if now_vr - last_vr_intercept_ts >= 2.0:
                         last_vr_intercept_ts = now_vr
-                        log('steering VR intercepted (cls=%s) -> routing to AA KEYCODE_SEARCH(84)' % top_stock_cls)
+                        log('steering VR intercepted (cls=%s) -> routing to %s' % (
+                            top_stock_cls, 'AA KEYCODE_SEARCH(84)' if MODE == 'aa' else 'CarPlay Siri (c 5)'))
                         state['send_vr_key'] = True
                         wake_touch()
                     if real_video and real_video_viewable:
@@ -2267,7 +2348,7 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                elif stock_changed and MODE == 'aa' and state['ui_shown'] and dis_absorbs(top_stock_cls, bool(cur_stock_full)) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
+                elif stock_changed and MODE in ('aa', 'cp') and state['ui_shown'] and dis_absorbs(top_stock_cls, bool(cur_stock_full)) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
                     # DIS jog click/back/tilt also reached a hidden background OEM app: keep AA on top (see dis_absorbs).
                     # Only while AA is on screen: during the 3s grace the driver sees, and controls, the stock UI.
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
@@ -2315,21 +2396,42 @@ def main():
                         elif now_vl - vid_lost_since >= 3.0:
                             vid_lost_since = 0.0
                             user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
-                                'AA session dropped')
+                                '%s session dropped' % MODE.upper())
                             vr_intercept_active = False
                             nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
                             if MODE == 'aa':
                                 session_lost = True
                                 auto_activate_pending = True
-                            else:
-                                aa_manual_exit = True
+                            # CarPlay: deactivate cleanly only (no manual-exit latch) so the decoder/dongle
+                            # can recover and the next CarPlay entry re-enters smoothly.
                 elif real_video_viewable:
                     vid_lost_since = 0.0
 
             if stock_media_up and (not user_active):
-                if cp_exit_requested or (video_was_live and not real_video_viewable):
+                if cp_exit_requested:
                     stock_dismissed = True
                     video_was_live = False
+                    vid_lost_since = 0.0
+                elif video_was_live and (not real_video_viewable):
+                    if real_video != 0:
+                        stock_dismissed = True
+                        video_was_live = False
+                        vid_lost_since = 0.0
+                    else:
+                        now_vl = time.time()
+                        if vid_lost_since <= 0.0 or now_vl < vid_lost_since:
+                            vid_lost_since = now_vl
+                            set_ui_shown(False)
+                            set_dis_xgrab(False)
+                            hide_vol()
+                            libx.XFlush(dpy)
+                            log('CP media video disappeared -> holding host for 3.0s decoder-recovery grace')
+                        elif now_vl - vid_lost_since >= 3.0:
+                            vid_lost_since = 0.0
+                            stock_dismissed = True
+                            video_was_live = False
+                elif real_video_viewable:
+                    vid_lost_since = 0.0
 
             want_video = (not camera_resume_pending) and (user_active or (stock_media_up and not stock_dismissed))
 

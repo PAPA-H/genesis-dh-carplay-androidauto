@@ -177,18 +177,20 @@ finally:
 PYEOF
 fi
 
-# Give runtime recording strict priority over any in-flight boot probe
+# Give runtime recording strict priority over any in-flight boot probe (validate cmdline before SIGTERM!)
 if [ -r /tmp/aa-mic-probe.pid ]; then
   PPID_PR=$(head -n 1 /tmp/aa-mic-probe.pid 2>/dev/null | tr -d ' \t\r\n')
   case "$PPID_PR" in
     ''|*[!0-9]*) ;;
     *)
-      kill -TERM "$PPID_PR" 2>/dev/null || true
-      i=0
-      while [ "$i" -lt 4 ] && kill -0 "$PPID_PR" 2>/dev/null; do
-        sleep 0.05 2>/dev/null || sleep 1
-        i=$((i + 1))
-      done
+      if [ -r "/proc/$PPID_PR/cmdline" ] && tr '\0' ' ' < "/proc/$PPID_PR/cmdline" 2>/dev/null | grep -qE 'python|aa-mic'; then
+        kill -TERM "$PPID_PR" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 10 ] && kill -0 "$PPID_PR" 2>/dev/null; do
+          sleep 0.05 2>/dev/null || usleep 50000 2>/dev/null || sleep 1
+          i=$((i + 1))
+        done
+      fi
       ;;
   esac
 fi
@@ -196,6 +198,8 @@ fi
 RCF="/tmp/aa-mic-rc.$$"
 IEC_RESTORE=0
 cleanup_mic() {
+  # Ignore INT/TERM while restoring IEC958 so a process-group SIGTERM cannot kill amixer mid-cset!
+  trap '' INT TERM
   rm -f "$RCF"
   if [ "$IEC_RESTORE" -eq 1 ]; then
     amixer -c 0 -q cset numid=10 off >/dev/null 2>&1 || true
