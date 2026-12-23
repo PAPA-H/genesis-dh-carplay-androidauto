@@ -215,8 +215,31 @@ class XAnyEvent(ctypes.Structure):
         ('display', c_void_p), ('window', c_ulong), ('pad', c_long * 24),
     ]
 
+class XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ('type', c_int), ('serial', c_ulong), ('send_event', c_int),
+        ('display', c_void_p), ('window', c_ulong),
+        ('root', c_ulong), ('subwindow', c_ulong), ('time', c_ulong),
+        ('x', c_int), ('y', c_int), ('x_root', c_int), ('y_root', c_int),
+        ('state', c_uint), ('keycode', c_uint), ('same_screen', c_int),
+    ]
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ('type', c_int), ('display', c_void_p), ('resourceid', c_ulong), ('serial', c_ulong),
+        ('error_code', ctypes.c_ubyte), ('request_code', ctypes.c_ubyte), ('minor_code', ctypes.c_ubyte),
+    ]
+
 ERRCB = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)
-_err_cb = ERRCB(lambda d, e: 0)
+xerr_state = {'code': 0}
+def _ignore_err(d, e):
+    try:
+        if e:
+            xerr_state['code'] = int(XErrorEvent.from_address(e).error_code)
+    except Exception:
+        pass
+    return 0
+_err_cb = ERRCB(_ignore_err)
 
 libx.XOpenDisplay.restype = c_void_p; libx.XOpenDisplay.argtypes = [c_char_p]
 libx.XDefaultScreen.restype = c_int; libx.XDefaultScreen.argtypes = [c_void_p]
@@ -251,6 +274,9 @@ libx.XFree.argtypes = [c_void_p]
 libx.XSync.argtypes = [c_void_p, c_int]
 libx.XFlush.argtypes = [c_void_p]
 libx.XConnectionNumber.restype = c_int; libx.XConnectionNumber.argtypes = [c_void_p]
+libx.XGrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong, c_int, c_int, c_int]
+libx.XUngrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong]
+libx.XUngrabKeyboard.argtypes = [c_void_p, c_ulong]
 
 def pack_rgb(depth, r, g, b):
     if depth == 16:
@@ -613,12 +639,58 @@ def main():
         if ban_mapped: libx.XUnmapWindow(dpy, ban_win)
         return False, False
 
+    # X11 passive grab ONLY for the 6 DIS nav keys (Click 82, Back 36, Tilt 72/80/75/77 -> evdev + 8)
+    # while iMirror video is shown so clicking DIS never triggers hidden OEM Radio/MediaPlayer.
+    # NEVER touches HOME(37), MAP(33), POWER, CAMERA, or evdev EVIOCGRAB (event1 BACK/HOME still exits).
+    DIS_X11_KEYCODES = (90, 44, 80, 88, 83, 85)
+    dis_xgrab_on = [False]
+    grabbed_dis_kcs = set()
+    dis_grab_logged = ['']
+    dis_key_seen = [False]
+    def set_dis_xgrab(want):
+        w = bool(want)
+        if w == dis_xgrab_on[0]:
+            return
+        dis_xgrab_on[0] = w
+        try:
+            if w:
+                failed = []
+                libx.XSync(dpy, 0)
+                for kc in DIS_X11_KEYCODES:
+                    xerr_state['code'] = 0
+                    libx.XGrabKey(dpy, kc, 1 << 15, root, 0, 1, 1)  # AnyModifier, GrabModeAsync
+                    libx.XSync(dpy, 0)
+                    err = xerr_state['code']
+                    if err == 0:
+                        grabbed_dis_kcs.add(kc)
+                    else:
+                        failed.append('%d:%s' % (kc, 'BadAccess' if err == 10 else 'error %d' % err))
+                res = 'ok=%s failed=%s' % (sorted(grabbed_dis_kcs), failed)
+                if res != dis_grab_logged[0]:
+                    dis_grab_logged[0] = res
+                    log('DIS key grab (X keycode = evdev + 8): %s' % res)
+            elif grabbed_dis_kcs:
+                for kc in list(grabbed_dis_kcs):
+                    libx.XUngrabKey(dpy, kc, 1 << 15, root)
+                libx.XUngrabKeyboard(dpy, 0)
+                grabbed_dis_kcs.clear()
+                libx.XSync(dpy, 0)
+        except Exception:
+            log('DIS key grab(%d) error: %s' % (1 if w else 0, sys.exc_info()[1]))
+
+    def note_dis_keypress(ev):
+        if ev.type == 2 and not dis_key_seen[0]:
+            dis_key_seen[0] = True
+            kc = int(XKeyEvent.from_address(ctypes.addressof(ev)).keycode)
+            log('first grabbed DIS KeyPress on root: keycode=%d (evdev %d)' % (kc, kc - 8))
+
     def stop_mirror(reason, fast_camera=False):
         with state_lock:
             was_act = state['user_active'] or state['pending_start']
             state['user_active'] = False
             state['pending_start'] = False
         set_ui_shown(False)
+        set_dis_xgrab(False)
         if host_mapped: libx.XUnmapWindow(dpy, host_win)
         if marker_mapped: libx.XUnmapWindow(dpy, marker_win)
         em, bm = hide_overlays()
@@ -649,6 +721,8 @@ def main():
                     draw_exit()
                 elif ev.window == ban_win and ev.type == 12 and ban_mapped:
                     draw_ban()
+                elif ev.window == root and ev.type == 2:
+                    note_dis_keypress(ev)
 
             # 0s IMMEDIATE yield on CarLinkit (1314); 15.0s grace ONLY for 0x52 iPhone re-enumeration
             now = time.time()
@@ -669,6 +743,7 @@ def main():
                         usb_miss_since = 0.0
 
             if not was_connected:
+                set_dis_xgrab(False)
                 pending_start_ts = 0.0
                 if state['user_active'] or btn_mapped or host_mapped or exit_mapped or ban_mapped:
                     host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('iPhone disconnected or CarLinkit preempted')
@@ -752,6 +827,8 @@ def main():
                 set_ui_shown(False)
                 if real_video and real_video_viewable:
                     libx.XUnmapWindow(dpy, real_video)
+                    libx.XFlush(dpy)
+                set_dis_xgrab(False)
                 if btn_mapped:
                     libx.XUnmapWindow(dpy, btn_win)
                     btn_mapped = False
@@ -867,6 +944,7 @@ def main():
                     host_mapped, marker_mapped, exit_mapped, ban_mapped = stop_mirror('stock UI switched')
                 elif real_video and real_video_viewable:
                     set_ui_shown(True)
+                    set_dis_xgrab(True)
                     if ban_mapped: libx.XUnmapWindow(dpy, ban_win); ban_mapped = False
                     want_exit = (time.time() < state['exit_until'])
                     if want_exit:
@@ -877,6 +955,7 @@ def main():
                         libx.XUnmapWindow(dpy, exit_win); exit_mapped = False; state['exit_visible'] = False
                 else:
                     set_ui_shown(False)
+                    set_dis_xgrab(False)
                     st = read_status()
                     is_term = (st == 'USER_DENIED' or st.startswith('ERROR'))
                     if is_term:
@@ -904,6 +983,7 @@ def main():
             elif pending_start_ts <= 0.0:
                 terminal_err_ts = 0.0
                 set_ui_shown(False)
+                set_dis_xgrab(False)
                 state['btn_visible'] = True
                 if (not btn_mapped) or (top_view != btn_win and now - last_raise_ts >= 0.5):
                     libx.XMapRaised(dpy, btn_win); draw_btn(); btn_mapped = True; last_raise_ts = now
@@ -934,6 +1014,7 @@ def main():
                                     ext = True
                         elif ev.window == exit_win and ev.type == 12 and exit_mapped: draw_exit()
                         elif ev.window == ban_win and ev.type == 12 and ban_mapped: draw_ban()
+                        elif ev.window == root and ev.type == 2: note_dis_keypress(ev)
                         elif ev.window == root and 16 <= ev.type <= 26:
                             if ctypes.c_ulong(ev.pad[0]).value not in our_wins: ext = True
                     if ext: break
@@ -941,6 +1022,7 @@ def main():
                 time.sleep(0.15)
     finally:
         state['running'] = False
+        set_dis_xgrab(False)
         set_ui_shown(False)
         send_fifo('stop\n', retries=2)
         set_active_flag(False)

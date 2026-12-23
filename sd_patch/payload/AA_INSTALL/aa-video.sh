@@ -71,7 +71,7 @@ if [ -x "$D/dh-h264dec" ] \
       ;;
     31)
       echo "$(date 2>/dev/null) dh-h264dec transient restart (rc=31) -> keeping native enabled" >> "$VLOG" 2>/dev/null
-      exit 1
+      exit 31
       ;;
     21|23|30)
       if [ -f /tmp/aa-nativedec-transient ]; then

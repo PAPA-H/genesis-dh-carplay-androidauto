@@ -392,7 +392,8 @@ static void *vwr_thread(void *arg)
             lg("video sink %s (errno=%d)", werr == -2 ? "stalled >3s" : "broken", errno);
             pthread_mutex_lock(&vwr_lock); vwr_active_pid = -1; vwr_gen++; vwr_busy = 0; pthread_mutex_unlock(&vwr_lock);
             close(vfd); vfd = -1;
-            reap_child_pg(vpid, 0); vpid = -1;
+            /* On pipe break (not 3s stall), give im-video.sh up to 150ms to finish logging & rc=31/transient handling */
+            reap_child_pg(vpid, werr == -2 ? 0 : 150); vpid = -1;
             usleep(150000);
         } else {
             pthread_mutex_lock(&vwr_lock);
@@ -498,10 +499,9 @@ static void *xwin_thread(void *arg)
                     }
                     xfree(nm);
                 }
-                /* Only track fullscreen/statusbar/gst windows in top_win (never bury our Exit pill or OEM popups!) */
+                /* Only track fullscreen app/gst windows in top_win (NEVER fight StatusBar or bury Exit pill!) */
                 if (viewable && !is_ours &&
-                    (is_gst || (wa.width >= 1000 && wa.height >= 500) ||
-                     (wa.y <= 10 && wa.width >= 1000 && wa.height <= 120))) {
+                    (is_gst || (wa.width >= 1000 && wa.height >= 500))) {
                     top_win = kids[i];
                 }
             }

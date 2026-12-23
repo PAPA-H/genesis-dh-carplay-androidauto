@@ -519,25 +519,33 @@ static unsigned audio_gen[8];
 static pthread_mutex_t mix_lock = PTHREAD_MUTEX_INITIALIZER;
 static int session[8];
 
-static void reap_child_pg(pid_t pid, int wait_ms)
+static int reap_child_pg_rc(pid_t pid, int wait_ms)
 {
-    if (pid <= 0) return;
+    if (pid <= 0) return -1;
     int st = 0;
-    /* Optional graceful wait before SIGTERM (used for draining aplay on TTS stop) */
+    /* Optional graceful wait before SIGTERM (used for draining aplay on TTS stop or letting wrapper log exit code) */
     for (int i = 0; i < wait_ms / 20; i++) {
         pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) return;
+        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (r < 0 && errno == ECHILD) return -1;
         usleep(20000);
     }
     if (kill(-pid, SIGTERM) < 0 && errno == ESRCH) kill(pid, SIGTERM);
     for (int i = 0; i < 10; i++) {
         pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) { kill(-pid, SIGKILL); return; }
+        if (r == pid) { kill(-pid, SIGKILL); return WIFEXITED(st) ? WEXITSTATUS(st) : -1; }
+        if (r < 0 && errno == ECHILD) { kill(-pid, SIGKILL); return -1; }
         usleep(20000);
     }
     if (kill(-pid, SIGKILL) < 0 && errno == ESRCH) kill(pid, SIGKILL);
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     kill(-pid, SIGKILL);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void reap_child_pg(pid_t pid, int wait_ms)
+{
+    (void)reap_child_pg_rc(pid, wait_ms);
 }
 
 static int spawn_sink_pg(const char *cmd, int *out_fd)
@@ -1214,6 +1222,7 @@ static size_t v_pps_nlen = 0;
 static int v_need_sps_replay = 0;
 static int v_idr_urgent = 0;
 static int native_fail_cnt = 0;
+static int native_rc31_cnt = 0;
 
 static void h264_classify_annexb(const uint8_t *d, size_t n, int *has_idr, int *has_sps, int *has_pps, int *has_vcl, int *all_nonref)
 {
@@ -1550,7 +1559,8 @@ static void vwr_handle_sink_failure(int *vfd_p, pid_t *vpid_p, int *broken_strea
     pthread_mutex_unlock(&vwr_lock);
     send_video_acks(acks, nack);
     if (vfd >= 0) close(vfd);
-    if (vpid > 0) reap_child_pg(vpid, 0);
+    /* On pipe break (not 3s stall), give aa-video.sh up to 200ms to finish logging and exit with its real rc (e.g. 31) */
+    int sink_rc = (vpid > 0) ? reap_child_pg_rc(vpid, werr == -2 ? 0 : 200) : -1;
     if (!intentional) {
         (*broken_streak_p)++;
         char backend[32];
@@ -1560,13 +1570,25 @@ static void vwr_handle_sink_failure(int *vfd_p, pid_t *vpid_p, int *broken_strea
             arm_hwdec_sw_only(werr == -2 ? "stall_3s" : "sink_broken");
             *broken_streak_p = 0;
         } else if (strcmp(backend, "native") == 0 && access("/tmp/aa-nativedec-failed", F_OK) != 0) {
-            pthread_mutex_lock(&vwr_lock);
-            native_fail_cnt++;
-            int nf = native_fail_cnt;
-            pthread_mutex_unlock(&vwr_lock);
-            if (werr == -2 || nf >= 2) {
-                arm_nativedec_gst_only(werr == -2 ? "stall_3s" : "native_broken");
-                *broken_streak_p = 0;
+            if (werr != -2 && sink_rc == 31) {
+                pthread_mutex_lock(&vwr_lock);
+                native_rc31_cnt++;
+                int nr31 = native_rc31_cnt;
+                pthread_mutex_unlock(&vwr_lock);
+                lg("native transient stream restart (rc=31, %d/6) -> keeping dh-h264dec active", nr31);
+                if (nr31 >= 6) {
+                    arm_nativedec_gst_only("native_rc31_loop");
+                    *broken_streak_p = 0;
+                }
+            } else {
+                pthread_mutex_lock(&vwr_lock);
+                native_fail_cnt++;
+                int nf = native_fail_cnt;
+                pthread_mutex_unlock(&vwr_lock);
+                if (werr == -2 || nf >= 2) {
+                    arm_nativedec_gst_only(werr == -2 ? "stall_3s" : "native_broken");
+                    *broken_streak_p = 0;
+                }
             }
         }
         /* Ask for an IDR unless one is already queued or a pulse went out <2.5s ago. In the second case
@@ -1699,6 +1721,7 @@ static void *vwr_thread(void *arg)
                 if (native_ok_frames == 150) {
                     pthread_mutex_lock(&vwr_lock);
                     native_fail_cnt = 0;
+                    native_rc31_cnt = 0;
                     pthread_mutex_unlock(&vwr_lock);
                 }
                 unsigned long ms = (unsigned long)(t1 >= t0 ? (t1 - t0) : 0);
@@ -2816,6 +2839,7 @@ int main(int argc, char **argv)
         v_last_ovf_log_ms = 0;
         v_drops = v_drops_sess = 0;
         native_fail_cnt = 0;
+        native_rc31_cnt = 0;
         pthread_mutex_unlock(&vwr_lock);
         voice_session_live = 1;
         if (!setjmp(sess_jmp)) {

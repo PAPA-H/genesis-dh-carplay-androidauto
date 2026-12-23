@@ -37,7 +37,7 @@ if [ -x "$N" ] \
       ;;
     31)
       echo "$(date 2>/dev/null) mirror dh-h264dec transient restart (rc=31) -> keeping native enabled" >> "$VLOG" 2>/dev/null
-      exit 1
+      exit 31
       ;;
     21|23|30)
       if [ -f "$FT" ]; then
