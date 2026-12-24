@@ -123,11 +123,27 @@ stop_existing() {
       kill_tree "$pid"
     done
   done
-  # Resume only a PID explicitly recorded by opt-in AppNavi pause, and remove any stale RAM udev rule
+  # Restore AppNavi priority safely: NEVER send SIGCONT unless literally in stopped 'T' state (legacy v7.10)!
   if [ -s /tmp/dh-navi-paused ]; then
     read np up < /tmp/dh-navi-paused 2>/dev/null || true
-    case "${np:-}" in ''|*[!0-9]*) ;; *) kill -CONT "$np" 2>/dev/null ;; esac
+    case "${np:-}" in ''|*[!0-9]*) ;; *)
+      if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
+        kill -CONT "$np" 2>/dev/null
+      fi
+    ;; esac
     rm -f /tmp/dh-navi-paused
+  fi
+  if [ -s /tmp/dh-navi-throttled ]; then
+    read nps up < /tmp/dh-navi-throttled 2>/dev/null || true
+    for _np in $(echo "${nps:-}" | tr ',' ' '); do
+      case "$_np" in ''|*[!0-9]*) continue ;; esac
+      for _td in "/proc/$_np/task"/*; do
+        _tid=${_td##*/}
+        case "$_tid" in ''|*[!0-9]*) continue ;; esac
+        renice 0 -p "$_tid" >/dev/null 2>&1 || true
+      done
+    done
+    rm -f /tmp/dh-navi-throttled
   fi
   if [ -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules ]; then
     rm -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules 2>/dev/null
@@ -287,8 +303,8 @@ if [ "$INSTALLED" -eq 0 ]; then
 fi
 
 # Optional one-time helper, only on the owner's own card (never part of a release): copy stock sound programs to the SD
-if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done" ]; then
-  log "collecting stock microphone programs (up to about 1 minute)"
+if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_uism" ]; then
+  log "collecting stock microphone/UISM programs (up to about 1 minute)"
   sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
 fi
 

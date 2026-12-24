@@ -123,6 +123,8 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         "type='signal',interface='com.lge.car.micom.sysinfo',member='LgeDBus_EventDayNightStatus'",
         # v7.9: FrontSpecialKey belongs to micom.system (micommanager_userspace introspection XML), not sysinfo
         "type='signal',interface='com.lge.car.micom.system'",
+        # v7.10d: capture LgeDBus_SetPhoneMicControl (0x0165) & /System micom method calls (roof mic switch!)
+        "type='method_call',interface='com.lge.car.micom.system'",
         # Every key/VR event that UISM hands to a stock app travels as afw ReceiveEvent(id, src, dst, ...)
         "interface='com.lge.car.afw.iface',member='ReceiveEvent'",
         "type='method_call',interface='com.lge.car.micom.audioif',member='ProcessAudioControlMessage'",
@@ -254,7 +256,8 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         in_bytes = False
 
         def is_key_msg(mem, hdr):
-            return ('interface=com.lge.car.micom.system;' in hdr) or ('path=/AppVR' in hdr) or ('vr' in mem.lower()) or (
+            ml = mem.lower()
+            return ('interface=com.lge.car.micom.system;' in hdr) or ('path=/AppVR' in hdr) or ('vr' in ml) or ('mic' in ml) or (
                 mem in ('LgeDBus_EventSWRCKey', 'LgeDBus_EventSteeringKey', 'EVT_NOTIFY_VR_STATUS'))
 
         def flush_msg():
@@ -308,11 +311,22 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                     if afw_seen[key] <= 3 and len(afw_seen) < 600:
                         dlog('stock audio cmd 0x%04x ints=%s hex=%s' % (cur_ints[0] & 0xffff, str(cur_ints[1:6]), str(cur_hex[:12])))
             elif is_key_msg(cur_member, cur_hdr):
-                if st['kdbg'] < 80:
-                    mi_p = re.search(r'path=([^;\s]+)', cur_hdr)
-                    dlog('VR/Key member=%s path=%s ints=%s hex=%s' % (
-                        cur_member, mi_p.group(1) if mi_p else '?', str(cur_ints[:6]), str(cur_hex[:8])))
-                    st['kdbg'] += 1
+                is_mic = ('mic' in cur_member.lower())
+                if is_mic:
+                    if st.get('mic_n', 0) < 30:
+                        st['mic_n'] = st.get('mic_n', 0) + 1
+                        mi_p = re.search(r'path=([^;\s]+)', cur_hdr)
+                        dlog('MIC member=%s path=%s ints=%s hex=%s' % (
+                            cur_member, mi_p.group(1) if mi_p else '?', str(cur_ints[:6]), str(cur_hex[:8])))
+                else:
+                    vkey = ('vk', cur_member, tuple(cur_ints[:2]), tuple(cur_hex[:2]))
+                    vseen = afw_seen.get(vkey, 0)
+                    if vseen < 4 and st['kdbg'] < 200:
+                        afw_seen[vkey] = vseen + 1
+                        mi_p = re.search(r'path=([^;\s]+)', cur_hdr)
+                        dlog('VR/Key member=%s path=%s ints=%s hex=%s' % (
+                            cur_member, mi_p.group(1) if mi_p else '?', str(cur_ints[:6]), str(cur_hex[:8])))
+                        st['kdbg'] += 1
             elif cur_member == 'LgeDBus_AudioMixCHCtrl':
                 if len(cur_hex) >= 2:
                     if cur_hex[0] == 0x70:
@@ -656,9 +670,88 @@ state = {
 
 _navi_lock = threading.Lock()
 NAVI_PAUSE_FILE = '/tmp/dh-navi-paused'
-navi_state = {'paused_pid': 0, 'disabled': False, 'last': 0.0, 'hold': 0.0}
+NAVI_THROTTLE_FILE = '/tmp/dh-navi-throttled'
+# Proven from BIN/APPNAVI (0x807cc70..0x807ccbe): AppNavi installs a crash handler on SIGCONT (sig 18)
+# that sends afw id=3225 (0xc99) to UIStateManagerDaemon and spawns a duplicate AppNavi!
+# NEVER send SIGSTOP/SIGCONT to AppNavi. Instead, lower AppNavi threads to nice +10 (gives nice-0
+# dh-h264dec >90% CFS share while keeping SCC 1Hz road data unstarved) and restore saved per-TID nice.
+NAVI_NICE_BG = 10
+NAVI_NICE_FG = 0
+navi_state = {
+    'paused_pid': 0, 'throttled_pids': [], 'orig_nice': {}, 'disabled': False, 'last': 0.0, 'hold': 0.0,
+}
 
-def find_verified_pid(proc_name):
+_libc_prio = None
+def _get_libc_prio():
+    global _libc_prio
+    if _libc_prio is None:
+        try:
+            _libc_prio = ctypes.CDLL('libc.so.6')
+            _libc_prio.setpriority.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]
+            _libc_prio.setpriority.restype = ctypes.c_int
+        except Exception:
+            _libc_prio = False
+    return _libc_prio
+
+def _read_tid_nice(pid, tid):
+    try:
+        st = open('/proc/%d/task/%d/stat' % (pid, tid), 'r').read()
+        parts = st.rsplit(') ', 1)[1].split()
+        # field 19 (nice) is index 16 after ') '
+        return int(parts[16])
+    except Exception:
+        return NAVI_NICE_FG
+
+def _set_proc_nice(pid, prio, save_orig=None, restore_map=None):
+    libc = _get_libc_prio()
+    if not libc:
+        return 0
+    ok = 0
+    tids = []
+    try:
+        for t in os.listdir('/proc/%d/task' % pid):
+            if t.isdigit():
+                tids.append(int(t))
+    except Exception:
+        tids = [pid]
+    if not tids:
+        tids = [pid]
+    for tid in tids:
+        try:
+            if save_orig is not None and tid not in save_orig:
+                save_orig[tid] = _read_tid_nice(pid, tid)
+            target = restore_map.get(tid, prio) if restore_map is not None else prio
+            if libc.setpriority(0, tid, target) == 0:
+                ok += 1
+        except Exception:
+            pass
+    return ok
+
+def _write_navi_throttled_file(pids):
+    tmp = NAVI_THROTTLE_FILE + '.tmp'
+    try:
+        try: os.unlink(tmp)
+        except Exception: pass
+        f = open(tmp, 'w')
+        f.write('%s %d\n' % (','.join(str(p) for p in pids), os.getpid()))
+        f.close()
+        os.rename(tmp, NAVI_THROTTLE_FILE)
+    except Exception:
+        pass
+
+def _unlink_navi_throttled_file():
+    for path in (NAVI_THROTTLE_FILE, NAVI_PAUSE_FILE):
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except Exception:
+            pass
+
+def _navi_managed():
+    return navi_state['paused_pid'] > 0 or bool(navi_state['throttled_pids'])
+
+def find_verified_pids(proc_name):
+    pids = []
     try:
         for p in os.listdir('/proc'):
             if not p.isdigit():
@@ -668,12 +761,17 @@ def find_verified_pid(proc_name):
                 argv0 = f.read().split('\0')[0]
                 f.close()
                 if argv0 == proc_name or argv0.endswith('/' + proc_name):
-                    return int(p)
+                    pids.append(int(p))
             except Exception:
                 continue
     except Exception:
         pass
-    return 0
+    pids.sort()
+    return pids
+
+def find_verified_pid(proc_name):
+    pids = find_verified_pids(proc_name)
+    return pids[0] if pids else 0
 
 def _navi_pause_enabled():
     # Default ON (user-approved): freezing background AppNavi frees ~39% Atom CPU & stops OEM map/voice
@@ -696,7 +794,7 @@ def check_front_request():
         sig = None
     if sig != front_req['sig']:
         front_req['sig'] = sig
-        if sig is not None and (navi_state['paused_pid'] > 0 or _quiet['on']):
+        if sig is not None and (_navi_managed() or _quiet['on']):
             resume_appnavi('stock screen request')
 
 def _write_navi_paused_file(navi_pid):
@@ -810,7 +908,7 @@ def _hud_quiet_locked(on):
 
 def check_not_shown():
     # Backstop for every path that takes the picture away without resume_appnavi() (e.g. the stock media screen path)
-    if state['ui_shown'] or not (_quiet['on'] or navi_state['paused_pid'] > 0):
+    if state['ui_shown'] or not (_quiet['on'] or _navi_managed()):
         _quiet['hidden'] = 0.0
         return
     now = time.time()
@@ -838,17 +936,32 @@ def stop_hud_quiet():
 
 def resume_appnavi(reason):
     with _navi_lock:
+        tpids = list(navi_state['throttled_pids'])
         ppid = navi_state['paused_pid']
+        if ppid > 0 and ppid not in tpids:
+            tpids.append(ppid)
+        orig_map = dict(navi_state['orig_nice'])
         navi_state['paused_pid'] = 0
+        navi_state['throttled_pids'] = []
+        navi_state['orig_nice'] = {}
         navi_state['hold'] = time.time() + 5.0
     hud_quiet(False)
-    if ppid > 0:
-        try:
-            os.kill(ppid, signal.SIGCONT)
-        except Exception:
-            pass
-        _unlink_navi_paused_file()
-        log('AppNavi resumed (SIGCONT pid=%d, reason=%s)' % (ppid, reason))
+    if tpids:
+        total_ok = 0
+        for p in tpids:
+            total_ok += _set_proc_nice(p, NAVI_NICE_FG, restore_map=orig_map)
+        _unlink_navi_throttled_file()
+        log('AppNavi priority restored (nice=%d pids=%s threads=%d reason=%s)' % (
+            NAVI_NICE_FG, tpids, total_ok, reason))
+
+def recover_stale_appnavi_nice():
+    # Crash recovery: if a previous dh-ui died while throttling AppNavi, restore nice 0 on startup
+    if not os.path.exists(NAVI_THROTTLE_FILE):
+        return
+    pids = find_verified_pids('AppNavi')
+    for p in pids:
+        _set_proc_nice(p, NAVI_NICE_FG)
+    _unlink_navi_throttled_file()
 
 def pause_appnavi():
     hud_quiet(True)
@@ -858,49 +971,40 @@ def pause_appnavi():
     with _navi_lock:
         if navi_state['disabled'] or now < navi_state['hold']:
             return
-        if 0.0 <= now - navi_state['last'] < 2.0:
+        if 0.0 <= now - navi_state['last'] < 5.0:
             return
         navi_state['last'] = now
-    pid = find_verified_pid('AppNavi')
-    if pid <= 0:
+    pids = find_verified_pids('AppNavi')
+    if not pids:
         return
     with _navi_lock:
         if navi_state['disabled'] or time.time() < navi_state['hold']:
             return
-        prev = navi_state['paused_pid']
-        if prev == pid:
+        already = (navi_state['throttled_pids'] == pids)
+        orig_map = dict(navi_state['orig_nice'])
+    if already:
+        return
+    total_ok = 0
+    for p in pids:
+        total_ok += _set_proc_nice(p, NAVI_NICE_BG, save_orig=orig_map)
+    if total_ok <= 0:
+        return
+    with _navi_lock:
+        if navi_state['disabled'] or time.time() < navi_state['hold']:
+            for p in pids:
+                _set_proc_nice(p, NAVI_NICE_FG, restore_map=orig_map)
             return
-        if prev > 0 and prev != pid:
-            navi_state['disabled'] = True
-            navi_state['paused_pid'] = 0
-            _unlink_navi_paused_file()
-            log('AppNavi respawned (%d -> %d); disabling SIGSTOP for this session' % (prev, pid))
-            return
-        try:
-            os.kill(pid, signal.SIGSTOP)
-        except Exception:
-            log('AppNavi SIGSTOP failed for pid=%d: %s' % (pid, sys.exc_info()[1]))
-            return
-        # Never leave AppNavi frozen while holding an open ALSA PCM substream!
-        held_pcm = False
-        for lpath in glob.glob('/proc/%d/fd/*' % pid):
-            try:
-                if '/dev/snd/pcm' in os.readlink(lpath):
-                    held_pcm = True
-                    break
-            except Exception:
-                continue
-        if held_pcm:
-            try:
-                os.kill(pid, signal.SIGCONT)
-            except Exception:
-                pass
-            log('AppNavi holds /dev/snd/pcm; aborted SIGSTOP for pid=%d' % pid)
-            return
-        _write_navi_paused_file(pid)
-        navi_state['paused_pid'] = pid
-        log('AppNavi paused (SIGSTOP pid=%d)' % pid)
-    clear_stock_hud()
+        first_time = not navi_state['throttled_pids']
+        navi_state['paused_pid'] = pids[0]
+        navi_state['throttled_pids'] = list(pids)
+        navi_state['orig_nice'] = orig_map
+    _write_navi_throttled_file(pids)
+    if first_time:
+        log('AppNavi throttled (nice=%d pids=%s threads=%d, zero SIGSTOP)' % (
+            NAVI_NICE_BG, pids, total_ok))
+        clear_stock_hud()
+
+recover_stale_appnavi_nice()
 
 # Nonblocking self-pipe wakes touch_loop in <1ms on AppCamera/visibility changes (eliminates 100ms grab lag!)
 _wake_r, _wake_w = -1, -1
@@ -2002,7 +2106,7 @@ def touch_loop():
                                     # Any non-AA hard key clears the 1.8s DIS guard; only wake AppNavi if opt-in paused
                                     # (do not prematurely un-hide HUD speed icon; real screen switches trigger check_front_request/deactivate!)
                                     state['last_dis_input_ts'] = 0.0
-                                    if navi_state['paused_pid'] > 0:
+                                    if _navi_managed():
                                         resume_appnavi('DIS key %d' % ocode)
                         elif MODE == 'cp':
                             # CarPlay: jog dial -> focus left/right, Click -> select down/up, Back, tilt -> D-pad
@@ -2043,7 +2147,7 @@ def touch_loop():
                                 elif oval == 1 and state['ui_shown']:
                                     # Any other hard key clears the 1.8s DIS guard; only wake AppNavi if opt-in paused
                                     state['last_dis_input_ts'] = 0.0
-                                    if navi_state['paused_pid'] > 0:
+                                    if _navi_managed():
                                         resume_appnavi('DIS key %d' % ocode)
 
             # CRITICAL (C5): if wake pipe fired (AppCamera/hide), drain & restart loop immediately

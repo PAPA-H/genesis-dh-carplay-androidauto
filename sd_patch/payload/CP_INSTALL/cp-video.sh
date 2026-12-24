@@ -7,7 +7,7 @@
 #    aa-video.sh / im-video.sh. Kill switches: /tmp/cp-nativedec-failed, /rw_data/aahu/disable-nativedec,
 #    /rw_data/dhcp/disable-nativedec, /navi/CP_INSTALL/disable-nativedec.
 # 5. Caches ffdec_h264 options once per boot (/tmp/cp-gst-dec.opt) instead of running gst-inspect per spawn.
-# 6. Uses nice -n 0 (keeps audio at -10 above video decode on single-core Atom E6xx).
+# 6. Uses nice -n 0 (keeps Xorg/USB RX even with decode and audio at -10 / FIFO at -5 above decode; AppNavi is at +10).
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
 for fd in /proc/$$/fd/*; do
   f=${fd##*/}

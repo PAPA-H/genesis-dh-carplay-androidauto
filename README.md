@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`v7.10`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.0.0`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -38,7 +38,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_v7.10.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.0.0.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -64,10 +64,10 @@
 
 * **안드로이드 폰 (Android Auto · 유선)**: USB 케이블만 꽂으면 자동 실행됩니다.
 * **아이폰 (CarPlay · 무선)**: **CarLinkit CPC200-CCPA** 동글을 차 USB에 꽂고 아이폰 블루투스/CarPlay 연결.
-* **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘, `v7.7`까지는 보라색 `[ iPhone Mirror ]`) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료)*.
+* **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료. iOS 16 이하 지원 — iOS 17/18은 Apple USB Valeria 프로토콜 차단으로 CarLinkit 무선 CarPlay 사용을 권장합니다)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
-* **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. *(`v7.7`까지는 글자 버튼)*
-* **안내음 크기 & 순정 겹침 방지**: 안내음 크기는 순정 내비 설정의 **음성안내** · **알림소리** 음량으로 조절합니다(화면 볼륨 바는 기본 숨김). `v7.10`부터 AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지며(스마트 크루즈는 정상 유지), 순정 화면·후방카메라로 나가면 즉시 복원됩니다.
+* **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. *(CarPlay도 연결 시 Android Auto와 동일하게 자동 화면 전환)*
+* **안내음 크기 & 순정 겹침 방지**: 안내음 크기는 순정 내비 설정의 **음성안내** · **알림소리** 음량으로 조절합니다(화면 볼륨 바는 기본 숨김). AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지고 순정 내비(`AppNavi`) CPU 우선순위만 `nice +10`으로 낮춰 **720p 무드롭 영상과 스마트 크루즈(SCC) 도로 정보를 동시에 유지**하며, 순정 화면·후방카메라로 나가면 즉시 원복됩니다.
 
 <details>
 <summary>⚙️ 고급 설정 / 개별 기능 끄기 (필요할 때만 사용)</summary>
@@ -76,12 +76,13 @@
 |---|---|
 | CarPlay 중 순정 내비 음성 차단 끄기 | SD `CP_INSTALL`에 빈 파일 `disable-navi-mute` 또는 `dhcp.conf`에 `DHCP_NAVI_MUTE=0` |
 | Android Auto 중 순정 내비 음성 차단 끄기 | SD `AA_INSTALL` 폴더에 빈 파일 `disable-navi-mute` |
-| CarPlay HUD 길 안내 끄기 | `dhcp.conf`에 `DHCP_HUD=0` |
+| AA·CarPlay 중 순정 내비 CPU 양보(`nice +10`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-navi-pause` |
+| CarPlay HUD 길 안내 끄기 | `dhcp.conf`에 `DHCP_HUD=0` *(2023+ 동글 펌웨어 지원, 2022.04 구형은 미지원)* |
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
-| CarPlay 마이크를 차량 마이크로 되돌리기 | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
-| CarPlay 화면 배율 변경 | `dhcp.conf`에 `DHCP_DPI=120` *(기본값 `100`)* |
+| CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
+| CarPlay 화면 배율 변경 | `dhcp.conf`에 `DHCP_DPI=120` *(기본값 `100`, 동글 펌웨어 지원 여부에 따라 반영)* |
 | CarPlay 디코더 옵션 변경 | `dhcp.conf`에 `DHCP_DEC_OPTS="-t 1 -l default"` *(기본값; 시험용 2스레드는 `-t 2 -T frame -l default`)* |
-| CarPlay 블루투스 직결 모드 (AUX 동시출력 OFF) | `dhcp.conf`에 `DHCP_BT_AUDIO=1` |
+| CarPlay 블루투스 직결 모드 (순정 BT 오디오·HFP 마이크) | `dhcp.conf`에 `DHCP_BT_AUDIO=1` |
 | 화면 우측 상단 볼륨 바 다시 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `show-volpill` |
 
 </details>
@@ -113,8 +114,8 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-24 oem-v7.10` / `dhcp 2026-12-24 oem-v7.10` / `imirror 2026-12-23 v1.5`
-* **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD + 고속 동적 FPS 페이서 `30↔24↔20 FPS` + EMGD Overlay2 단일 인플라이트**, AA·CarPlay·iMirror 전 모드 공통 적용), CarPlay **고해상도 DPI 100** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`, 스마트 크루즈 유지) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼(Gemini·Siri)**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리 차단**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머(시작부 제로스터핑 제거 + 3초 유휴 + `0x70` 믹스 연동), `/proc/*/fd` 기반 마이크 캡처 점유 진단(5초 주기·전체 `amixer` 컨트롤 무절단 기록), 동글 없는 아이폰 USB 미러링(`imirror v1.5`), 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
+* **최신 버전**: `aahu 2026-12-24 R1.0.0 (v8.0)` / `dhcp 2026-12-24 R1.0.0 (v8.0)` / `imirror 2026-12-23 v1.5`
+* **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
 
@@ -122,26 +123,30 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `v7.10`)
+## ✅ 지금까지 개선된 내용 (`v1` → `R1.0.0`)
 
-### 한눈에 보기 (`v7.8` ~ `v7.10`)
+### 한눈에 보기 (`R1.0.0` 정식 릴리즈 현황)
 
 | 항목 | 바뀐 점 | 실차 확인 |
 |---|---|---|
-| 순정 HUD 연동 (Android Auto) | 회전 화살표·남은 거리·도로명 표시 | ✅ 정상 |
-| 안내음 크기 (Android Auto) | 순정 내비의 음성안내·알림소리 음량을 바꾸면 바로 반영 | ✅ 정상 |
-| 상단 아이콘 버튼 & 볼륨 바 숨김 | 순정 홈 버튼과 같은 은색 아이콘 버튼 적용, 화면 볼륨 바 기본 숨김 | ✅ 정상 (`v7.9`) |
-| CarPlay 화면 복귀 | `HOME` 이동 후 아이콘 버튼으로 `501`+`12` 즉시 복귀 (약 0.25초) | ✅ 정상 (`v7.9`) |
-| 순정 내비 음성 겹침 방지 (AA·CarPlay) | AA·CarPlay 화면 중 `plughw:0,0` 유지(`0x70` OFF)로 겹침·18초 `EBUSY` 누락 차단, 순정/후방카메라 시 즉시 해제 | ⏳ 대기 (`v7.10`) |
-| HUD 순정 제한속도 아이콘 숨김 | AA·CarPlay 화면 중 `0x01E5`(80·100 등) 숨김, 순정 복귀 시 최신값 복원 (스마트 크루즈 유지) | ⏳ 대기 (`v7.10`) |
-| CarPlay HUD 길 안내 & 아이폰 마이크 | 동글 경로 데이터(`DHCP_DASHINFO=7`) → `aa-hud.py` 연동 & 아이폰 마이크(`21`) 전환 | ⏳ 대기 (`v7.10`) |
-| CarPlay 화면 배율 (`100 DPI`) | `120 → 100 DPI` 확장(글자·버튼 축소, 지도 확대; 디코더는 저지연 `-t 1 -l default` 유지) | ⏳ 대기 (`v7.10`) |
-| 안내음 시작부 (Android Auto) | 첫 음절 뒤 끊김(제로 스터핑) 수정 + `AppNavi` 점유 차단 | ⏳ 대기 (`v7.10`) |
-| 차량 로그·마이크 캡처 진단 | `0x0211`(52B)·`AppNavi(463)` 점유 확인, `v7.10` `/proc/*/fd` 캡처 점유 추적 보강 | ✅ 정상 / ⏳ 수집 |
-
-> ⏳ **대기**: PC 시험·단위 테스트는 마쳤지만 실차에서는 아직 확인하지 않은 항목입니다.
+| Android Auto 720p 영상 & 깜빡임 제거 | 네이티브 `dh-h264dec` + `AppNavi nice +10` + `VideoFocus` 지연으로 **20~30 FPS · 0 drops · 무깜빡임** | ✅ 정상 (`R1.0.0`) |
+| CarPlay 720p 영상 & 자동 전환·복귀 | 연결 시 **0.3초 자동 전환**, **19.3~20.0 FPS 고정 · 0 drops**, `HOME` 후 아이콘 버튼 즉시 복귀 | ✅ 정상 (`R1.0.0`) |
+| 순정 HUD 연동 (Android Auto) | 회전 화살표·남은 거리·도로명 표시 + AA·CarPlay 중 순정 제한속도 아이콘(`0x01E5`) 숨김·복원 | ✅ 정상 |
+| 안내음 크기 & 순정 내비 음성 겹침 차단 | 순정 내비 음량 연동 + `plughw:0,0` 유지(`0x70` OFF)로 겹침·누락 차단, 순정/후방카메라 즉시 해제 | ✅ 정상 |
+| 후방카메라·스마트 크루즈(SCC) 안전성 | 후진 시 `<=100ms` 최우선 전환, `AppNavi` 무중단(`nice +10`)으로 SCC 도로정보 유지·중복 실행 0건 | ✅ 정상 (`R1.0.0`) |
+| 상단 아이콘 버튼 & 볼륨 바 숨김 | 순정 홈 버튼과 같은 은색 아이콘 버튼 적용, 화면 볼륨 바 기본 숨김 | ✅ 정상 |
+| 차량 내장 마이크 (`plughw:1,0` + GPIO) | I2S 클럭(`0x741b`/`0x741c`) 6.8ms 안전 복구·순정 `card 1` 보호 적용. BT 직결(`DHCP_BT_AUDIO=1`)은 순정 HFP 마이크 사용 | 🔧 진행 중 *(루프 마이크 아날로그 스위치 분석 중)* |
+| CarPlay HUD 길 안내 & 화면 배율 (`DPI`) | `DHCP_DASHINFO=7` · `DHCP_DPI=100` 구현 완료 | ⚠️ 동글 펌웨어 의존 *(2022.04 구형은 미지원, 2023+ 필요)* |
+| 동글 없는 iPhone USB 미러링 (`imirror`) | USB 직결 + Valeria 720p 미러링 | ⚠️ iOS 16 이하 *(iOS 17/18 Apple USB 차단)* |
 
 ### 버전별 상세
+
+* **정식 릴리즈 (`R1.0.0` · Carbon High · Claude · Codex `gpt-6-astra xhigh` 3중 전수검증 완료)**:
+  * **`AppNavi` 크래시/중복 실행 원천 차단 — 무-시그널 `nice +10` 스레드별 CPU 양보 (`dh-ui.py`, `start-aa.sh`, `start-cp.sh`, `AppUpgrade`)**: 순정 `BIN/APPNAVI` 역어셈블로 `SIGCONT(18)`가 크래시 핸들러(`afw id=3225`)를 발동해 `AppNavi`를 중복 재시작·화면 탈취시키던 원인을 규명하고 `SIGSTOP`/`SIGCONT`를 전면 폐기. 대신 `libc.setpriority(0, tid, 10)`으로 모든 `AppNavi` 스레드 우선순위만 낮춰 `dh-h264dec`(`nice 0`)에 >90% CPU를 보장하면서 스마트 크루즈(SCC) 1Hz 도로정보와 `Xorg`/`AppCamera` 반응성을 유지하며, 화면 복귀·종료·크래시 시 스레드별 원래 `nice`를 정확히 복원(`/tmp/dh-navi-throttled`).
+  * **실차 720p 무드롭 검증 완료 (`aa-video.sh`, `cp-video.sh`, `dh-ui.py`)**: 실차 주행에서 **Android Auto 720p 20~30 FPS (0 drops)**, **CarPlay 720p 19.3~20.0 FPS 고정 (0 drops · 연결 후 0.3초 자동 전환)** 검증 완료. 디코더는 `nice 0` 유지로 `Xorg`/USB 수신 스레드 기아를 방지.
+  * **차량 I2S 마이크 클럭 제어 안전성 전면 강화 (`aa-mic.sh`, `cp-mic.sh`, `run-dhcp.sh`)**: `libDHAVN_gpioCtl` `0x741b`/`0x741c` 클럭 제어 전체를 `try/finally`로 보호하고 종료 시 **`6.8ms` 내 `0x741c` 원복**(상위 `200ms SIGKILL` 예산 내 30배 여유), 순정 통화/VR의 `card 1`(`pcmC1D0c`/`pcmC1D0p`) 점유 실시간 감지·즉시 양보, 역위상(`R=-L`) 소거 가드, 무제한 `/tmp` 에러 파일 제거(메모리 80줄 실시간 필터), BT 직결 모드(`DHCP_BT_AUDIO=1`) 부팅 프로브 완전 차단 및 기본 `DHCP_MIC_OWNER=phone` 유지.
+  * **버전 자동 업그레이드 하위 호환 (`start-aa.sh`, `start-cp.sh`, `VERSION`)**: `R1.0.0 (v8.0)` 표기 및 `R<maj>.<min>.<pat>` 파서 추가로 기존 `v7.8~v7.10` 차량에서도 부팅 자동 동기화가 정상 동작하며 구버전 SD로의 다운그레이드를 차단.
+  * **마이크·VR D-Bus 진단 보강 (`dh-ui.py`)**: `com.lge.car.micom.system` `LgeDBus_SetPhoneMicControl` 호출 및 VR 키 진단 전용 버킷 추가.
 
 * **순정 내비 안내 겹침 방지 · 아이폰 마이크 · CarPlay HUD (`v7.10`, 실차 확인 대기)**:
   * **AA·CarPlay 화면 중 순정 내비 음성 차단 (`aahu.c`, `dhcp.c`)**: AA 또는 CarPlay 화면이 떠 있는 동안 소리 장치(`plughw:0,0`)를 믹스 OFF 상태로 유지해 순정 내비 음성이 끼어들거나 AA 안내가 `-EBUSY`로 누락되는 문제를 방지. 순정 화면·후방카메라로 나가면 즉시 해제(`awr_wake` `<5ms` 즉시 반응), 순정 음악/타 앱이 먼저 잡고 있으면 빼앗지 않음. 끄려면 CarPlay는 `dhcp.conf`에 `DHCP_NAVI_MUTE=0`, AA는 `AA_INSTALL`에 빈 파일 `disable-navi-mute`.
@@ -215,19 +220,15 @@
 
 ## 🚀 앞으로 개선할 내용 (로드맵)
 
-> 여러분이 올려주시는 **`Collect-Logs.cmd` 차량 로그**를 바탕으로 우선순위를 정합니다. `v7.10`은 아래 1~3번의 원인을 확정하기 위한 진단 기록 기능을 함께 담고 있습니다.
+> 여러분이 올려주시는 **`Collect-Logs.cmd` 차량 로그**를 바탕으로 우선순위를 정합니다. `R1.0.0`에서는 720p 무드롭(AA 20~30 FPS · CarPlay 19.3~20.0 FPS), CarPlay 자동 전환, `AppNavi nice +10` 안정화가 완료되었으며, 아래 항목을 후속 릴리즈(`R1.1.0+`)에서 이어서 개선합니다.
 
 | 순서 | 개선할 것 | 지금 상태 | 다음 단계 |
 |---|---|---|---|
-| **1** | **안내 중 노브로 안내음 크기 조절** (Android Auto·CarPlay 공통) | 노브는 메인 음량만 바꿈. `v7.9` 로그에서 `0x0211` 52바이트 응답 확인 | 순정 내비 음량 변경 전/후 diff 로그로 정확한 오프셋 확정 후, 안내 중에만 노브로 순정 내비 음량 조절 |
-| **2** | **핸들 음성버튼으로 Gemini·Siri 부르기** | 순정 음성인식이 열림 (`micom.system` + `afw.iface` 진단 적용 완료) | 버튼 1회 입력 로그 확보 후 Gemini·Siri 트리거 연결 |
-| **3** | **마이크 (CarPlay Siri · AA Gemini)** | 차량 마이크 8경로 모두 무음/잡음 확인. CarPlay는 `v7.10`에서 아이폰 자체 마이크로 전환 | CarPlay 아이폰 마이크 실차 확인 + `/proc/*/fd` `mic_watch`로 순정 통화/VR의 마이크 활성화 경로 파악해 AA 적용 |
-| **4** | **CarPlay 길 안내 순정 HUD 표시** | **`v7.10` 구현 완료** (`DHCP_DASHINFO=7` → `aa-hud.py` 연동) | 동글·내비 앱이 실제 경로 데이터를 보내는지 실차 확인 |
-| **5** | **Android Auto 안내음 누락·순정 겹침** | `v7.9` 로그로 `AppNavi(463)`의 `pcmC0D0p` 18초 점유 확정 → **`v7.10`에서 `AAHU_NAVI_MUTE=1`로 차단 구현** | 실차 주행에서 안내 누락·겹침 해소 여부 확인 |
-| **6** | **화면 속도 (FPS)** | `v7.9` 실차 로그 `nonref=0`, `slices=1.0` (`12~15.6 FPS`) 확인 (1스레드 저지연 `-t 1 -l default` 유지) | 단일 코어 Atom 실차 부하·화질 트레이드오프를 고려해 추가 최적화 검토 |
-| **7** | **미러링 종료 버튼** | 빨간 글자 버튼 | 순정 디자인으로 변경 |
-| **8** | **CarPlay 두 손가락 확대, 나머지 순정 버튼** | 미지원 | 1~6번 완료 후 진행 |
-| **9** | **HUD 특수 아이콘** | 기본 회전·유턴·회전교차로 지원 | 하이패스·복잡한 분기점은 제보를 받아 보정 |
+| **1** | **차량 내장 마이크 완성 (AA Gemini · CarPlay Siri)** | `R1.0.0`에서 I2S 클럭(`0x741b`/`0x741c`) 안전 제어 완료; BT 직결 모드(`DHCP_BT_AUDIO=1`)는 순정 HFP 마이크 사용 가능 | 순정 `UIStateManagerDaemon` 루프 마이크 아날로그 스위치 제어(`LgeDBus_SetPhoneMicControl` 등) 분석 후 AA/CP 내장 마이크 완전 개통 |
+| **2** | **안내 중 노브로 안내음 크기 조절** (Android Auto·CarPlay 공통) | 현재는 순정 내비 설정 음량과 연동되며 노브는 메인 음량만 조절 | `0x0211` 52바이트 응답 diff 확정 후 안내 중에만 노브로 순정 내비 음량 조절 |
+| **3** | **핸들 음성버튼으로 Gemini·Siri 부르기** | 순정 음성인식이 열림 (`micom.system` + `afw.iface` 진단 적용) | 버튼 입력 로그 기반 Gemini·Siri 직접 트리거 연결 |
+| **4** | **CarPlay 길 안내 HUD & DPI (동글 펌웨어)** | `R1.0.0` 구현 완료 (`DHCP_DASHINFO=7`, `DHCP_DPI=100`); 2022.04 구형 동글은 미지원 | 2023+ 동글 펌웨어 실차 로그 기반 미세 보정 |
+| **5** | **CarPlay 두 손가락 확대, 나머지 순정 버튼, HUD 특수 아이콘** | 기본 회전·유턴·회전교차로 지원 | 1~4번 완료 후 순차 확장 |
 
 ---
 

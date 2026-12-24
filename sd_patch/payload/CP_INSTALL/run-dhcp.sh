@@ -163,11 +163,15 @@ if [ "${DHCP_MIC-default}" != "off" ] && [ -n "${DHCP_MIC-default}" ]; then
     MIC_CMD="$DHCP_MIC"
   fi
   MIC_OPT="-M"
-  # CarPlay-only boots: run AA's one-time 8-path capture probe in the background ONLY in USB audio mode + os mic
+  # CarPlay-only boots: run one-time stock GPIO+stereo capture probe ONLY in USB audio mode + os mic
   if [ "${DHCP_BT_AUDIO:-0}" != 1 ] && [ "${DHCP_MIC_OWNER:-phone}" = "os" ] && [ "${DHCP_MIC-default}" = "default" ] \
-     && [ -x /rw_data/aahu/aa-mic.sh ] && [ ! -e /tmp/aa-mic-probed ] && [ -z "${DHCP_MIC_DEV:-}" ] \
+     && [ ! -e /tmp/aa-mic-probed ] && [ -z "${DHCP_MIC_DEV:-}" ] \
      && [ ! -s /rw_data/dhcp/mic-dev ] && [ ! -s /rw_data/aahu/mic-dev ]; then
-    ( /rw_data/aahu/aa-mic.sh --probe-boot </dev/null >/dev/null 2>&1 & )
+    if [ -x /rw_data/aahu/aa-mic.sh ]; then
+      ( /rw_data/aahu/aa-mic.sh --probe-boot </dev/null >/dev/null 2>&1 & )
+    elif [ -x "$D/cp-mic.sh" ]; then
+      ( "$D/cp-mic.sh" --probe-boot </dev/null >/dev/null 2>&1 & )
+    fi
   fi
 fi
 

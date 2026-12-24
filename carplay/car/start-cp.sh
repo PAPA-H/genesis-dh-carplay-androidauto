@@ -40,21 +40,49 @@ rotate_live() {
     fi
   fi
 }
+restore_navi_nice() {
+  for _np in $(echo "$1" | tr ',' ' '); do
+    case "$_np" in ''|*[!0-9]*) continue ;; esac
+    [ -d "/proc/$_np/task" ] || continue
+    for _td in "/proc/$_np/task"/*; do
+      _tid=${_td##*/}
+      case "$_tid" in ''|*[!0-9]*) continue ;; esac
+      renice 0 -p "$_tid" >/dev/null 2>&1 || true
+    done
+  done
+}
 check_navi_paused() {
-  [ -s /tmp/dh-navi-paused ] || return 0
-  read np up < /tmp/dh-navi-paused 2>/dev/null || return 0
-  case "$np" in ''|*[!0-9]*) rm -f /tmp/dh-navi-paused; return 0 ;; esac
-  case "$up" in ''|*[!0-9]*) rm -f /tmp/dh-navi-paused; return 0 ;; esac
-  if ! kill -0 "$up" 2>/dev/null; then
-    kill -CONT "$np" 2>/dev/null
+  if [ -s /tmp/dh-navi-paused ]; then
+    read np up < /tmp/dh-navi-paused 2>/dev/null || true
+    case "${np:-}" in ''|*[!0-9]*) ;; *)
+      if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
+        kill -CONT "$np" 2>/dev/null
+      fi
+    ;; esac
     rm -f /tmp/dh-navi-paused
+  fi
+  [ -s /tmp/dh-navi-throttled ] || return 0
+  read nps up < /tmp/dh-navi-throttled 2>/dev/null || return 0
+  case "${up:-}" in ''|*[!0-9]*) rm -f /tmp/dh-navi-throttled; return 0 ;; esac
+  if ! kill -0 "$up" 2>/dev/null; then
+    restore_navi_nice "$nps"
+    rm -f /tmp/dh-navi-throttled
   fi
 }
 resume_recorded_navi() {
-  [ -s /tmp/dh-navi-paused ] || return 0
-  read np up < /tmp/dh-navi-paused 2>/dev/null || true
-  case "${np:-}" in ''|*[!0-9]*) ;; *) kill -CONT "$np" 2>/dev/null ;; esac
-  rm -f /tmp/dh-navi-paused
+  if [ -s /tmp/dh-navi-paused ]; then
+    read np up < /tmp/dh-navi-paused 2>/dev/null || true
+    case "${np:-}" in ''|*[!0-9]*) ;; *)
+      if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
+        kill -CONT "$np" 2>/dev/null
+      fi
+    ;; esac
+    rm -f /tmp/dh-navi-paused
+  fi
+  [ -s /tmp/dh-navi-throttled ] || return 0
+  read nps up < /tmp/dh-navi-throttled 2>/dev/null || true
+  restore_navi_nice "${nps:-}"
+  rm -f /tmp/dh-navi-throttled
 }
 has_carlinkit() {
   for f in /sys/bus/usb/devices/*/idVendor; do
@@ -152,7 +180,7 @@ done
 [ -z "${DHCP_SELF_UPDATED:-}" ] && sleep 20  # let the home screen settle
 # Boot auto-sync: if SD /navi/CP_INSTALL has an equal-or-newer verified bundle, self-update once (never downgrade!)
 ver_num() {
-  awk '{ if (match($0, /v[0-9]+\.[0-9]+/)) { s=substr($0, RSTART+1, RLENGTH-1); split(s, a, "."); print a[1]*1000 + a[2]; exit } } END { }' "$1" 2>/dev/null
+  awk '{ if (match($0, /R[0-9]+\.[0-9]+\.[0-9]+/)) { s=substr($0, RSTART+1, RLENGTH-1); split(s, a, "."); print 1000000 + a[1]*10000 + a[2]*100 + a[3]; exit } if (match($0, /v[0-9]+\.[0-9]+/)) { s=substr($0, RSTART+1, RLENGTH-1); split(s, a, "."); print a[1]*1000 + a[2]; exit } } END { }' "$1" 2>/dev/null
 }
 if [ -z "${DHCP_SELF_UPDATED:-}" ] && [ -f /navi/CP_INSTALL/MD5SUMS ] && [ -f /navi/CP_INSTALL/install.sh ] && ! cmp -s /navi/CP_INSTALL/MD5SUMS "$D/MD5SUMS" 2>/dev/null; then
   SD_VN=$(ver_num /navi/CP_INSTALL/VERSION)

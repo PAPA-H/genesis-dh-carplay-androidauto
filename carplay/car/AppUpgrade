@@ -12,7 +12,7 @@ SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 find_sdroot() {
   for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/* "$(dirname "$SELF")"; do
     [ -d "$d" ] || continue
-    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ]; then
+    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ] || [ -f "$d/IM_INSTALL/install.sh" ]; then
       echo "$d"
       return 0
     fi
@@ -31,37 +31,73 @@ log_raw() {
   printf '%s\n' "$1" >> /rw_data/cp-appupgrade.log 2>/dev/null
 }
 
-# Kill a process and all its descendants by walking /proc/*/stat (no pkill dependency)
+same_alive() {
+  _tok="$1"
+  _p=${_tok%%:*}; _st=${_tok#*:}
+  [ -n "$_p" ] && [ -r "/proc/$_p/stat" ] || return 1
+  if [ -n "$_st" ] && [ "$_st" != "$_p" ]; then
+    _cur=$(awk 'BEGIN{f=ARGV[1]; if((getline l < f)>0){i=0; pos=1; rem=l; while((k=index(rem,") "))>0){i=pos+k-1; pos=i+2; rem=substr(l,pos)} if(i>0){split(rem,a," "); print a[20]}} close(f); ARGC=1}' "/proc/$_p/stat" 2>/dev/null)
+    [ "$_cur" = "$_st" ] || return 1
+  fi
+  kill -0 "$_p" 2>/dev/null
+}
+sig_if_same() {
+  same_alive "$1" && kill -"$2" "${1%%:*}" 2>/dev/null
+}
+# Kill a process and all its descendants safely in Wheezy mawk (BEGIN getline/close + starttime check)
 kill_tree() {
   ROOT_PID="$1"
   [ -n "$ROOT_PID" ] || return 0
   kill -0 "$ROOT_PID" 2>/dev/null || return 0
-  ALL="$ROOT_PID"
-  QUEUE="$ROOT_PID"
-  while [ -n "$QUEUE" ]; do
-    NEXT=""
-    for pp in $QUEUE; do
-      for st in /proc/[0-9]*/stat; do
-        [ -r "$st" ] || continue
-        cpid=${st#/proc/}; cpid=${cpid%/stat}
-        par=$(awk '{i=index($0,") "); if(i){s=substr($0,i+2); split(s,a," "); print a[2]}}' "$st" 2>/dev/null)
-        if [ "$par" = "$pp" ]; then
-          ALL="$cpid $ALL"
-          NEXT="$NEXT $cpid"
-        fi
-      done
-    done
-    QUEUE="$NEXT"
-  done
-  for p in $ALL; do kill "$p" 2>/dev/null; done
+  ALL=$(awk -v root="$ROOT_PID" '
+    BEGIN {
+      for (idx = 1; idx < ARGC; idx++) {
+        f = ARGV[idx]
+        if ((getline line < f) > 0) {
+          i = 0; pos = 1; rem = line
+          while ((k = index(rem, ") ")) > 0) {
+            i = pos + k - 1; pos = i + 2; rem = substr(line, pos)
+          }
+          if (i > 0) {
+            sp = index(line, " ")
+            if (sp > 1) {
+              p = substr(line, 1, sp - 1) + 0
+              split(rem, a, " ")
+              pp[p] = a[2] + 0
+              st[p] = a[20]
+            }
+          }
+        }
+        close(f)
+      }
+      ARGC = 1
+      out = ""
+      if (root in st) out = root ":" st[root]
+      q[1] = root; qh = 1; qt = 1
+      while (qh <= qt) {
+        cur = q[qh++]
+        for (p in pp) {
+          if (pp[p] == cur && !(p in seen)) {
+            seen[p] = 1
+            q[++qt] = p
+            tok = p ":" st[p]
+            out = (out == "" ? tok : tok " " out)
+          }
+        }
+      }
+      print out
+    }
+  ' /proc/[0-9]*/stat 2>/dev/null)
+  [ -n "$ALL" ] || ALL="$ROOT_PID:"
+  for tok in $ALL; do sig_if_same "$tok" TERM; done
   w=0
-  while [ $w -lt 5 ]; do
+  while [ $w -lt 4 ]; do
     alive=0
-    for p in $ALL; do kill -0 "$p" 2>/dev/null && alive=1; done
+    for tok in $ALL; do same_alive "$tok" && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 1; w=$((w + 1))
   done
-  for p in $ALL; do kill -9 "$p" 2>/dev/null; done
+  for tok in $ALL; do sig_if_same "$tok" KILL; done
 }
 
 # Safely stop verified supervisor PID file (checks /proc/$P/cmdline before killing)
@@ -81,11 +117,39 @@ stop_pidfile() {
 stop_existing() {
   stop_pidfile /tmp/dhcp-start.pid 'start-cp\.sh'
   stop_pidfile /tmp/aahu-start.pid 'start-aa\.sh'
-  for p in dhcp aahu; do
+  stop_pidfile /tmp/imirror-start.pid 'start-im\.sh'
+  for p in dhcp aahu imirror; do
     for pid in $(pidof "$p" 2>/dev/null); do
       kill_tree "$pid"
     done
   done
+  # Restore AppNavi priority safely: NEVER send SIGCONT unless literally in stopped 'T' state (legacy v7.10)!
+  if [ -s /tmp/dh-navi-paused ]; then
+    read np up < /tmp/dh-navi-paused 2>/dev/null || true
+    case "${np:-}" in ''|*[!0-9]*) ;; *)
+      if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
+        kill -CONT "$np" 2>/dev/null
+      fi
+    ;; esac
+    rm -f /tmp/dh-navi-paused
+  fi
+  if [ -s /tmp/dh-navi-throttled ]; then
+    read nps up < /tmp/dh-navi-throttled 2>/dev/null || true
+    for _np in $(echo "${nps:-}" | tr ',' ' '); do
+      case "$_np" in ''|*[!0-9]*) continue ;; esac
+      for _td in "/proc/$_np/task"/*; do
+        _tid=${_td##*/}
+        case "$_tid" in ''|*[!0-9]*) continue ;; esac
+        renice 0 -p "$_tid" >/dev/null 2>&1 || true
+      done
+    done
+    rm -f /tmp/dh-navi-throttled
+  fi
+  if [ -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules ]; then
+    rm -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules 2>/dev/null
+    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+  fi
+  rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
 }
 
 # Rotate /rw_data/cp-appupgrade.log if > 512KB
@@ -94,6 +158,23 @@ if [ -f /rw_data/cp-appupgrade.log ] && [ "$(wc -c < /rw_data/cp-appupgrade.log 
 fi
 
 SDROOT=$(find_sdroot) || { echo "[AppUpgrade/DH] CP_INSTALL/AA_INSTALL not found; doing nothing"; exit 0; }
+MOUNT_BEFORE=$(mount 2>/dev/null | grep -E 'navi|rw_data|media')
+WAS_RO=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^ro(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+RESTORE_RO_DONE=0
+restore_sd_ro() {
+  [ "$RESTORE_RO_DONE" = 1 ] && return 0
+  RESTORE_RO_DONE=1
+  LOGSD=""
+  sync
+  if [ "$WAS_RO" = 1 ]; then
+    mount -o remount,ro "$SDROOT" 2>/dev/null || true
+    STILL_RW=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^rw(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+    if [ "$STILL_RW" = 1 ]; then
+      echo "$(date 2>/dev/null) WARN: $SDROOT remained rw after remount,ro" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
+    fi
+  fi
+}
+trap 'restore_sd_ro' EXIT INT TERM
 [ -w "$SDROOT" ] || mount -o remount,rw "$SDROOT" 2>/dev/null
 [ -w "$SDROOT" ] && LOGSD="$SDROOT/cp-appupgrade.log"
 
@@ -111,25 +192,59 @@ fi
 
 # Append existing car logs & state to SD card (rotated at 512KB) so we always see exact car status
 if [ -n "$LOGSD" ]; then
+  if mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
+    [ -f /rw_data/aahu/op-latest.log ] && cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
+    [ -f /rw_data/aahu/op-prev.log ] && cp -f /rw_data/aahu/op-prev.log "$SDROOT/DH_LOGS/op-prev.log" 2>/dev/null
+    # v7.9: complete key / VR / volume diagnosis files (not only a tail)
+    for bd in aahu dhcp; do
+      [ -f "/rw_data/$bd/bus-diag.log" ] && cp -f "/rw_data/$bd/bus-diag.log" "$SDROOT/DH_LOGS/bus-diag-$bd.log" 2>/dev/null
+    done
+  fi
   DLOG="$SDROOT/diag-logs.txt"
   if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
     mv -f "$DLOG" "$DLOG.old" 2>/dev/null
   fi
+  AU_DMESG="/tmp/.au-dmesg.$$"
+  AU_DMESG_CLEAN="/tmp/.au-dmesg-clean.$$"
+  rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
+  dmesg 2>/dev/null > "$AU_DMESG"
+  grep -v "Overlay2 Check failed" "$AU_DMESG" > "$AU_DMESG_CLEAN" 2>/dev/null || cp -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null || true
   {
     echo "=== snapshot $(date 2>/dev/null) ==="
-    echo "--- mount ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
-    echo "--- ps ---"; ps 2>/dev/null | grep -E 'aahu|dhcp|dh-ui|start-aa|start-cp|gst-launch|AppMedia|AppHome|UcsDaemon|udevd'
+    echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
+    echo "--- mount (after remount) ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
+    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dh-h264dec|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|start-im|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
     echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
-    echo "--- ls /rw_data/aahu /rw_data/dhcp ---"; ls -la /rw_data/aahu /rw_data/dhcp 2>/dev/null
+    echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/imirror ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
-    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|18d1|1314|vaapi|emgd|oom|killed|segfault' | tail -n 80
-    echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
-    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log; do
+    echo "--- dmesg (Overlay2 summary + storage/mmc/FAT/IO tail 30) ---"
+    awk '/Overlay2 Check failed/{n++; if(n==1) f=$0; l=$0} END{if(n>0) printf "Overlay2 Check failed suppressed: count=%d first=%s last=%s\n", n, f, l; else print "Overlay2 Check failed suppressed: count=0"}' "$AU_DMESG" 2>/dev/null
+    grep -iE 'mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 30
+    echo "--- dmesg (usb/vaapi/err tail 80, Overlay2 spam filtered) ---"; grep -iE 'usb|ehci|ohci|uhci|usbfs|over-current|reset|disconnect|alsa|hda|cirrus|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 80
+    echo "--- dmesg (raw tail 60, Overlay2 spam filtered) ---"; tail -n 60 "$AU_DMESG_CLEAN" 2>/dev/null
+    for tf in /rw_data/aahu/video-mode.log /rw_data/imirror/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /tmp/aa-active-dec /tmp/aa-nativedec-failed /tmp/im-nativedec-failed /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt /rw_data/dhcp/video-mode.log /tmp/cp-active-dec /tmp/cp-nativedec-failed /tmp/cp-mic-err.log; do
+      [ -f "$tf" ] || continue
+      echo "--- $tf ---"
+      tail -n 120 "$tf" 2>/dev/null
+    done
+    if [ -f /rw_data/aahu/mic-diag.log ]; then
+      echo "--- /rw_data/aahu/mic-diag.log (tail 120) ---"
+      tail -n 120 /rw_data/aahu/mic-diag.log 2>/dev/null
+    fi
+    if [ -f /rw_data/dhcp/mic-diag.log ]; then
+      echo "--- /rw_data/dhcp/mic-diag.log (tail 120) ---"
+      tail -n 120 /rw_data/dhcp/mic-diag.log 2>/dev/null
+    fi
+    echo "--- key findings (Xv candidates / pcm owner / dropped prompts / CP route data) ---"
+    grep -hE "Xv adaptor|Xv candidate|Xv grabbed|preferred Xv" /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null | tail -n 24
+    grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
+    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
       [ -f "$lf" ] || continue
-      echo "--- $lf (tail 120) ---"
-      tail -n 120 "$lf" 2>/dev/null
+      echo "--- $lf (tail 160) ---"
+      tail -n 160 "$lf" 2>/dev/null
     done
   } >> "$DLOG" 2>/dev/null
+  rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
 fi
 
 # Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
@@ -180,10 +295,21 @@ install_bundle() {
 FAIL=0
 install_bundle CP_INSTALL || FAIL=1
 install_bundle AA_INSTALL || FAIL=1
+# Optional Dongle-Free iPhone Mirror bundle (never fails AA/CP install if absent or skipped)
+install_bundle IM_INSTALL || log "IM_INSTALL skipped or optional install error (non-fatal)"
 if [ "$INSTALLED" -eq 0 ]; then
   log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
   FAIL=1
 fi
+
+# Optional one-time helper, only on the owner's own card (never part of a release): copy stock sound programs to the SD
+if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_uism" ]; then
+  log "collecting stock microphone/UISM programs (up to about 1 minute)"
+  sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
+fi
+
+# Close SD logging & restore original RO mount BEFORE launching background supervisors
+restore_sd_ro
 
 # Launch whichever supervisors are installed (detached with nohup so exit of AppUpgrade does not HUP them)
 launch_bg() {
@@ -197,6 +323,7 @@ launch_bg() {
 
 launch_bg /rw_data/dhcp/start-cp.sh
 launch_bg /rw_data/aahu/start-aa.sh
+launch_bg /rw_data/imirror/start-im.sh
 
 # Show a 4-second on-screen X11 confirmation banner (pure-ASCII Python 2.6, non-fatal if no X11)
 show_banner() {
@@ -228,6 +355,48 @@ try:
             ('save_under', c_int), ('event_mask', c_long), ('do_not_propagate_mask', c_long),
             ('override_redirect', c_int), ('colormap', c_ulong), ('cursor', c_ulong),
         ]
+    class XWinAttr(ctypes.Structure):
+        _fields_ = [
+            ('x', c_int), ('y', c_int), ('width', c_int), ('height', c_int),
+            ('border_width', c_int), ('depth', c_int), ('visual', c_void_p),
+            ('root', c_ulong), ('c_class', c_int), ('bit_gravity', c_int),
+            ('win_gravity', c_int), ('backing_store', c_int),
+            ('backing_planes', c_ulong), ('backing_pixel', c_ulong),
+            ('save_under', c_int), ('colormap', c_ulong), ('map_installed', c_int),
+            ('map_state', c_int), ('all_event_masks', c_long),
+            ('your_event_mask', c_long), ('do_not_propagate_mask', c_long),
+            ('override_redirect', c_int), ('screen', c_void_p),
+        ]
+    class XClassHintGet(ctypes.Structure):
+        _fields_ = [('res_name', c_void_p), ('res_class', c_void_p)]
+    libx.XQueryTree.argtypes = [c_void_p, c_ulong, ctypes.POINTER(c_ulong), ctypes.POINTER(c_ulong), ctypes.POINTER(ctypes.POINTER(c_ulong)), ctypes.POINTER(ctypes.c_uint)]
+    libx.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XWinAttr)]
+    libx.XGetClassHint.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XClassHintGet)]
+    libx.XFree.argtypes = [c_void_p]
+    def is_camera_up(dpy, root):
+        r = c_ulong(0); p = c_ulong(0); kids = ctypes.POINTER(c_ulong)(); n = ctypes.c_uint(0)
+        if not libx.XQueryTree(dpy, root, ctypes.byref(r), ctypes.byref(p), ctypes.byref(kids), ctypes.byref(n)):
+            return False
+        found = False
+        try:
+            for i in range(n.value):
+                wa = XWinAttr()
+                if not libx.XGetWindowAttributes(dpy, kids[i], ctypes.byref(wa)) or wa.map_state != 2:
+                    continue
+                ch = XClassHintGet()
+                if libx.XGetClassHint(dpy, kids[i], ctypes.byref(ch)):
+                    try:
+                        c1 = ctypes.string_at(ch.res_class) if ch.res_class else b''
+                        c2 = ctypes.string_at(ch.res_name) if ch.res_name else b''
+                        if c1 == b'AppCamera' or c2 == b'AppCamera':
+                            found = True
+                            break
+                    finally:
+                        if ch.res_name: libx.XFree(ch.res_name)
+                        if ch.res_class: libx.XFree(ch.res_class)
+        finally:
+            if kids: libx.XFree(kids)
+        return found
     libx.XOpenDisplay.argtypes = [c_char_p]; libx.XOpenDisplay.restype = c_void_p
     libx.XDefaultScreen.argtypes = [c_void_p]; libx.XDefaultScreen.restype = c_int
     libx.XDefaultDepth.argtypes = [c_void_p, c_int]; libx.XDefaultDepth.restype = c_int
@@ -262,6 +431,8 @@ try:
     gc = libx.XCreateGC(dpy, win, 0, None)
     t0 = time.time()
     while time.time() - t0 < 4.0:
+        if is_camera_up(dpy, root):
+            break
         libx.XMapRaised(dpy, win)
         libx.XSetForeground(dpy, gc, bg)
         libx.XFillRectangle(dpy, win, gc, 0, 0, W, H)
@@ -283,17 +454,17 @@ PYEOF
 if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
-  : > /rw_data/home/meego/upgrade_pass 2>/dev/null
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-20 16kb-urb-v2")
+  touch /rw_data/home/meego/upgrade_pass 2>/dev/null || true
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-24 oem-v7.10")
   log "done"
-  sync
-  show_banner 1 "DH CarPlay + Android Auto PATCH INSTALLED OK!" "Build: $VER (16KB-URB + AutoAA + Queue)"
+  restore_sd_ro
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.10 NaviQuiet + FastFPS + CarPlay100DPI + iMirror1.5)"
   exit 0
 else
   log "one or more bundles FAILED"
   rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null
-  : > /rw_data/home/meego/upgrade_fail 2>/dev/null
-  sync
+  touch /rw_data/home/meego/upgrade_fail 2>/dev/null || true
+  restore_sd_ro
   show_banner 0 "DH PATCH FAILED - CHECK SD cp-appupgrade.log" "Please safely eject SD, re-verify, and retry Update"
   exit 1
 fi
