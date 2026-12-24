@@ -11,6 +11,8 @@
 # 영상 재생 명령 (기본은 네이티브 dh-h264dec 동적 FPS 30<->24<->20 -> gst-launch 자동 폴백; vaapisink 금지)
 # 네이티브 디코더 옵션 (기본: "-t 1 -l default" 저지연 1스레드; 시험용 2스레드 프레임 병렬은 "-t 2 -T frame -l default")
 #DHCP_DEC_OPTS="-t 1 -l default"
+# Xv 출력 포트 선택 (기본 미지정=자동 port 63; video-mode.log의 2번째 후보 포트 시험용, 없으면 자동 폴백)
+#DHCP_XV_PORT=64
 #DHCP_VIDEO="gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! queue max-size-bytes=262144 max-size-buffers=0 max-size-time=0 ! h264parse ! ffdec_h264 ! ffmpegcolorspace ! ximagesink sync=false"
 # VA 드라이버 (Atom GPU: emgd)
 #LIBVA_DRIVER_NAME=emgd

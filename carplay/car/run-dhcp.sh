@@ -59,7 +59,7 @@ load_dhcp_conf() {
     PATH=""
     . "$_tmp" >/dev/null 2>&1
     PATH="$_sp"
-    for _k in DHCP_TOUCH DHCP_SCREEN DHCP_FPS DHCP_DPI DHCP_APP DHCP_DEC_OPTS DHCP_VIDEO LIBVA_DRIVER_NAME \
+    for _k in DHCP_TOUCH DHCP_SCREEN DHCP_FPS DHCP_DPI DHCP_APP DHCP_DEC_OPTS DHCP_XV_PORT DH_XV_PORT DHCP_VIDEO LIBVA_DRIVER_NAME \
               DHCP_AUDIO_DEV DHCP_AUDIO DHCP_MIC_DEV DHCP_MIC DHCP_BT_AUDIO DHCP_WIFI DHCP_MIC_OWNER \
               DHCP_DASHINFO DHCP_HUD DHCP_NAVI_MUTE; do
       eval "_set=\${$_k+set}; _val=\${$_k-}"
@@ -127,6 +127,11 @@ if [ -x "$D/dh-ui.py" ] && [ -x /usr/bin/python ]; then
 fi
 
 [ -n "${DHCP_DEC_OPTS:-}" ] && export DHCP_DEC_OPTS
+if [ -n "${DHCP_XV_PORT:-}" ]; then
+  export DH_XV_PORT="$DHCP_XV_PORT"
+elif [ -n "${DH_XV_PORT:-}" ]; then
+  export DH_XV_PORT
+fi
 if [ -n "${DHCP_VIDEO:-}" ]; then
   export DHCP_VIDEO_CUSTOM="$DHCP_VIDEO"
 fi

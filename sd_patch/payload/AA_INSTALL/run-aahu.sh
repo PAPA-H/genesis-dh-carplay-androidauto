@@ -139,6 +139,11 @@ fi
 SPEECH="$D/aa-voice.sh speech"
 SYSTEM="$D/aa-voice.sh system"
 
+if [ -n "${AAHU_XV_PORT:-}" ]; then
+  export DH_XV_PORT="$AAHU_XV_PORT"
+elif [ -n "${DH_XV_PORT:-}" ]; then
+  export DH_XV_PORT
+fi
 if [ -n "${AAHU_VIDEO:-}" ]; then
   export AAHU_VIDEO_CUSTOM="$AAHU_VIDEO"
 fi

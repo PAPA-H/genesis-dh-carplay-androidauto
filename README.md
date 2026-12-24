@@ -152,6 +152,7 @@
   * **CarPlay HUD 길 안내 (`dhcp.c`, `run-dhcp.sh`)**: 동글이 보내는 길 안내 정보를 AA와 같은 형식으로 바꿔, AA에서 쓰는 `aa-hud.py`를 그대로 사용(`AAHU_HUD_MODE=cp`). 동글과 내비 앱이 실제로 정보를 보내는지는 실차 확인 대기. 끄려면 `dhcp.conf`에 `DHCP_HUD=0`.
   * **CarPlay 화면 배율 `120 → 100 DPI` (`run-dhcp.sh`)**: 글자와 버튼이 작아지고 지도가 넓게 보임. `dhcp.conf`의 `DHCP_DPI`로 변경.
   * **CarPlay 소리 재시도 간격 단축 (`dhcp.c`)**: 최대 4초 → 1초.
+  * **`dmesg` `Overlay2 Check failed` 가림 방지 & Xv 후보 포트 진단·선택 (`dh-h264dec.c`, `start-aa.sh`, `AppUpgrade`, `dh-ui.py`, `run-dhcp.sh`)**: EMGD 커널의 `Overlay2 Check failed` 반복 출력이 실제 USB·오디오·스토리지 `dmesg` 오류를 덮지 않도록 1줄 건수 요약(`count=N`)으로 분리하고, 모든 Xv 어댑터·후보 포트를 기록하며 `DHCP_XV_PORT`/`AAHU_XV_PORT`(`-p <port>`)로 2번째 후보 포트 전환 시험 지원(점유·미존재 시 기본 포트 자동 폴백).
 
 * **실차 진단 보강판 (`v7.9`)** — 다음 주행 한 번으로 남은 원인을 가리기 위한 버전. 순정 음량을 바꾸는 명령(`0x0113`)은 보내지 않음:
   * **화면 볼륨 바 숨김 (`dh-ui.py`)**: `[ - | NAV | + ]` / `[ - | CP | + ]`를 기본으로 숨김. 안내음 크기는 순정 내비 설정의 음성안내·알림소리 음량으로 조절(AA에 즉시 반영됨을 실차 확인). 저장된 증폭값은 유지하고 100% 미만이면 100%로 올림. `AA_INSTALL`/`CP_INSTALL` 폴더에 빈 파일 `show-volpill`을 넣으면 다시 표시.

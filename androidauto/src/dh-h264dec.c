@@ -269,6 +269,8 @@ static int load_x_libs(void)
 typedef struct {
     XvPortID port;
     uint32_t fmt;
+    char adapt_name[48];
+    char fmts_desc[48];
 } xv_cand_t;
 
 typedef struct {
@@ -291,7 +293,10 @@ typedef struct {
     int shm_ev_base;
     xv_cand_t cands[32];
     int ncand;
+    XvPortID pref_port;
     XvPortID port;
+    XvPortID last_logged_port;
+    char port_adapt_name[48];
     int port_grabbed;
     uint32_t fmt_id;
     int has_autopaint_ck;
@@ -548,11 +553,38 @@ static int xv_alloc_bufs(xv_ctx_t *xv, int w, int h)
     return 0;
 }
 
-static int pick_port_format(Display *dpy, XvPortID port, uint32_t *out_fmt)
+static void append_fourcc_desc(char *desc, size_t dsz, size_t *pos, uint32_t id)
 {
+    if (!desc || dsz == 0 || *pos + 6 >= dsz) return;
+    if (*pos > 0) desc[(*pos)++] = ',';
+    unsigned char c0 = (unsigned char)(id & 0xffU);
+    unsigned char c1 = (unsigned char)((id >> 8) & 0xffU);
+    unsigned char c2 = (unsigned char)((id >> 16) & 0xffU);
+    unsigned char c3 = (unsigned char)((id >> 24) & 0xffU);
+    if (c0 >= 0x20 && c0 <= 0x7e && c0 != ',' &&
+        c1 >= 0x20 && c1 <= 0x7e && c1 != ',' &&
+        c2 >= 0x20 && c2 <= 0x7e && c2 != ',' &&
+        c3 >= 0x20 && c3 <= 0x7e && c3 != ',') {
+        desc[(*pos)++] = (char)c0;
+        desc[(*pos)++] = (char)c1;
+        desc[(*pos)++] = (char)c2;
+        desc[(*pos)++] = (char)c3;
+        desc[*pos] = '\0';
+    } else {
+        int n = snprintf(desc + *pos, dsz - *pos, "0x%x", id);
+        if (n > 0) *pos += (size_t)n < (dsz - *pos) ? (size_t)n : (dsz - *pos - 1);
+    }
+}
+
+static int pick_port_format(Display *dpy, XvPortID port, uint32_t *out_fmt, char *desc, size_t dsz)
+{
+    if (desc && dsz > 0) desc[0] = '\0';
     int nfmt = 0;
     XvImageFormatValues *fmts = X.XvListImageFormats(dpy, port, &nfmt);
     if (!fmts || nfmt <= 0) return -1;
+    size_t dpos = 0;
+    for (int i = 0; i < nfmt; i++)
+        append_fourcc_desc(desc, dsz, &dpos, (uint32_t)fmts[i].id);
     static const uint32_t pref[3] = { FOURCC_I420, FOURCC_YV12, FOURCC_NV12 };
     int best = -1;
     for (int pi = 0; pi < 3 && best < 0; pi++) {
@@ -655,14 +687,26 @@ static int xv_open_display(xv_ctx_t *xv)
 
     xv->ncand = 0;
     for (unsigned int a = 0; a < nadapt; a++) {
+        const char *aname = (ai[a].name && ai[a].name[0]) ? ai[a].name : "?";
+        unsigned long p0 = (unsigned long)ai[a].base_id;
+        unsigned long np = ai[a].num_ports;
+        lg("Xv adaptor #%u: name='%s' type=0x%x ports=%lu..%lu(%lu)",
+           a, aname, (unsigned int)(unsigned char)ai[a].type,
+           p0, np > 0 ? (p0 + np - 1) : p0, np);
         if ((ai[a].type & (XvInputMask | XvImageMask)) != (XvInputMask | XvImageMask)) continue;
-        for (unsigned long p = 0; p < ai[a].num_ports && xv->ncand < 32; p++) {
-            XvPortID pid = (XvPortID)(ai[a].base_id + p);
+        for (unsigned long p = 0; p < np && xv->ncand < 32; p++) {
+            XvPortID pid = (XvPortID)(p0 + p);
             uint32_t fid = 0;
-            if (pick_port_format(xv->dpy, pid, &fid) == 0) {
-                xv->cands[xv->ncand].port = pid;
-                xv->cands[xv->ncand].fmt = fid;
-                xv->ncand++;
+            char fdesc[48];
+            if (pick_port_format(xv->dpy, pid, &fid, fdesc, sizeof fdesc) == 0) {
+                int idx = xv->ncand++;
+                xv->cands[idx].port = pid;
+                xv->cands[idx].fmt = fid;
+                snprintf(xv->cands[idx].adapt_name, sizeof xv->cands[idx].adapt_name, "%s", aname);
+                snprintf(xv->cands[idx].fmts_desc, sizeof xv->cands[idx].fmts_desc, "%s", fdesc);
+                lg("Xv candidate #%d: port=%lu adaptor='%s' best_fmt=%s fmts=[%s]",
+                   idx, (unsigned long)pid, xv->cands[idx].adapt_name,
+                   fmt_name(fid), xv->cands[idx].fmts_desc);
             }
         }
     }
@@ -672,20 +716,60 @@ static int xv_open_display(xv_ctx_t *xv)
         xv_close(xv);
         return 21;
     }
-    lg("X11/Xv ready: %d compatible port candidate(s), grab deferred until frame+no-camera", xv->ncand);
+    if (xv->pref_port > 0) {
+        lg("X11/Xv ready: %d compatible port candidate(s), pref_port=%lu, grab deferred until frame+no-camera",
+           xv->ncand, (unsigned long)xv->pref_port);
+    } else {
+        lg("X11/Xv ready: %d compatible port candidate(s), grab deferred until frame+no-camera", xv->ncand);
+    }
     return 0;
 }
 
 static int xv_grab_port(xv_ctx_t *xv)
 {
     if (xv->port_grabbed) return 0;
-    for (int attempt = 0; attempt < 10 && !g_quit; attempt++) {
+    int pref_idx = -1;
+    if (xv->pref_port > 0) {
         for (int i = 0; i < xv->ncand; i++) {
+            if (xv->cands[i].port == xv->pref_port) {
+                pref_idx = i;
+                break;
+            }
+        }
+        if (pref_idx < 0) {
+            lg("WARN: preferred Xv port=%lu not among compatible candidates; using auto-select",
+               (unsigned long)xv->pref_port);
+            xv->pref_port = 0;
+        }
+    }
+    for (int attempt = 0; attempt < 10 && !g_quit; attempt++) {
+        if (pref_idx >= 0) {
+            g_xerr = 0;
+            if (X.XvGrabPort(xv->dpy, xv->cands[pref_idx].port, CurrentTime) == Success && !g_xerr) {
+                xv->port = xv->cands[pref_idx].port;
+                xv->fmt_id = xv->cands[pref_idx].fmt;
+                snprintf(xv->port_adapt_name, sizeof xv->port_adapt_name, "%s", xv->cands[pref_idx].adapt_name);
+                xv->port_grabbed = 1;
+                break;
+            }
+            /* Give preferred port 500ms exclusive retry before allowing safe fallback to another candidate */
+            if (attempt < 5) {
+                usleep(100000);
+                continue;
+            }
+        }
+        for (int i = 0; i < xv->ncand; i++) {
+            if (i == pref_idx) continue;
             g_xerr = 0;
             if (X.XvGrabPort(xv->dpy, xv->cands[i].port, CurrentTime) == Success && !g_xerr) {
                 xv->port = xv->cands[i].port;
                 xv->fmt_id = xv->cands[i].fmt;
+                snprintf(xv->port_adapt_name, sizeof xv->port_adapt_name, "%s", xv->cands[i].adapt_name);
                 xv->port_grabbed = 1;
+                if (pref_idx >= 0) {
+                    lg("WARN: preferred Xv port=%lu busy -> fell back to port=%lu adaptor='%s'",
+                       (unsigned long)xv->pref_port, (unsigned long)xv->port, xv->port_adapt_name);
+                }
                 break;
             }
         }
@@ -697,10 +781,11 @@ static int xv_grab_port(xv_ctx_t *xv)
         return -1;
     }
     configure_colorkey(xv);
-    if (!xv->logged_xv_ready) {
+    if (!xv->logged_xv_ready || xv->port != xv->last_logged_port) {
         xv->logged_xv_ready = 1;
-        lg("Xv grabbed: port=%lu fmt=%s autopaint_ck=%d manual_ck=%d(0x%lx)",
-           (unsigned long)xv->port, fmt_name(xv->fmt_id),
+        xv->last_logged_port = xv->port;
+        lg("Xv grabbed: port=%lu adaptor='%s' fmt=%s autopaint_ck=%d manual_ck=%d(0x%lx)",
+           (unsigned long)xv->port, xv->port_adapt_name, fmt_name(xv->fmt_id),
            xv->has_autopaint_ck, xv->has_manual_ck, xv->ck_val);
     }
     return 0;
@@ -1238,9 +1323,17 @@ int main(int argc, char **argv)
     const char *bench_file = NULL;
     int bench_mode = 0;
     int fps_cap = 0;
+    long pref_port = 0;
+    const char *env_port = getenv("DH_XV_PORT");
+    if (env_port && env_port[0]) {
+        char *ep = NULL;
+        long v = strtol(env_port, &ep, 10);
+        if (ep != env_port && (*ep == '\0' || *ep == ' ') && v > 0 && v <= 65535)
+            pref_port = v;
+    }
     int o;
 
-    while ((o = getopt(argc, argv, "w:h:kt:T:l:n:f:b:B")) != -1) {
+    while ((o = getopt(argc, argv, "w:h:kt:T:l:n:f:p:b:B")) != -1) {
         switch (o) {
         case 'w': win_w = atoi(optarg); break;
         case 'h': win_h = atoi(optarg); break;
@@ -1257,11 +1350,17 @@ int main(int argc, char **argv)
             break;
         case 'n': win_name = optarg; break;
         case 'f': fps_cap = atoi(optarg); break;
+        case 'p': {
+            char *ep = NULL;
+            long v = strtol(optarg, &ep, 10);
+            pref_port = (ep != optarg && *ep == '\0' && v > 0 && v <= 65535) ? v : 0;
+            break;
+        }
         case 'b': bench_mode = 1; bench_file = optarg; break;
         case 'B': bench_mode = 1; bench_file = "-"; break;
         default:
             fprintf(stderr, "usage: dh-h264dec [-w W -h H] [-k] [-t N -T slice|frame] [-l default|nonref|all] [-n name]\n"
-                            "                  [-f max_fps (0=adaptive, 5..30)] [-b file|-B]\n");
+                            "                  [-f max_fps (0=adaptive, 5..30)] [-p xv_port (0=auto)] [-b file|-B]\n");
             return 2;
         }
     }
@@ -1297,6 +1396,7 @@ int main(int argc, char **argv)
     xv.init_h = win_h;
     xv.keep_aspect = keep_aspect;
     xv.win_name = win_name;
+    xv.pref_port = (XvPortID)pref_port;
     xv.last_presented = -1;
     for (int i = 0; i < NUM_SHM_BUFS; i++) xv.buf[i].shminfo.shmid = -1;
     xv.bg_dirty = 1;

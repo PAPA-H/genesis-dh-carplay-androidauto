@@ -222,7 +222,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/video-mode.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /rw_data/imirror/video-mode.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -246,8 +246,10 @@ dump_oplog() {
       fi
       RTMP=/tmp/op-latest.tmp
       DMESG_ALL=/tmp/aa-dmesg.tmp
-      rm -f "$RTMP" "$DMESG_ALL" /tmp/aa-audio-hw-op.tmp /tmp/aa-oplog.sig.tmp
+      DMESG_CLEAN=/tmp/aa-dmesg-clean.tmp
+      rm -f "$RTMP" "$DMESG_ALL" "$DMESG_CLEAN" /tmp/aa-audio-hw-op.tmp /tmp/aa-oplog.sig.tmp
       dmesg 2>/dev/null > "$DMESG_ALL"
+      grep -v "Overlay2 Check failed" "$DMESG_ALL" > "$DMESG_CLEAN" 2>/dev/null || cp -f "$DMESG_ALL" "$DMESG_CLEAN" 2>/dev/null || true
       {
         echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d" " -f1 /proc/uptime 2>/dev/null) ==="
         echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION /rw_data/imirror/VERSION 2>/dev/null
@@ -262,8 +264,9 @@ dump_oplog() {
         (ps -eo pid,ppid,pcpu,pmem,rss,args 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E "PID|aahu|dh-h264dec|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|gst-launch|start-aa|start-cp|start-im|AppNavi|AppMedia|AppVR|Overlay2|Xorg" | grep -v grep
         echo "--- usb ---"
         for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
-        echo "--- video mode log (tail 40) ---"
-        tail -n 40 /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log /rw_data/dhcp/video-mode.log 2>/dev/null || true
+        echo "--- video mode log (Xv candidates + tail 40) ---"
+        grep -hE "Xv adaptor|Xv candidate|Xv grabbed|preferred Xv" /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null | tail -n 24 || true
+        tail -n 40 /rw_data/aahu/video-mode.log /tmp/aa-video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null || true
         echo "--- audio now (live) ---"
         echo "pcm0p: $(head -n 2 /proc/asound/card0/pcm0p/sub0/status 2>/dev/null | tr "\n" " ")"
         amixer -c 0 cget numid=3 2>/dev/null | tr "\n" " "; echo
@@ -300,12 +303,13 @@ dump_oplog() {
           echo "--- aa-voice-err (filtered) ---"
           tail -n 40 /tmp/aa-voice-err.log 2>/dev/null
         fi
-        echo "--- dmesg (storage/mmc/FAT/IO tail 30) ---"
-        grep -iE "mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly" "$DMESG_ALL" 2>/dev/null | tail -n 30
-        echo "--- dmesg (usb/audio/gfx/err tail 40) ---"
-        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|overlay|oom|killed|segfault|05ac|18d1|04e8|idVendor=1314|1314:" "$DMESG_ALL" 2>/dev/null | tail -n 40
-        echo "--- dmesg (raw tail 25) ---"
-        tail -n 25 "$DMESG_ALL" 2>/dev/null
+        echo "--- dmesg (Overlay2 summary + storage/mmc/FAT/IO tail 30) ---"
+        awk "/Overlay2 Check failed/{n++; if(n==1) f=\$0; l=\$0} END{if(n>0) printf \"Overlay2 Check failed suppressed: count=%d first=%s last=%s\n\", n, f, l; else print \"Overlay2 Check failed suppressed: count=0\"}" "$DMESG_ALL" 2>/dev/null
+        grep -iE "mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly" "$DMESG_CLEAN" 2>/dev/null | tail -n 30
+        echo "--- dmesg (usb/audio/gfx/err tail 40, Overlay2 spam filtered) ---"
+        grep -iE "usb|ehci|ohci|uhci|usbfs|reset|disconnect|over-current|alsa|hda|cirrus|emgd|vaapi|overlay|oom|killed|segfault|05ac|18d1|04e8|idVendor=1314|1314:" "$DMESG_CLEAN" 2>/dev/null | tail -n 40
+        echo "--- dmesg (raw tail 25, Overlay2 spam filtered) ---"
+        tail -n 25 "$DMESG_CLEAN" 2>/dev/null
         echo "--- key findings (pcm owner / dropped prompts / CP route data) ---"
         grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
         for lf in /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log; do
@@ -322,7 +326,7 @@ dump_oplog() {
       if [ "$SD_WRITABLE" = 1 ] && [ -f /rw_data/aahu/op-latest.log ]; then
         cp -f /rw_data/aahu/op-latest.log /navi/DH_LOGS/op-latest.tmp 2>/dev/null && mv -f /navi/DH_LOGS/op-latest.tmp /navi/DH_LOGS/op-latest.log 2>/dev/null && printf "%s" "$SIG" > /tmp/aa-oplog-sd.sig 2>/dev/null && sync 2>/dev/null
       fi
-      rm -f "$RTMP" "$DMESG_ALL" 2>/dev/null
+      rm -f "$RTMP" "$DMESG_ALL" "$DMESG_CLEAN" 2>/dev/null
     ' </dev/null >/dev/null 2>&1
   ) &
   OPLOG_PID=$!

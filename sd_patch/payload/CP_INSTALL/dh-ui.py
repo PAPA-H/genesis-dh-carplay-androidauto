@@ -1110,9 +1110,18 @@ def dump_dmesg_usb(tag):
         if not isinstance(out, str):
             out = out.decode('ascii', 'ignore')
         lines = out.splitlines()
+        ovl_n = 0
+        clean = []
+        for ln in lines:
+            if 'Overlay2 Check failed' in ln:
+                ovl_n += 1
+            else:
+                clean.append(ln)
         # Match the message only: a time stamp like [ 1008.513148] must never pass for the 1314 dongle
-        hit = [ln for ln in lines if any(k in _DMESG_STAMP.sub('', ln).lower() for k in _DMESG_USB_KEYS)]
-        tail = hit[-12:] if hit else lines[-8:]
+        hit = [ln for ln in clean if any(k in _DMESG_STAMP.sub('', ln).lower() for k in _DMESG_USB_KEYS)]
+        tail = hit[-12:] if hit else clean[-8:]
+        if ovl_n:
+            log('dmesg(%s): (Overlay2 Check failed suppressed=%d)' % (tag, ovl_n))
         for ln in tail:
             log('dmesg(%s): %s' % (tag, ln))
     except Exception:

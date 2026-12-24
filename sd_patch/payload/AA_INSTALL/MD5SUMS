@@ -6,10 +6,10 @@ ca968efcfde24262eb224b2ab6abe43b  aa-mix.py
 7a34388e6b29cbd6816a54b5d24b4719  aa-voice.sh
 25cea6ade011c4f8b7ea1f1593cb5aed  aahu
 6616646ab2929eba92695b2f164d15ac  aahu.conf.example
-8666a6e97b6e7f20e0b605b00af34b2e  dh-h264dec
-7afd194b4c983e02591fea42c23fdc0b  dh-ui.py
+172838afba224971ec850a8fb8696e63  dh-h264dec
+5ef69f17eb7766dfd94ab95b0837ef5a  dh-ui.py
 8b089ec4564da8120bc9c646359e7fb7  install.sh
-cedde33dca90ca076af45965518762c1  run-aahu.sh
-63a66425e01bfebadbe63e76e95a3b45  start-aa.sh
+dad3f734aa6ae43b551d87dacf72e97a  run-aahu.sh
+f2924e8947d70f3e7a601b5bc3fb8da2  start-aa.sh
 258ec9e03ccacb5622a8d442479e1abc  uninstall.sh
 d41d8cd98f00b204e9800998ecf8427e  use-usb

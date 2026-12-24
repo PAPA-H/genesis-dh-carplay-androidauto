@@ -188,6 +188,11 @@ if [ -n "$LOGSD" ]; then
   if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
     mv -f "$DLOG" "$DLOG.old" 2>/dev/null
   fi
+  AU_DMESG="/tmp/.au-dmesg.$$"
+  AU_DMESG_CLEAN="/tmp/.au-dmesg-clean.$$"
+  rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
+  dmesg 2>/dev/null > "$AU_DMESG"
+  grep -v "Overlay2 Check failed" "$AU_DMESG" > "$AU_DMESG_CLEAN" 2>/dev/null || cp -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null || true
   {
     echo "=== snapshot $(date 2>/dev/null) ==="
     echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
@@ -196,8 +201,11 @@ if [ -n "$LOGSD" ]; then
     echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
     echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/imirror ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null
     echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
-    echo "--- dmesg (usb/vaapi/err tail 80) ---"; dmesg 2>/dev/null | grep -iE 'usb|ehci|ohci|uhci|over-current|reset|disconnect|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' | tail -n 80
-    echo "--- dmesg (raw tail 60) ---"; dmesg 2>/dev/null | tail -n 60
+    echo "--- dmesg (Overlay2 summary + storage/mmc/FAT/IO tail 30) ---"
+    awk '/Overlay2 Check failed/{n++; if(n==1) f=$0; l=$0} END{if(n>0) printf "Overlay2 Check failed suppressed: count=%d first=%s last=%s\n", n, f, l; else print "Overlay2 Check failed suppressed: count=0"}' "$AU_DMESG" 2>/dev/null
+    grep -iE 'mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 30
+    echo "--- dmesg (usb/vaapi/err tail 80, Overlay2 spam filtered) ---"; grep -iE 'usb|ehci|ohci|uhci|usbfs|over-current|reset|disconnect|alsa|hda|cirrus|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 80
+    echo "--- dmesg (raw tail 60, Overlay2 spam filtered) ---"; tail -n 60 "$AU_DMESG_CLEAN" 2>/dev/null
     for tf in /rw_data/aahu/video-mode.log /rw_data/imirror/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /tmp/aa-active-dec /tmp/aa-nativedec-failed /tmp/im-nativedec-failed /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt /rw_data/dhcp/video-mode.log /tmp/cp-active-dec /tmp/cp-nativedec-failed /tmp/cp-mic-err.log; do
       [ -f "$tf" ] || continue
       echo "--- $tf ---"
@@ -211,7 +219,8 @@ if [ -n "$LOGSD" ]; then
       echo "--- /rw_data/dhcp/mic-diag.log (tail 120) ---"
       tail -n 120 /rw_data/dhcp/mic-diag.log 2>/dev/null
     fi
-    echo "--- key findings (pcm owner / dropped prompts / CP route data) ---"
+    echo "--- key findings (Xv candidates / pcm owner / dropped prompts / CP route data) ---"
+    grep -hE "Xv adaptor|Xv candidate|Xv grabbed|preferred Xv" /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null | tail -n 24
     grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
     for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
       [ -f "$lf" ] || continue
@@ -219,6 +228,7 @@ if [ -n "$LOGSD" ]; then
       tail -n 160 "$lf" 2>/dev/null
     done
   } >> "$DLOG" 2>/dev/null
+  rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
 fi
 
 # Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
