@@ -222,7 +222,7 @@ dump_oplog() {
   fi
   (
     nice -n 19 sh -c '
-      SIG=$(wc -c /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
+      SIG=$(wc -c /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/video-mode.log /rw_data/dhcp/mic-diag.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log /tmp/im-status.txt 2>/dev/null | tr "\n" " ")
       LAST=$(cat /tmp/aa-oplog.sig 2>/dev/null || true)
       LAST_SD=$(cat /tmp/aa-oplog-sd.sig 2>/dev/null || true)
       # SAFETY: NEVER force-remount /navi RW while driving (protects OEM map SD from ignition-off FAT corruption!).
@@ -307,13 +307,13 @@ dump_oplog() {
         echo "--- dmesg (raw tail 25) ---"
         tail -n 25 "$DMESG_ALL" 2>/dev/null
         echo "--- key findings (pcm owner / dropped prompts / CP route data) ---"
-        grep -hE "pcm owner|prompt dropped|navi.200.|HUD experiment" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
+        grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
         for lf in /rw_data/aahu/bus-diag.log /rw_data/dhcp/bus-diag.log; do
           [ -f "$lf" ] || continue
           echo "--- $lf (tail 400) ---"
           tail -n 400 "$lf" 2>/dev/null
         done
-        for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
+        for lf in /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
           [ -f "$lf" ] || continue
           echo "--- $lf (tail 150) ---"
           tail -n 150 "$lf" 2>/dev/null

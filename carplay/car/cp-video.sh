@@ -38,8 +38,11 @@ if [ -x "$N" ] \
    && [ ! -e /rw_data/dhcp/disable-nativedec ] \
    && [ ! -e /navi/CP_INSTALL/disable-nativedec ]; then
   set_active_dec native
-  echo "$(date 2>/dev/null) running native CarPlay: dh-h264dec -w 1280 -h 720 -t 1 -l nonref (nice=0)" >> "$VLOG" 2>/dev/null
-  nice -n 0 "$N" -w 1280 -h 720 -t 1 -l nonref 2>>"$VLOG"
+  # Default: 1-thread low-latency decode (-t 1 -l default; CarPlay stream is nonref=0 and -T frame adds +1 frame lag).
+  # Override via DHCP_DEC_OPTS in dhcp.conf if testing experimental options.
+  DEC_ARGS="${DHCP_DEC_OPTS:--t 1 -l default}"
+  echo "$(date 2>/dev/null) running native CarPlay: dh-h264dec -w 1280 -h 720 $DEC_ARGS (nice=0)" >> "$VLOG" 2>/dev/null
+  nice -n 0 "$N" -w 1280 -h 720 $DEC_ARGS 2>>"$VLOG"
   RC=$?
   case "$RC" in
     0|130|143)

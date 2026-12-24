@@ -32,6 +32,29 @@ rotate_live() {
       cp -f "$_rl" "$_rl.old" 2>/dev/null && cp /dev/null "$_rl" 2>/dev/null
     fi
   done
+  if [ -f "$D/hud.log" ] && [ "$(wc -c < "$D/hud.log" 2>/dev/null)" -gt 262144 ]; then
+    if cp -f "$D/hud.log" "$D/hud.log.old" 2>/dev/null; then
+      cp /dev/null "$D/hud.log" 2>/dev/null
+      chown 500:500 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
+      chmod 666 "$D/hud.log" "$D/hud.log.old" 2>/dev/null || true
+    fi
+  fi
+}
+check_navi_paused() {
+  [ -s /tmp/dh-navi-paused ] || return 0
+  read np up < /tmp/dh-navi-paused 2>/dev/null || return 0
+  case "$np" in ''|*[!0-9]*) rm -f /tmp/dh-navi-paused; return 0 ;; esac
+  case "$up" in ''|*[!0-9]*) rm -f /tmp/dh-navi-paused; return 0 ;; esac
+  if ! kill -0 "$up" 2>/dev/null; then
+    kill -CONT "$np" 2>/dev/null
+    rm -f /tmp/dh-navi-paused
+  fi
+}
+resume_recorded_navi() {
+  [ -s /tmp/dh-navi-paused ] || return 0
+  read np up < /tmp/dh-navi-paused 2>/dev/null || true
+  case "${np:-}" in ''|*[!0-9]*) ;; *) kill -CONT "$np" 2>/dev/null ;; esac
+  rm -f /tmp/dh-navi-paused
 }
 has_carlinkit() {
   for f in /sys/bus/usb/devices/*/idVendor; do
@@ -112,6 +135,7 @@ kill_tree() {
 }
 cleanup() {
   [ -n "$CPID" ] && kill_tree "$CPID"
+  resume_recorded_navi
   rm -f "$PIDF"
 }
 trap 'exit 0' INT TERM
@@ -175,6 +199,7 @@ while ! off; do
   miss=0
   rtick=0
   while kill -0 "$CPID" 2>/dev/null; do
+    check_navi_paused
     rtick=$((rtick + 1))
     if [ $rtick -ge 90 ]; then rtick=0; rotate_live; fi
     if off; then
@@ -197,6 +222,7 @@ while ! off; do
     sleep 2
   done
   wait "$CPID" 2>/dev/null
+  check_navi_paused
   CPID=""
   t1=$(mono_sec)
   if [ $stopped_by_us -eq 0 ] && [ $((t1 - t0)) -lt 30 ]; then

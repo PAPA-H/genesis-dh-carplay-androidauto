@@ -212,8 +212,8 @@ if [ -n "$LOGSD" ]; then
       tail -n 120 /rw_data/dhcp/mic-diag.log 2>/dev/null
     fi
     echo "--- key findings (pcm owner / dropped prompts / CP route data) ---"
-    grep -hE "pcm owner|prompt dropped|navi.200.|HUD experiment" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
-    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
+    grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
+    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
       [ -f "$lf" ] || continue
       echo "--- $lf (tail 160) ---"
       tail -n 160 "$lf" 2>/dev/null
@@ -274,6 +274,12 @@ install_bundle IM_INSTALL || log "IM_INSTALL skipped or optional install error (
 if [ "$INSTALLED" -eq 0 ]; then
   log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
   FAIL=1
+fi
+
+# Optional one-time helper, only on the owner's own card (never part of a release): copy stock sound programs to the SD
+if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done" ]; then
+  log "collecting stock microphone programs (up to about 1 minute)"
+  sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
 fi
 
 # Close SD logging & restore original RO mount BEFORE launching background supervisors
@@ -423,10 +429,10 @@ if [ "$FAIL" = 0 ]; then
   log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
   rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null
   touch /rw_data/home/meego/upgrade_pass 2>/dev/null || true
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-23 oem-v7.9")
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "2026-12-24 oem-v7.10")
   log "done"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.9 Diag + FastFPS + CarPlay120DPI + iMirror1.5)"
+  show_banner 1 "DH CarPlay + AA + iMirror PATCH OK!" "Build: $VER (v7.10 NaviQuiet + FastFPS + CarPlay100DPI + iMirror1.5)"
   exit 0
 else
   log "one or more bundles FAILED"

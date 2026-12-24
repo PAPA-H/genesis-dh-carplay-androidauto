@@ -126,7 +126,7 @@ enum {                                  /* MessageType */
 enum {                                  /* CommandMapping (subset we use) */
     C_STARTREC=1, C_STOPREC=2, C_HOSTUI=3, C_SIRI=5, C_MIC=7, C_FRAME=12, C_BOXMIC=15,
     C_NIGHT_ON=16, C_NIGHT_OFF=17, C_AUDIO_ON=22, C_AUDIO_OFF=23, C_WIFI24=24,
-    C_WIFI5=25, C_LEFT=100, C_RIGHT=101, C_SELDOWN=104, C_SELUP=105, C_BACK=106,
+    C_WIFI5=25, C_PHONEMIC=21, C_LEFT=100, C_RIGHT=101, C_SELDOWN=104, C_SELUP=105, C_BACK=106,
     C_UP=113, C_DOWN=114, C_HOME=200, C_PLAY=201, C_PAUSE=202, C_PLAYPAUSE=203,
     C_NEXT=204, C_PREV=205, C_ACCEPT=300, C_REJECT=301, C_VFOCUS_TAKE=500,
     C_VFOCUS_GIVE=501, C_WIFI_EN=1000, C_WIFI_CONNECT=1002
@@ -155,7 +155,7 @@ static void audio_fmt(uint32_t dt, int *rate, int *ch)
 /* ---------- config ---------- */
 static int cfg_w = 1280, cfg_h = 720, cfg_fps = 20, cfg_dpi = 120;
 static int cfg_night = 0, cfg_hand = 0;            /* hand: 0 LHD, 1 RHD */
-static int cfg_wifi5 = 1, cfg_boxmic = 0;
+static int cfg_wifi5 = 1, cfg_boxmic = 0;           /* boxmic: 0 car, 1 dongle, 2 the phone's own mic */
 static int bt_audio;                                /* -B : audio stays on the car Bluetooth (AudioTransferOn) */
 static const char *video_cmd, *audio_cmd, *mic_cmd, *mix_cmd, *touch_dev, *touch_fifo;
 static int touch_grab;                              /* -g : EVIOCGRAB the touch device */
@@ -426,14 +426,14 @@ static int send_box_settings(void)
 {
     struct timeval tv; gettimeofday(&tv, NULL);
     long long ms = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    /* Opt-in HUD experiment (dhcp.conf DHCP_DASHINFO=5, default off): ask the dongle for route guidance JSON
+    /* HUD (dhcp.conf DHCP_DASHINFO, run-dhcp.sh sends 7 by default): ask the dongle for route guidance JSON
      * (bit 2). The dongle STORES this value, so 1 (media only) has to be sent once to undo it. */
     char dash[32] = "";
     const char *de = getenv("DHCP_DASHINFO");
     int dv = de ? atoi(de) : 0;
     if (dv >= 1 && dv <= 7) {
         snprintf(dash, sizeof dash, ",\"DashboardInfo\":%d", dv);
-        lg("HUD experiment: requesting DashboardInfo=%d", dv);
+        lg("HUD: requesting DashboardInfo=%d", dv);
     }
     char j[256];
     int n = snprintf(j, sizeof j,
@@ -1448,11 +1448,10 @@ static void awr_note_stop(int bit)
 
 /* Who holds the single-open playback device right now? Read-only /proc scan on its own detached thread (the audio
  * thread never waits for it), at most once per 5 s. Called when a sink could not play and when a prompt is dropped. */
-static void *pcm_owner_scan(void *arg)
+static void pcm_owner_text(char *out, size_t cap)
 {
-    const char *why = arg;
-    char out[256] = "";
     size_t on = 0;
+    out[0] = 0;
     DIR *pd = opendir("/proc");
     struct dirent *pe;
     while (pd && (pe = readdir(pd)) != NULL) {
@@ -1476,14 +1475,20 @@ static void *pcm_owner_scan(void *arg)
                 if (fgets(comm, sizeof comm, cf)) comm[strcspn(comm, "\n")] = 0;
                 fclose(cf);
             }
-            if (on < sizeof out - 64)
-                on += (size_t)snprintf(out + on, sizeof out - on, " %s(%.16s)", comm, pe->d_name);
+            if (on + 64 < cap)
+                on += (size_t)snprintf(out + on, cap - on, " %s(%.16s)", comm, pe->d_name);
             break;
         }
         closedir(fd);
     }
     if (pd) closedir(pd);
-    lg("pcm owner (%s): pcmC0D0p held by%s", why, on ? out : " nobody");
+}
+static void *pcm_owner_scan(void *arg)
+{
+    const char *why = arg;
+    char out[256];
+    pcm_owner_text(out, sizeof out);
+    lg("pcm owner (%s): pcmC0D0p held by%s", why, out[0] ? out : " nobody");
     return NULL;
 }
 static void log_pcm_owner(const char *why)      /* why: string literal */
@@ -1496,9 +1501,32 @@ static void log_pcm_owner(const char *why)      /* why: string literal */
     if (pthread_create(&t, NULL, pcm_owner_scan, (void *)why) == 0) pthread_detach(t);
 }
 
+/* Stock navi guidance must not talk over CarPlay.  plughw:0,0 can be opened by one program only, so while the CarPlay
+ * picture is in front the sink stays open (without the speaker mix) and AppNavi cannot start a prompt.  AppNavi itself
+ * keeps running: nothing is frozen, screen changes and the reverse camera are not involved.  Off: DHCP_NAVI_MUTE=0. */
+static int guard_cfg = 1;
+static int guard_blocked;               /* a stock player (not AppNavi) owns the device: leave it alone until the next show */
+static void awr_wake(void)
+{
+    if (!awr_started) return;
+    pthread_mutex_lock(&awr_lock);
+    pthread_cond_signal(&awr_cond);
+    pthread_mutex_unlock(&awr_lock);
+}
+static int guard_wanted(void)
+{
+    if (!shown) { guard_blocked = 0; return 0; }
+    return guard_cfg && host_app && phone_live && !bt_audio && test_rfd < 0 && !guard_blocked && cp_vol_get() > 0;
+}
+
 static void *awr_thread(void *arg)
 {
     (void)arg;
+    uint64_t guard_next_ms = 0, guard_scan_ms = 0, mix_retry_ms = 0;
+    int awr_last_rate = 0, awr_last_ch = 0;
+    unsigned guard_fails = 0;
+    int guard_held = 0;                 /* the guard kept the sink open; let go at once when the picture leaves */
+    int guard_unproven = 0;             /* sink was opened by the guard and has not survived 1 s yet */
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10);
     uint64_t playout_until_ms = 0;          /* estimated wall time when buffered pipe+ALSA audio finishes */
     uint64_t sink_open_ms = 0;
@@ -1507,9 +1535,9 @@ static void *awr_thread(void *arg)
     for (;;) {
         pthread_mutex_lock(&awr_lock);
         while (awr_cnt == 0 && !awr_close_req && !awr_quit) {
-            if ((audio_fd >= 0 || mix_is_active()) && test_rfd < 0) {
+            if ((audio_fd >= 0 || mix_is_active() || (guard_cfg && host_app)) && test_rfd < 0) {
                 struct timespec ts;
-                cond_deadline(&ts, awr_mono, 100);
+                cond_deadline(&ts, awr_mono, audio_fd >= 0 || mix_is_active() ? 100 : 250);
                 if (pthread_cond_timedwait(&awr_cond, &awr_lock, &ts) == ETIMEDOUT) break;
             } else {
                 pthread_cond_wait(&awr_cond, &awr_lock);
@@ -1518,6 +1546,7 @@ static void *awr_thread(void *arg)
         if (awr_close_req) {
             awr_close_req = 0;
             awr_stream_mask = 0;
+            guard_unproven = 0; guard_held = 0;
             pthread_mutex_unlock(&awr_lock);
             audio_sink_close_wait(sink_grace_ms());
             mix_set(0);
@@ -1529,7 +1558,8 @@ static void *awr_thread(void *arg)
         if (awr_cnt == 0) {
             if (awr_quit) { pthread_mutex_unlock(&awr_lock); break; }
             int release_wait = -1;
-            int sink_dead = 0;
+            int sink_dead = 0, guard = guard_wanted(), guard_open = 0;
+            if (!guard && !guard_blocked) { guard_scan_ms = 0; guard_fails = 0; }
             if (audio_fd >= 0 && test_rfd < 0) {
                 struct pollfd pfd = { audio_fd, POLLOUT, 0 };
                 int pr = poll(&pfd, 1, 0);
@@ -1538,7 +1568,22 @@ static void *awr_thread(void *arg)
                 } else {
                     uint64_t now = mono_ms();
                     uint64_t drained_ms = (playout_until_ms > 0) ? (playout_until_ms + 350ULL) : 0;
-                    if (now >= drained_ms && now >= awr_last_pcm_ms && now - awr_last_pcm_ms >= AWR_IDLE_MS) {
+                    if (!guard && guard_held && now >= drained_ms && !mix_is_active()) {
+                        release_wait = 0;       /* nothing audible is left: stock sounds get the device back now */
+                        awr_stop_ms = 0; guard_held = 0;
+                    } else if (guard) {        /* keep the device, but give the speaker mix back as soon as CarPlay is quiet */
+                        guard_held = 1;
+                        if (guard_unproven && now - sink_open_ms >= 1000ULL) {
+                            guard_unproven = 0; guard_fails = 0;
+                            lg("stock navi voice blocked (audio device held while CarPlay is shown)");
+                        }
+                        int stopped = awr_stop_ms != 0 && awr_stream_mask == 0 && now >= awr_stop_ms && now - awr_stop_ms >= AWR_STOP_GRACE_MS;
+                        if (now >= drained_ms && mix_is_active() &&
+                            (stopped || (now >= awr_last_pcm_ms && now - awr_last_pcm_ms >= AWR_IDLE_MS))) {
+                            release_wait = -2;
+                            awr_stop_ms = 0;
+                        }
+                    } else if (now >= drained_ms && now >= awr_last_pcm_ms && now - awr_last_pcm_ms >= AWR_IDLE_MS) {
                         release_wait = 200;
                         awr_stream_mask = 0;
                         lg("audio idle >= 2.0s -> releasing audio sink");
@@ -1552,9 +1597,29 @@ static void *awr_thread(void *arg)
             } else if (audio_fd < 0 && test_rfd < 0 && mix_is_active()) {
                 /* replacement sink failed to open: never leave Micom 0x70 mix stuck ON! */
                 release_wait = 0;
+            } else if (guard && audio_fd < 0) {
+                uint64_t now = mono_ms();
+                guard_open = now >= guard_next_ms && now >= backoff_until_ms;
             }
             pthread_mutex_unlock(&awr_lock);
-            if (sink_dead) {
+            if (guard_open) {
+                static int last_rate = 44100, last_ch = 2;
+                if (awr_last_rate) { last_rate = awr_last_rate; last_ch = awr_last_ch; }
+                guard_next_ms = mono_ms() + 500ULL;
+                if (audio_sink_ensure(last_rate, last_ch) > 0) { sink_open_ms = mono_ms(); guard_unproven = 1; guard_held = 1; }
+            } else if (sink_dead && guard_unproven) {   /* somebody else owns the device right now */
+                char own[256];
+                audio_sink_close_wait(0);
+                mix_set(0);
+                playout_until_ms = 0; guard_unproven = 0; guard_held = 0;
+                own[0] = 0;             /* the /proc scan is not free on this CPU: at once on a new show, then once per second */
+                if (guard_scan_ms == 0 || mono_ms() - guard_scan_ms >= 1000ULL) { pcm_owner_text(own, sizeof own); guard_scan_ms = mono_ms(); }
+                if (own[0] && !strstr(own, "AppNavi(") && !strstr(own, "aplay(")) {
+                    guard_blocked = 1;
+                    lg("audio device belongs to%s: stock navi voice is not blocked this time", own);
+                } else if (guard_fails++ == 0) lg("audio device busy (%s ), retrying", own);
+                guard_next_ms = mono_ms() + (guard_fails > 20 ? 2000ULL : 300ULL);
+            } else if (sink_dead) {
                 uint64_t now = mono_ms();
                 lg("audio sink closed while idle (EBUSY?), backing off %ums", backoff_ms);
                 log_pcm_owner("sink closed");
@@ -1563,10 +1628,13 @@ static void *awr_thread(void *arg)
                 playout_until_ms = 0;
                 if (sink_open_ms && now - sink_open_ms < 1000ULL) {
                     backoff_until_ms = now + backoff_ms;
-                    if (backoff_ms < 4000) backoff_ms *= 2;
+                    if (backoff_ms < 1000) backoff_ms *= 2;
                 } else {
                     backoff_ms = 500;
                 }
+            } else if (release_wait == -2) {
+                mix_set(0);
+                playout_until_ms = 0;
             } else if (release_wait >= 0) {
                 audio_sink_close_wait(release_wait);
                 mix_set(0);
@@ -1614,16 +1682,19 @@ static void *awr_thread(void *arg)
             mix_set(0);
             if (test_rfd < 0) {
                 backoff_until_ms = now + backoff_ms;
-                if (backoff_ms < 4000) backoff_ms *= 2;
+                if (backoff_ms < 1000) backoff_ms *= 2;
             }
         } else {
             int lead_in = 0;
-            if (orc > 0) {
+            awr_last_rate = it.rate; awr_last_ch = it.ch;
+            /* second case: the guard kept the sink open with the mix off (a silent chunk does not turn it on) */
+            if (orc > 0 || (mix_cmd && test_rfd < 0 && !it.silent && !mix_is_active() && now >= mix_retry_ms)) {
                 int was_mix = mix_is_active();
-                sink_open_ms = now;
+                if (orc > 0) { sink_open_ms = now; guard_unproven = 0; }
                 playout_until_ms = now;
                 if (cp_vol_get() > 0) {
                     mix_set(1);
+                    mix_retry_ms = mix_is_active() ? 0 : now + 2000ULL;     /* only a failed switch-on is throttled */
                     if (test_rfd < 0 && !was_mix && mix_is_active()) lead_in = 1;
                 }
             }
@@ -1663,6 +1734,7 @@ static void *awr_thread(void *arg)
                     }
                     werr = write_fd_timeout(audio_fd, it.buf, it.len, 2000);
                     if (werr) {
+                        guard_unproven = 0;
                         if (test_rfd < 0) log_pcm_owner("sink write failed");
                         lg("audio sink %s; closing (backoff %ums)", werr == -2 ? "stalled >2s" : "broken", backoff_ms);
                         audio_sink_close_wait(0);
@@ -1671,7 +1743,7 @@ static void *awr_thread(void *arg)
                         if (test_rfd < 0) {
                             uint64_t nf = mono_ms();
                             backoff_until_ms = nf + backoff_ms;
-                            if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 4000) backoff_ms *= 2;
+                            if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 1000) backoff_ms *= 2;
                             else backoff_ms = 500;
                         }
                     } else {
@@ -1691,7 +1763,7 @@ static void *awr_thread(void *arg)
                     if (test_rfd < 0) {
                         uint64_t nf = mono_ms();
                         backoff_until_ms = nf + backoff_ms;
-                        if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 4000) backoff_ms *= 2;
+                        if (sink_open_ms && nf - sink_open_ms < 1000ULL && backoff_ms < 1000) backoff_ms *= 2;
                         else backoff_ms = 500;
                     }
                 }
@@ -1921,6 +1993,7 @@ static void cp_mic_stop_owner(int owner)
 
 static void cp_mic_start_owner(int owner)
 {
+    if (cfg_boxmic == 2) lg("phone mic selected, but the dongle asked this side for mic audio (not sent)");
     if (!mic_cmd || cfg_boxmic) return;
     if (bt_audio) {
         static int bt_mic_logged;
@@ -2072,6 +2145,7 @@ static void set_shown(int on)
         v_stats_reset = 1;
         if (touch_grab && touch_fd >= 0) ioctl(touch_fd, EVIOCGRAB, 0);
         vwr_flush_and_close_mode(1);
+        awr_wake();
     } else {
         int want_frame = 0;
         pthread_mutex_lock(&vwr_lock);
@@ -2086,6 +2160,7 @@ static void set_shown(int on)
         v_stats_reset = 1;
         if (touch_grab && touch_fd >= 0) ioctl(touch_fd, EVIOCGRAB, 1);
         ctrl_post(1, want_frame);
+        awr_wake();
     }
     lg("CarPlay screen %s", on ? "shown (501 focus + IDR requested)" : "hidden (decoder released)");
 }
@@ -2355,6 +2430,218 @@ static void handle_audio(const uint8_t *p, uint32_t n)
     awr_enqueue(p + 12, rest, rate, ch);
 }
 
+/* ---- -N: HUD.  CarPlay route data -> the SAME text lines Android Auto feeds to aa-hud.py (status / mturn /
+ * mdist / reset), so arrows, distance, CAN whitelist and stock-navi priority all stay in that one proven helper.
+ * The pipe is O_NONBLOCK: a slow helper can never stall the USB RX thread. ---- */
+static const char *hud_cmd;
+static int hud_fd = -1;
+static pid_t hud_pid = -1;
+static int hud_resync;                  /* a line was lost: send status + turn again with the next route message */
+
+static void hud_open(void)
+{
+    if (!hud_cmd || hud_fd >= 0) return;
+    static uint64_t last_try;
+    uint64_t now = mono_ms();
+    if (last_try && now - last_try < 5000) return;      /* a helper that dies at once must not be respawned per message */
+    last_try = now;
+    int pfd[2];
+    if (pipe(pfd) != 0) { lg("hud pipe failed"); return; }
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); lg("hud fork failed"); return; }
+    if (pid == 0) {
+        setpgid(0, 0);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() == 1) _exit(0);
+        dup2(pfd[0], 0);
+        for (int fd = 3; fd < 64; fd++) close(fd);
+        execl("/bin/sh", "sh", "-c", hud_cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[0]);
+    int fl = fcntl(pfd[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(pfd[1], F_SETFL, fl | O_NONBLOCK);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    hud_fd = pfd[1]; hud_pid = pid;
+    lg("hud helper: %s started (pid=%d)", hud_cmd, (int)pid);
+}
+
+static void hud_send(const char *fmt, ...)
+{
+    if (!hud_cmd) return;
+    if (hud_fd < 0) hud_open();
+    if (hud_fd < 0) { hud_resync = 1; return; }
+    char buf[1024];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0 || n >= (int)sizeof buf) return;
+    ssize_t w = write(hud_fd, buf, (size_t)n);
+    if (w != n) hud_resync = 1;
+    if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        lg("hud helper pipe broken (%s)", strerror(errno));
+        close(hud_fd); hud_fd = -1;
+        if (hud_pid > 0) { (void)reap_child_pg_rc(hud_pid, 0); hud_pid = -1; }
+    }
+}
+
+/* CarPlay maneuver number (CPManeuverType 0..53) -> Android Auto maneuver number used by aa-hud.py.
+ * Korea drives on the right: undirected U-turn = left, undirected exit = right, roundabout = counterclockwise. */
+#define MAN_NONE 255
+static const uint8_t cp_to_aa_man[54] = {
+    MAN_NONE, 7, 8, 36, 11, 36, 45, 46, 24, 29, /*  0 none (no arrow), left, right, straight, U-turn, follow road, roundabout in/out, exit, on-ramp */
+    39, 36, 39,  3,  4, 37, 37, 37, 11, 34,     /* 10 end, proceed, arrived, keep L/R, ferry x3, U-turn to route, roundabout U-turn */
+     7,  8, 23, 24, 41, 42, 11, 39,             /* 20 road end L/R, exit L/R, arrived L/R, U-turn when possible, end of directions */
+    34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,     /* 28..46 roundabout, exit 1..19 */
+     9, 10,  5,  6, MAN_NONE, 25, 26            /* 47 sharp L/R, slight L/R, change highway (side not told: no arrow), L, R */
+};
+
+static struct {
+    int status, man;                            /* -1 = not known yet */
+    long dist;
+    uint64_t man_ms, dist_ms;                   /* arrival time of the last maneuver / distance message */
+    char road[256];                             /* hex of UTF-8, "-" = none */
+    int dist_up;                /* the distance has jumped up and no turn has claimed it yet */
+} hn = { -1, -1, 0, 0, 0, "-", 0 };
+
+static void hud_nav_forget(void) { hn.man = -1; hn.dist = 0; hn.dist_up = 0; hn.man_ms = hn.dist_ms = 0; strcpy(hn.road, "-"); }
+
+static void hud_nav_reset(void)
+{
+    hn.status = -1; hud_nav_forget();
+    if (hud_fd >= 0) hud_send("reset\n");
+}
+
+/* Value of "key" in a flat JSON object. A quote inside a string is always escaped, so "key" cannot match there. */
+static const char *json_val(const char *j, const char *key)
+{
+    size_t kl = strlen(key);
+    for (const char *s = j; (s = strchr(s, '"')) != NULL; s++) {
+        if (strncmp(s + 1, key, kl) != 0 || s[1 + kl] != '"') continue;
+        const char *q = s + kl + 2;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        return q;
+    }
+    return NULL;
+}
+
+static int json_int(const char *j, const char *key, long *out)
+{
+    const char *v = json_val(j, key);
+    if (!v) return 0;
+    if (*v == '"') v++;
+    char *e; long x = strtol(v, &e, 10);
+    if (e == v) return 0;
+    *out = x;
+    return 1;
+}
+
+static int json_hex4(const char *s, unsigned *out)
+{
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = s[i]; unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A') + 10;
+        else return 0;
+        v = v * 16 + d;
+    }
+    *out = v;
+    return 1;
+}
+
+/* String value as hex of UTF-8 ("-" when empty). Whole characters only, at most 120 bytes. */
+static int json_str_hex(const char *j, const char *key, char *dst, size_t dsz)
+{
+    static const char hx[] = "0123456789abcdef";
+    const char *v = json_val(j, key);
+    if (!v || *v != '"') return 0;
+    size_t o = 0;
+    for (v++; *v && *v != '"'; ) {
+        uint8_t u[4]; int n = 0;
+        if (*v == '\\') {
+            unsigned c;
+            v++;
+            if (!*v) break;
+            if (*v == 'u') {
+                unsigned lo;
+                if (!json_hex4(v + 1, &c)) break;
+                v += 5;
+                if (c >= 0xD800 && c < 0xDC00 && v[0] == '\\' && v[1] == 'u' && json_hex4(v + 2, &lo) && lo >= 0xDC00 && lo < 0xE000) {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00); v += 6;
+                }
+                if (c >= 0xD800 && c < 0xE000) continue;        /* half of a pair */
+            } else { c = strchr("nrtbf", *v) ? ' ' : (unsigned char)*v; v++; }
+            if (c < 0x80) u[n++] = (uint8_t)c;
+            else if (c < 0x800) { u[n++] = (uint8_t)(0xC0 | (c >> 6)); u[n++] = (uint8_t)(0x80 | (c & 63)); }
+            else if (c < 0x10000) { u[n++] = (uint8_t)(0xE0 | (c >> 12)); u[n++] = (uint8_t)(0x80 | ((c >> 6) & 63)); u[n++] = (uint8_t)(0x80 | (c & 63)); }
+            else { u[n++] = (uint8_t)(0xF0 | (c >> 18)); u[n++] = (uint8_t)(0x80 | ((c >> 12) & 63)); u[n++] = (uint8_t)(0x80 | ((c >> 6) & 63)); u[n++] = (uint8_t)(0x80 | (c & 63)); }
+        } else {
+            u[n++] = (uint8_t)*v++;
+            while (n < 4 && ((uint8_t)*v & 0xC0) == 0x80) u[n++] = (uint8_t)*v++;
+        }
+        if (o + (size_t)n * 2 + 1 > dsz || o + (size_t)n * 2 > 240) break;
+        for (int i = 0; i < n; i++) { dst[o++] = hx[u[i] >> 4]; dst[o++] = hx[u[i] & 15]; }
+    }
+    if (!o) dst[o++] = '-';
+    dst[o] = 0;
+    return 1;
+}
+
+/* One NaviJSON message. Updates are partial: a missing key means "unchanged". */
+static void hud_nav_json(const uint8_t *p, size_t n)
+{
+    if (!hud_cmd || n == 0 || n > 262144) return;
+    char *j = malloc(n + 1);
+    if (!j) return;
+    memcpy(j, p, n); j[n] = 0;
+    long v; char road[256];
+    if (json_int(j, "NaviStatus", &v) && (int)v != hn.status) {
+        lg("hud: route status %d -> %ld", hn.status, v);
+        if (v == 1) { hud_send("status 1\n"); hn.status = 1; }
+        else {
+            hud_send("status 0\n");
+            hn.status = (int)v; hud_nav_forget();
+        }
+    }
+    if (hn.status != 1 && hn.status != -1) { free(j); return; } /* stopped: wait for status 1 (-1 = not told yet) */
+    int resync = hud_resync;
+    if (resync) { hud_resync = 0; hud_send("status 1\n"); }
+    int has_road = json_str_hex(j, "NaviRoadName", road, sizeof road);
+    int has_man = json_int(j, "NaviManeuverType", &v);
+    uint64_t now = mono_ms();
+    if (has_man) {
+        /* The dongle may send the turn after the next one right behind the current one (public CPC200-CCPA notes:
+         * same burst, < 50 ms). It is only a preview: keep the current arrow. */
+        int preview = hn.man >= 0 && hn.man_ms && now - hn.man_ms < 50;
+        if (preview) { vlg("hud: preview maneuver %ld ignored", v); free(j); return; }   /* its distance is not ours either */
+        hn.man_ms = now;        /* accepted turns only: a preview must not extend the window */
+        hn.man = (v < 0 || v > 53 || cp_to_aa_man[v] == MAN_NONE) ? -1 : (int)v;
+        if (hn.man < 0) {       /* never guess a direction: take the old arrow off and wait for the next turn */
+            lg("hud: maneuver %ld has no known direction, arrow removed", v);
+            hud_send("status 3\n");
+        }
+    }
+    if (has_road) strcpy(hn.road, road);
+    int has_dist = json_int(j, "NaviRemainDistance", &v) && v >= 0;
+    if (has_dist) {
+        if (v > hn.dist) hn.dist_up = 1;
+        hn.dist = v; hn.dist_ms = now;
+    }
+    /* At a turn change the new distance (a jump up) comes before the new maneuver: show both together at once.
+     * Without that jump the last distance belongs to the old turn and is not used again. */
+    else if (has_man && hn.dist_up && now - hn.dist_ms < 2000) has_dist = 1;
+    if (has_man) hn.dist_up = 0;
+    if ((has_man || has_road || resync) && hn.man >= 0)
+        hud_send("mturn %d 0 0 %s - -\n", cp_to_aa_man[hn.man], hn.road);
+    if (has_dist && hn.man >= 0) hud_send("mdist %ld 0 0 0 0 - -\n", hn.dist);
+    free(j);
+}
+
 static void handle_media(const uint8_t *p, uint32_t n)
 {
     if (n < 4) return;
@@ -2365,7 +2652,8 @@ static void handle_media(const uint8_t *p, uint32_t n)
     } else if (type == 3) {
         vlg("media: album cover %u bytes", n - 4);
     } else if (type == 200 && n > 4) {
-        /* CarPlay NaviMetaData JSON (HUD probe for compatible firmware) */
+        /* CarPlay NaviMetaData JSON */
+        hud_nav_json(p + 4, n - 4);
         static unsigned long navi_msgs;     /* about one per second while guiding: log the first 80, then 1 in 60 */
         navi_msgs++;
         int mlen = (n - 4 > 512) ? 512 : (int)(n - 4);
@@ -2408,6 +2696,7 @@ static void handle_message(uint32_t type, const uint8_t *p, uint32_t n)
             break;
         case T_UNPLUGGED:
             lg("phone unplugged");
+            hud_nav_reset();
             phone_live = 0;
             cp_mic_stop_all();
             awr_flush_and_close();
@@ -2416,6 +2705,7 @@ static void handle_message(uint32_t type, const uint8_t *p, uint32_t n)
         case T_DISCONNECT:
         case T_CLOSE:
             lg("phone disconnected (%02x)", type);
+            hud_nav_reset();
             phone_live = 0;
             cp_mic_stop_all();
             awr_flush_and_close();
@@ -2486,7 +2776,8 @@ static void start_session(void)
     send_box_settings();
     send_command(C_WIFI_EN);
     send_command(cfg_wifi5 ? C_WIFI5 : C_WIFI24);
-    send_command(cfg_boxmic ? C_BOXMIC : C_MIC);
+    send_command(cfg_boxmic == 2 ? C_PHONEMIC : cfg_boxmic ? C_BOXMIC : C_MIC);
+    lg("mic source: %s", cfg_boxmic == 2 ? "phone (21)" : cfg_boxmic ? "dongle (15)" : "car (7)");
     send_command(bt_audio ? C_AUDIO_ON : C_AUDIO_OFF);
     lg("init sent; requesting wifi connect");
     usleep(1000 * 1000);
@@ -2515,8 +2806,8 @@ static void *hb_thread(void *arg)
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: dhcp [-V video-cmd] [-A audio-cmd] [-M mic-cmd] [-X mix-cmd] [-T touch-dev] [-P fifo]\n"
-        "            [-D stock-app-wmclass] [-g] [-B] [-w 24|5] [-m os|box] [-n] [-R] [-W WxH] [-f fps] [-p dpi] [-U] [-d]\n");
+        "usage: dhcp [-V video-cmd] [-A audio-cmd] [-M mic-cmd] [-X mix-cmd] [-N hud-cmd] [-T touch-dev] [-P fifo]\n"
+        "            [-D stock-app-wmclass] [-g] [-B] [-w 24|5] [-m os|box|phone] [-n] [-R] [-W WxH] [-f fps] [-p dpi] [-U] [-d]\n");
     exit(2);
 }
 
@@ -2526,19 +2817,20 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
     int c;
-    while ((c = getopt(argc, argv, "V:A:M:X:T:P:D:gBw:m:nRW:f:p:Udt:")) != -1) {
+    while ((c = getopt(argc, argv, "V:A:M:X:T:P:D:gBw:m:nRW:f:p:Udt:N:")) != -1) {
         switch (c) {
             case 'V': video_cmd = optarg; break;
             case 'A': audio_cmd = optarg; break;
             case 'M': mic_cmd = optarg; break;
             case 'X': mix_cmd = optarg; break;
+            case 'N': hud_cmd = optarg; break;
             case 'T': touch_dev = optarg; break;
             case 'P': touch_fifo = optarg; break;
             case 'D': host_app = optarg; break;
             case 'g': touch_grab = 1; break;
             case 'B': bt_audio = 1; break;
             case 'w': cfg_wifi5 = atoi(optarg) == 5; break;
-            case 'm': cfg_boxmic = strcmp(optarg, "box") == 0; break;
+            case 'm': cfg_boxmic = !strcmp(optarg, "phone") ? 2 : !strcmp(optarg, "box"); break;
             case 'n': cfg_night = 1; break;
             case 'R': cfg_hand = 1; break;
             case 'W': if (sscanf(optarg, "%dx%d", &cfg_w, &cfg_h) != 2) usage(); break;
@@ -2551,6 +2843,7 @@ int main(int argc, char **argv)
         }
     }
 
+    { const char *e = getenv("DHCP_NAVI_MUTE"); if (e && *e == '0') guard_cfg = 0; }
     if (audio_cmd) { audio_templated = strstr(audio_cmd, "%r") || strstr(audio_cmd, "%c"); }
     cp_vol_load();
 
@@ -2596,6 +2889,7 @@ int main(int argc, char **argv)
         session_live = 0;
         phone_live = 0;
         ++hb_gen;
+        hud_nav_reset();
         cp_mic_stop_all();
         if (test_rfd >= 0) {                    /* tests: deliver every queued byte before anything is closed */
             vwr_wait_drained(3000);
@@ -2611,5 +2905,7 @@ int main(int argc, char **argv)
     vwr_shutdown();
     awr_shutdown();
     mix_close();
+    if (hud_fd >= 0) { close(hud_fd); hud_fd = -1; }     /* EOF: the helper clears the HUD and exits */
+    if (hud_pid > 0) (void)reap_child_pg_rc(hud_pid, 1000);
     return 0;
 }

@@ -128,6 +128,12 @@ TR="-s /dev/ttyS0"
 echo "transport: $TR" >&2
 
 export AAHU_VOICE_DEV=${AAHU_VOICE_DEV:-plughw:0,0}
+# 1 = hold plughw:0,0 (mix OFF) while AA is shown so stock AppNavi cannot talk over AA or lock EBUSY for 18s
+if [ -e "$D/disable-navi-mute" ] || [ -e /navi/AA_INSTALL/disable-navi-mute ]; then
+  export AAHU_NAVI_MUTE=0
+else
+  export AAHU_NAVI_MUTE=${AAHU_NAVI_MUTE:-1}
+fi
 # No default here: an exported device switches off the automatic choice in aa-mic.sh
 [ -n "${AAHU_MIC_DEV:-}" ] && export AAHU_MIC_DEV
 SPEECH="$D/aa-voice.sh speech"

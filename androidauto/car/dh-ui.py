@@ -276,6 +276,15 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                         ask_car_info_night()
                     apply_night()
             elif cur_member == 'ReceiveEvent':
+                if len(cur_ints) >= 3 and cur_ints[0] == 2 and cur_ints[1] == 1:
+                    try:
+                        fp = osd_path.replace('dh-vol-', 'dh-front-req-').replace('.osd', '')
+                        ff = open(fp + '.tmp', 'w')
+                        ff.write('%d %.3f\n' % (cur_ints[2], time.time()))
+                        ff.close()
+                        os.rename(fp + '.tmp', fp)
+                    except Exception:
+                        pass
                 # struct {id, src, dst, param, data} + display: first 3 of each (id, dst), 250 lines per run
                 if len(cur_ints) >= 3 and st['afw_n'] < 250:
                     key = (cur_ints[0], cur_ints[2])
@@ -292,6 +301,12 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                         st['vcmd'] += 1
                         dlog('stock 0x0113 volume cmd mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]))
                     want_query('after 0x0113 mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]), 0.5)
+                elif cur_ints and cur_ints[0] not in (0x0112, 0x0211):
+                    # any other audio command (source, mute, call, microphone): what the stock system does around a call
+                    key = 'acmd ' + str((cur_ints[:6], cur_hex[:12]))
+                    afw_seen[key] = afw_seen.get(key, 0) + 1
+                    if afw_seen[key] <= 3 and len(afw_seen) < 600:
+                        dlog('stock audio cmd 0x%04x ints=%s hex=%s' % (cur_ints[0] & 0xffff, str(cur_ints[1:6]), str(cur_hex[:12])))
             elif is_key_msg(cur_member, cur_hdr):
                 if st['kdbg'] < 80:
                     mi_p = re.search(r'path=([^;\s]+)', cur_hdr)
@@ -481,6 +496,89 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
             except Exception:
                 pass
 
+# ---- stock speed limit / camera icon on the HUD (CAN 0x01E5) ----
+# AppNavi sends 0x01E5 whenever the enforcement ahead changes; eight zero bytes = "nothing ahead" (BIN/APPNAVI 0x080e8790
+# and 0x082ddfc0 send exactly that). While projection is in front this child answers every stock icon with the zero frame
+# and puts the latest stock icon back afterwards. AppNavi keeps running, so its smart cruise data (never touched here)
+# is not interrupted. stdin: "on" / "off"; EOF (the parent died) = restore and exit.
+HUD_ICON_ID = 0x01E5
+HUD_ICON_OFF = '\0' * 8
+def _load_aa_hud(path):             # own function: Python 2.6 refuses exec next to a nested function
+    g = {'__name__': 'hud_quiet'}
+    exec(compile(open(path).read(), 'aa-hud.py', 'exec'), g)
+    return g
+
+def _hud_quiet_main(hud_py, log_path, off_files):
+    g = _load_aa_hud(hud_py)        # its proven SocketCAN code and kill-switches
+    def say(msg):
+        try:
+            f = open(log_path, 'a')
+            f.write('[dh-ui/hud %.2f] %s\n' % (time.time(), msg))
+            f.close()
+        except Exception:
+            pass
+    c = g['CanRawSocket']('can0')
+    if c.fd < 0:
+        say('HUD icon filter: no can0')
+        return
+    flt = ctypes.create_string_buffer(struct.pack('=II', HUD_ICON_ID, 0xC00007FF), 8)
+    c.libc.setsockopt(c.fd, g['SOL_CAN_RAW'], g['CAN_RAW_FILTER'], flt, 8)
+    # the parent stops this child by closing stdin; a signal to the whole process group must still restore the icon
+    signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+    on, last, hidden, buf = False, HUD_ICON_OFF, 0, ''
+    def disabled():
+        if g['hud_disabled']():
+            return True
+        for p in off_files:
+            if os.path.exists(p):
+                return True
+        return False
+    try:
+        while True:
+            try:
+                rl = select.select([0, c.fd], [], [])[0]
+            except select.error:
+                continue
+            # CAN first: "off" must put back the newest stock state, never one that a waiting frame has already replaced
+            while True:
+                fr = c.recv_frame()
+                if fr is None:
+                    break
+                if fr[0] != HUD_ICON_ID or len(fr[2]) != 8:
+                    continue
+                last = fr[2]
+                if on and last != HUD_ICON_OFF:
+                    if disabled():
+                        on = False      # switched off while running: stock icons pass from now on
+                        continue
+                    c.send_frame(HUD_ICON_ID, HUD_ICON_OFF)
+                    hidden += 1
+            if 0 in rl:
+                chunk = os.read(0, 64)
+                if not chunk:
+                    break
+                buf += chunk
+                while '\n' in buf:
+                    cmd, buf = buf.split('\n', 1)
+                    if cmd == 'on' and not on and not disabled():
+                        on = True
+                        c.send_frame(HUD_ICON_ID, HUD_ICON_OFF)     # also clears an icon shown before this child started
+                        say('stock speed limit icon hidden')
+                    elif cmd == 'off' and on:
+                        on = False
+                        if last != HUD_ICON_OFF:
+                            c.send_frame(HUD_ICON_ID, last)
+                        say('stock speed limit icon restored (%d hidden)' % hidden)
+                        hidden = 0
+    finally:
+        if on and last != HUD_ICON_OFF:
+            c.send_frame(HUD_ICON_ID, last)
+        c.close()
+
+if len(sys.argv) >= 4 and sys.argv[1] == '--hud-quiet':
+    _hud_quiet_main(sys.argv[2], sys.argv[3], sys.argv[4:])
+    sys.exit(0)
+
 if len(sys.argv) >= 5 and sys.argv[1] == '--vol-watch':
     _vol_watch_main(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else '')
     sys.exit(0)
@@ -493,6 +591,7 @@ except Exception:
 
 # Usage: dh-ui.py <aa|cp> <parent_pid> <fifo_path> <touch_dev> <width> <height> <log_path> [daemon_log] [bt_audio]
 MODE       = sys.argv[1] if len(sys.argv) > 1 else 'aa'
+os.environ['AAHU_HUD_MODE'] = MODE
 PARENT_PID = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 FIFO_PATH  = sys.argv[3] if len(sys.argv) > 3 else '/tmp/aa.fifo'
 TOUCH_DEV  = sys.argv[4] if len(sys.argv) > 4 else '/dev/input/event0'
@@ -577,10 +676,31 @@ def find_verified_pid(proc_name):
     return 0
 
 def _navi_pause_enabled():
-    # Strictly OPT-IN until bench-proven against AppCamera D-Bus path!
-    if os.path.exists('/rw_data/aahu/disable-navi-pause') or os.path.exists('/navi/AA_INSTALL/disable-navi-pause'):
-        return False
-    return os.path.exists('/rw_data/aahu/enable-navi-pause')
+    # Opt-in only ('enable-navi-pause'): AppNavi feeds the smart cruise with map/camera data once per second
+    # (LgeDBus_NaviSCCDateSend), so freezing it also cuts that. By default only what collides is suppressed instead:
+    # its voice (dhcp keeps the audio device) and its HUD speed limit icon (hud_quiet).
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
+        if os.path.exists(d + 'disable-navi-pause') or os.path.exists(d + 'disable-navi-pause.txt'):
+            return False
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
+        if os.path.exists(d + 'enable-navi-pause') or os.path.exists(d + 'enable-navi-pause.txt'):
+            return True
+    return False
+
+# The bus watcher touches this file whenever UIStateManagerDaemon asks any stock app to come to the front
+# (afw event 2). AppNavi is woken right then, so a screen change (reverse camera too) never waits for a frozen app.
+FRONT_REQ_PATH = '/tmp/dh-front-req-%s' % MODE
+front_req = {'sig': None}
+def check_front_request():
+    try:
+        st_f = os.stat(FRONT_REQ_PATH)
+        sig = (st_f.st_ino, st_f.st_mtime, st_f.st_size)
+    except Exception:
+        sig = None
+    if sig != front_req['sig']:
+        front_req['sig'] = sig
+        if sig is not None and (navi_state['paused_pid'] > 0 or _quiet['on']):
+            resume_appnavi('stock screen request')
 
 def _write_navi_paused_file(navi_pid):
     tmp = NAVI_PAUSE_FILE + '.tmp'
@@ -599,13 +719,132 @@ def _unlink_navi_paused_file():
     except Exception:
         pass
 
-def resume_appnavi(reason):
-    if MODE != 'aa':
+# A frozen AppNavi can no longer take its own turn arrow off the HUD: send the stock OFF frames once, with the CAN code
+# of aa-hud.py (own process, because that module is written to run alone). A running aa-hud.py re-asserts its arrow at once.
+HUD_OFF_CODE = '''import sys
+g = {'__name__': 'hud_off'}
+exec(compile(open(sys.argv[1]).read(), 'aa-hud.py', 'exec'), g)
+if not g['hud_disabled']():
+    c = g['CanRawSocket']('can0')
+    c.send_frame(0x0115, g['OFF_0115'])
+    c.send_frame(0x0123, g['OFF_0123'])
+    c.close()
+'''
+def clear_stock_hud():
+    try:
+        for d in ('/rw_data/aahu', '/rw_data/dhcp'):
+            hp = d + '/aa-hud.py'
+            if not os.path.exists(hp):
+                continue
+            if MODE == 'cp' and (os.path.exists('/rw_data/dhcp/disable-hud') or os.path.exists('/navi/CP_INSTALL/disable-hud')):
+                return
+            dn = open(os.devnull, 'r+')
+            pr = subprocess.Popen([sys.executable or '/usr/bin/python', '-c', HUD_OFF_CODE, hp],
+                                  stdin=dn, stdout=dn, stderr=dn, close_fds=True,
+                                  env=dict(os.environ, AAHU_HUD_LOG=os.devnull, AAHU_HUD_MODE=MODE))
+            dn.close()
+            t = threading.Thread(target=pr.wait)
+            t.setDaemon(True)
+            t.start()
+            return
+    except Exception:
+        log('stock HUD clear failed: %s' % sys.exc_info()[1])
+
+_quiet = {'proc': None, 'on': False, 'retry': 0.0, 'hidden': 0.0}
+if MODE == 'cp':
+    HUD_OFF_FILES = ['/rw_data/dhcp/disable-hud', '/navi/CP_INSTALL/disable-hud']
+else:
+    HUD_OFF_FILES = ['/rw_data/aahu/disable-hud', '/navi/AA_INSTALL/disable-hud']
+
+def _own_hud_py():
+    dirs = (MODE == 'cp') and ('dhcp', 'aahu') or ('aahu', 'dhcp')
+    for p in HUD_OFF_FILES:
+        if os.path.exists(p):
+            return None
+    for d in dirs:
+        if os.path.exists('/rw_data/%s/aa-hud.py' % d):
+            return '/rw_data/%s/aa-hud.py' % d
+    return None
+
+def start_hud_quiet():
+    # started with dh-ui (not at the first show) so that it already knows the icon that is on the HUD
+    _quiet['retry'] = time.time() + 30.0
+    hp = _own_hud_py()
+    if not hp:
         return
+    try:
+        dn = open(os.devnull, 'w')
+        env = dict(os.environ)
+        env['AAHU_HUD_LOG'] = os.devnull
+        env['AAHU_HUD_MODE'] = MODE
+        _quiet['proc'] = subprocess.Popen([sys.executable or '/usr/bin/python', os.path.abspath(sys.argv[0]), '--hud-quiet', hp, LOG_PATH] + HUD_OFF_FILES,
+                                          stdin=subprocess.PIPE, stdout=dn, stderr=dn, close_fds=True, env=env)
+        dn.close()
+    except Exception:
+        log('HUD icon filter start failed: %s' % sys.exc_info()[1])
+
+_quiet_lock = threading.Lock()
+def hud_quiet(on):
+    # touch thread (keys) and main loop both come here; 'hold' is checked under the lock, so a late 'on' cannot win
+    _quiet_lock.acquire()
+    try:
+        _hud_quiet_locked(on)
+    finally:
+        _quiet_lock.release()
+
+def _hud_quiet_locked(on):
+    if on and time.time() < navi_state['hold']:
+        return                  # the user has just gone to a stock screen
+    pr = _quiet['proc']
+    if pr is not None and pr.poll() is not None:
+        pr = _quiet['proc'] = None
+        _quiet['on'] = False
+    if on and pr is None and time.time() >= _quiet['retry']:
+        start_hud_quiet()
+        pr = _quiet['proc']
+    if pr is None or _quiet['on'] == on:
+        return
+    try:
+        pr.stdin.write(on and 'on\n' or 'off\n')
+        pr.stdin.flush()
+        _quiet['on'] = on
+    except Exception:
+        pass
+
+def check_not_shown():
+    # Backstop for every path that takes the picture away without resume_appnavi() (e.g. the stock media screen path)
+    if state['ui_shown'] or not (_quiet['on'] or navi_state['paused_pid'] > 0):
+        _quiet['hidden'] = 0.0
+        return
+    now = time.time()
+    if _quiet['hidden'] <= 0.0 or now < _quiet['hidden']:
+        _quiet['hidden'] = now
+    elif now - _quiet['hidden'] >= 4.0:         # longer than the 3 s decoder-recovery grace
+        _quiet['hidden'] = 0.0
+        resume_appnavi('projection not shown')
+
+def stop_hud_quiet():
+    pr = _quiet['proc']
+    _quiet['proc'] = None
+    if pr is None:
+        return
+    try:
+        pr.stdin.close()        # EOF: puts the stock icon back and exits
+        for _ in range(20):
+            if pr.poll() is not None:
+                return
+            time.sleep(0.05)
+        pr.kill()
+        pr.wait()
+    except Exception:
+        pass
+
+def resume_appnavi(reason):
     with _navi_lock:
         ppid = navi_state['paused_pid']
         navi_state['paused_pid'] = 0
         navi_state['hold'] = time.time() + 5.0
+    hud_quiet(False)
     if ppid > 0:
         try:
             os.kill(ppid, signal.SIGCONT)
@@ -615,7 +854,8 @@ def resume_appnavi(reason):
         log('AppNavi resumed (SIGCONT pid=%d, reason=%s)' % (ppid, reason))
 
 def pause_appnavi():
-    if MODE != 'aa' or (not _navi_pause_enabled()):
+    hud_quiet(True)
+    if not _navi_pause_enabled():
         return
     now = time.time()
     with _navi_lock:
@@ -637,7 +877,7 @@ def pause_appnavi():
             navi_state['disabled'] = True
             navi_state['paused_pid'] = 0
             _unlink_navi_paused_file()
-            log('AppNavi respawned (%d -> %d); disabling opt-in SIGSTOP for this boot' % (prev, pid))
+            log('AppNavi respawned (%d -> %d); disabling SIGSTOP for this session' % (prev, pid))
             return
         try:
             os.kill(pid, signal.SIGSTOP)
@@ -662,7 +902,8 @@ def pause_appnavi():
             return
         _write_navi_paused_file(pid)
         navi_state['paused_pid'] = pid
-        log('AppNavi paused (opt-in SIGSTOP pid=%d)' % pid)
+        log('AppNavi paused (SIGSTOP pid=%d)' % pid)
+    clear_stock_hud()
 
 # Nonblocking self-pipe wakes touch_loop in <1ms on AppCamera/visibility changes (eliminates 100ms grab lag!)
 _wake_r, _wake_w = -1, -1
@@ -707,6 +948,108 @@ def log(msg):
     except Exception:
         pass
 
+# How does the stock system open the car microphone during a Bluetooth call or voice recognition?
+# MeeGo 1.2's 2.6.37 kernel omits owner_pid/verbose status in /proc/asound, so scan /proc/[0-9]*/fd/* symlinks
+# for /dev/snd/pcmC*D*c (proven by _alsa_snap & pcm_owner_scan), then enrich with hw_params + amixer snapshot!
+# Reads /proc only (plus read-only amixer cget): nothing is opened, nothing is recorded.
+def mic_watch_scan(root='/proc/asound', proc='/proc'):
+    res = {}
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except Exception:
+        return res
+    for pid in pids:
+        fddir = '%s/%s/fd' % (proc, pid)
+        try:
+            fns = os.listdir(fddir)
+        except Exception:
+            continue
+        for fn in fns:
+            try:
+                tgt = os.readlink('%s/%s' % (fddir, fn))
+            except Exception:
+                continue
+            if not (tgt.startswith('/dev/snd/pcmC') and tgt.endswith('c')):
+                continue
+            who = '?'
+            try:
+                f = open('%s/%s/cmdline' % (proc, pid)); who = f.read().split('\0')[0] or '?'; f.close()
+            except Exception:
+                pass
+            if who == '?':
+                who = _read_short('%s/%s/comm' % (proc, pid)).strip() or '?'
+            hw_list = []
+            m = re.match(r'^/dev/snd/pcmC(\d+)D(\d+)c$', tgt)
+            if m:
+                cnum, dnum = m.group(1), m.group(2)
+                base = '%s/card%s/pcm%sc' % (root, cnum, dnum)
+                try:
+                    for sub in sorted(os.listdir(base)):
+                        if not sub.startswith('sub'):
+                            continue
+                        ht = _read_short('%s/%s/hw_params' % (base, sub))
+                        if ht and (not ht.startswith('closed')):
+                            hw_list.append('%s:%s' % (sub, ' '.join(ht.split())[:100]))
+                except Exception:
+                    pass
+            hw = ','.join(hw_list)
+            key = '%s@%s' % (tgt, pid)
+            res[key] = '%s pid=%s %s' % (who, pid, hw or '(hw_params n/a)')
+    return res
+
+def _format_amixer_contents(out):
+    items, cur_id, cur_name = [], '', ''
+    for raw in out.splitlines():
+        ln = raw.strip()
+        if ln.startswith('numid='):
+            cur_id = ln.split(',', 1)[0].split('=', 1)[1]
+            m = re.search(r"name='([^']*)'", ln)
+            cur_name = m.group(1) if m else ''
+        elif ln.startswith(': values='):
+            val = ln[len(': values='):].strip()
+            items.append('%s(%s)=%s' % (cur_id, cur_name, val))
+    return items
+
+def _is_own_capture(info):
+    who = (info or '').split(' ', 1)[0]
+    return os.path.basename(who) in ('arecord', 'aa-mic.sh', 'cp-mic.sh')
+
+def mic_watch_loop():
+    last, lines, own_lines, mix_dumps = {}, 0, 0, 0
+    while state['running'] and lines < 200:
+        cur = mic_watch_scan()
+        stock_opened = False
+        for k in cur:
+            if last.get(k) != cur[k]:
+                if _is_own_capture(cur[k]):
+                    if own_lines < 24:
+                        diag('capture OPEN(own) %s by %s' % (k, cur[k]))
+                        own_lines += 1
+                else:
+                    diag('capture OPEN %s by %s' % (k, cur[k]))
+                    lines += 1
+                    stock_opened = True
+        for k in last:
+            if k not in cur:
+                if _is_own_capture(last[k]):
+                    if own_lines < 24:
+                        diag('capture closed(own) %s' % k)
+                        own_lines += 1
+                else:
+                    diag('capture closed %s' % k)
+                    lines += 1
+        if stock_opened and mix_dumps < 6:
+            mix_dumps += 1
+            for card in ('0', '1'):
+                out = _run_bounded(['amixer', '-c', card, 'contents'], 0.8)
+                if out:
+                    items = _format_amixer_contents(out)
+                    for i in range(0, len(items), 6):
+                        diag('capture-open amixer -c %s [%d]: %s' % (card, i, ' ; '.join(items[i:i + 6])))
+                        lines += 1
+        last = cur
+        time.sleep(5.0)
+
 BUS_DIAG_PATH = os.path.join(os.path.dirname(LOG_PATH) or '/tmp', 'bus-diag.log')
 def open_bus_diag():
     # Created (and rotated at 256 KB) by root here, appended to by the uid 500 watcher
@@ -714,7 +1057,7 @@ def open_bus_diag():
         if os.path.exists(BUS_DIAG_PATH) and os.path.getsize(BUS_DIAG_PATH) > 262144:
             os.rename(BUS_DIAG_PATH, BUS_DIAG_PATH + '.old')
         f = open(BUS_DIAG_PATH, 'a')
-        f.write('=== v7.9 %s start %s ===\n' % (MODE, time.strftime('%Y-%m-%d %H:%M:%S')))
+        f.write('=== v7.10 %s start %s ===\n' % (MODE, time.strftime('%Y-%m-%d %H:%M:%S')))
         f.close()
         os.chmod(BUS_DIAG_PATH, 0x1b6)
     except Exception:
@@ -1650,9 +1993,11 @@ def touch_loop():
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Any non-AA hard key clears the 1.8s DIS guard and wakes opt-in AppNavi immediately
+                                    # Any non-AA hard key clears the 1.8s DIS guard; only wake AppNavi if opt-in paused
+                                    # (do not prematurely un-hide HUD speed icon; real screen switches trigger check_front_request/deactivate!)
                                     state['last_dis_input_ts'] = 0.0
-                                    resume_appnavi('DIS key %d' % ocode)
+                                    if navi_state['paused_pid'] > 0:
+                                        resume_appnavi('DIS key %d' % ocode)
                         elif MODE == 'cp':
                             # CarPlay: jog dial -> focus left/right, Click -> select down/up, Back, tilt -> D-pad
                             if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
@@ -1683,13 +2028,17 @@ def touch_loop():
                                     state['last_dis_input_ts'] = 0.0
                                     state['deactivate_reason'] = 'DIS HOME key'
                                     state['trigger_deactivate'] = True
+                                    resume_appnavi('DIS HOME key')
                                 elif ocode == 33 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     state['last_dis_input_ts'] = 0.0
                                     state['deactivate_reason'] = 'DIS MAP/NAVI key'
                                     state['trigger_deactivate'] = True
+                                    resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Any other hard key clears the 1.8s DIS guard
+                                    # Any other hard key clears the 1.8s DIS guard; only wake AppNavi if opt-in paused
                                     state['last_dis_input_ts'] = 0.0
+                                    if navi_state['paused_pid'] > 0:
+                                        resume_appnavi('DIS key %d' % ocode)
 
             # CRITICAL (C5): if wake pipe fired (AppCamera/hide), drain & restart loop immediately
             # so grab release + synthetic UP ALWAYS run before processing new evdev records!
@@ -1970,7 +2319,7 @@ class LogTailer(object):
             return []
 
 def main():
-    log('starting v7.9 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s' % (
+    log('starting v7.10 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off')))
 
     # Launch clean uid=500 D-Bus volume watcher BEFORE XOpenDisplay / touch_loop (zero inherited FDs!)
@@ -1981,7 +2330,7 @@ def main():
         pass
     open_bus_diag()
     vol_proc = None
-    for _tp in (VOL_OSD_PATH, '/tmp/dh-night.state'):
+    for _tp in (VOL_OSD_PATH, FRONT_REQ_PATH, '/tmp/dh-night.state'):
         try:
             if os.path.exists(_tp):
                 os.unlink(_tp)
@@ -2002,6 +2351,7 @@ def main():
             return None
 
     vol_proc = start_vol_watcher()
+    start_hud_quiet()
     last_vol_respawn_ts = time.time()
 
     libx.XSetErrorHandler(_err_cb)
@@ -2211,6 +2561,10 @@ def main():
     win_cls_cache = {}
     tailer = LogTailer(DAEMON_LOG) if MODE == 'cp' else None
 
+    if MODE in ('aa', 'cp'):
+        mw = threading.Thread(target=mic_watch_loop)
+        mw.setDaemon(True)
+        mw.start()
     th = threading.Thread(target=touch_loop)
     th.daemon = True
     th.start()
@@ -2402,6 +2756,8 @@ def main():
 
     try:
         while state['running'] and parent_alive():
+            check_front_request()
+            check_not_shown()
             # 40ms minimum inter-scan floor caps CPU <2% even under X11 event storms while catching AppCamera <=40ms
             dt_scan = time.time() - last_scan_ts
             if 0.0 <= dt_scan < 0.04:
@@ -2529,6 +2885,7 @@ def main():
 
             real_video = 0
             real_video_viewable = False
+            real_video_top = False
             stock_media_up = False
             home_up = False
             top_stock_cls = ''
@@ -2588,6 +2945,7 @@ def main():
                         if attr.width >= SCR_W and attr.height >= SCR_H:
                             cur_stock_full.append(w)
                             top_stock_cls = wcls
+                            real_video_top = False
                             if seen_marker:
                                 stock_above_marker = True
                     continue
@@ -2609,6 +2967,7 @@ def main():
                 if wname.startswith('gst-launch') and attr.width >= 320 and attr.height >= 240:
                     real_video = w
                     real_video_viewable = viewable
+                    real_video_top = viewable
                     if viewable and (attr.x != 0 or attr.y != 0 or attr.width != SCR_W or attr.height != SCR_H):
                         now_r = time.time()
                         if now_r - last_vid_resize_ts >= 1.0:
@@ -2617,6 +2976,7 @@ def main():
                 elif viewable and attr.width >= SCR_W and attr.height >= SCR_H:
                     cur_stock_full.append(w)
                     top_stock_cls = wcls
+                    real_video_top = False
                     if seen_marker:
                         stock_above_marker = True
 
@@ -2719,6 +3079,8 @@ def main():
                     state['trigger_activate'] = False
                     log('activating %s via switch/auto' % MODE)
                     log_alsa_snap('activate')
+                    with _navi_lock:
+                        navi_state['hold'] = 0.0
                     user_active = True
                     state['user_active'] = True
                     just_activated = True
@@ -2746,6 +3108,10 @@ def main():
                 stock_changed = (cur_set != bg_stock_wins) or stock_above_marker
                 if stock_changed and (time.time() < activate_grace_until) and (top_stock_cls != 'AppHomeMenu'):
                     # Stock window finishing settle during first 350ms after activation (never absorb explicit HOME!)
+                    if real_video and real_video_viewable:
+                        libx.XMapRaised(dpy, real_video)
+                    with _navi_lock:
+                        navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
@@ -2769,6 +3135,8 @@ def main():
                         wake_touch()
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
+                    with _navi_lock:
+                        navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set
                     bg_vr_wins = cur_vr_set
                     top_m = cur_vr_wins[-1] if (vr_above_marker and cur_vr_wins) else (cur_stock_full[-1] if cur_stock_full else 0)
@@ -2781,6 +3149,8 @@ def main():
                     vr_intercept_active = False
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
+                    with _navi_lock:
+                        navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
@@ -2791,6 +3161,8 @@ def main():
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
+                    with _navi_lock:
+                        navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
@@ -2851,17 +3223,20 @@ def main():
                     stock_dismissed = True
                     video_was_live = False
                     vid_lost_since = 0.0
+                    resume_appnavi('CarPlay media exit')
                 elif video_was_live and (not real_video_viewable):
                     if real_video != 0:
                         stock_dismissed = True
                         video_was_live = False
                         vid_lost_since = 0.0
+                        resume_appnavi('CarPlay media unmapped')
                     else:
                         now_vl = time.time()
                         if vid_lost_since <= 0.0 or now_vl < vid_lost_since:
                             vid_lost_since = now_vl
                             set_ui_shown(False)
                             set_dis_xgrab(False)
+                            resume_appnavi('CP media video lost grace')
                             hide_vol()
                             libx.XFlush(dpy)
                             log('CP media video disappeared -> holding host for 3.0s decoder-recovery grace')
@@ -2884,7 +3259,7 @@ def main():
                     init_mapped = set_init(False)
                     init_start_ts = 0.0
                     init_pulse_resume_at = 0.0
-                    if real_video_viewable:
+                    if real_video_viewable and real_video_top:
                         video_was_live = True
                         if not state['ui_shown']:
                             log_alsa_snap('show')
@@ -2892,7 +3267,7 @@ def main():
                         if btn_mapped: btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     else:
                         set_ui_shown(False)
-                        if user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
+                        if (not real_video_viewable) and user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
                             user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for unmapped video')
                 else:
                     set_ui_shown(False)         # never hold touch or DIS keys without a picture on screen
@@ -2934,7 +3309,7 @@ def main():
             if state['ui_shown']:
                 set_dis_xgrab(True)
                 now_v = time.time()
-                if MODE == 'aa' and (not camera_up):
+                if not camera_up:
                     pause_appnavi()
                 nvol_mapped, last_nvol_raise_ts = set_nvol(True, top_view_win)
                 if state['aa_navi_dirty']:
@@ -2992,6 +3367,7 @@ def main():
             if x_fd >= 0:
                 end_w = time.time() + wait_s
                 while state['running']:
+                    check_front_request()
                     if state['aa_navi_dirty'] or state['trigger_deactivate'] or state['trigger_activate']:
                         break
                     rem = end_w - time.time()
@@ -3048,6 +3424,7 @@ def main():
         state['running'] = False
         set_dis_xgrab(False)
         resume_appnavi('finally exit')
+        stop_hud_quiet()
         set_ui_shown(False)
         if vol_proc is not None:
             try:

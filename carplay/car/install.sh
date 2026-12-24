@@ -19,7 +19,7 @@ if command -v md5sum >/dev/null 2>&1; then
   md5sum -c MD5SUMS >/dev/null 2>&1 || { md5sum -c MD5SUMS; fail "묶음 파일이 손상됐습니다"; }
   say "파일 검사 통과"
 fi
-FILES="dhcp run-dhcp.sh start-cp.sh cp-video.sh cp-audio.sh cp-mic.sh aa-mix.py dh-ui.py uninstall.sh dhcp.conf.example VERSION"
+FILES="dhcp run-dhcp.sh start-cp.sh cp-video.sh cp-audio.sh cp-mic.sh aa-mix.py aa-hud.py dh-ui.py uninstall.sh dhcp.conf.example VERSION"
 # room for the files + 3 MB for the log (dhcp.log + dhcp.log.old)
 need=$(( $(cat $FILES | wc -c) / 1024 + 3072 ))
 free=$(df -Pk "$R/rw_data" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}')
@@ -31,7 +31,7 @@ for f in $FILES; do
   cp "$SRC/$f" "$DST/.$f.tmp" && mv -f "$DST/.$f.tmp" "$DST/$f" || fail "$f 복사 실패"
 done
 [ -f "$SRC/MD5SUMS" ] && { cp "$SRC/MD5SUMS" "$DST/.MD5SUMS.tmp" && mv -f "$DST/.MD5SUMS.tmp" "$DST/MD5SUMS" 2>/dev/null; }
-chmod 755 "$DST/dhcp" "$DST/run-dhcp.sh" "$DST/start-cp.sh" "$DST/cp-video.sh" "$DST/cp-audio.sh" "$DST/cp-mic.sh" "$DST/aa-mix.py" "$DST/dh-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
+chmod 755 "$DST/dhcp" "$DST/run-dhcp.sh" "$DST/start-cp.sh" "$DST/cp-video.sh" "$DST/cp-audio.sh" "$DST/cp-mic.sh" "$DST/aa-mix.py" "$DST/aa-hud.py" "$DST/dh-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
 rm -f "$DST/disable"
 # A fresh install gives the shared native decoder a clean chance (live system only, never in a CP_ROOT test tree)
 if [ -z "$R" ]; then

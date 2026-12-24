@@ -164,7 +164,11 @@ def encode_dh_dist_0115(meters, bar_pct):
     return d_val, b6, b7
 
 def hud_disabled():
-    return (not ENABLE_HUD_TX) or os.path.exists('/rw_data/aahu/disable-hud') or os.path.exists('/navi/AA_INSTALL/disable-hud')
+    if not ENABLE_HUD_TX:
+        return True
+    if os.environ.get('AAHU_HUD_MODE') == 'cp':
+        return os.path.exists('/rw_data/dhcp/disable-hud') or os.path.exists('/navi/CP_INSTALL/disable-hud')
+    return os.path.exists('/rw_data/aahu/disable-hud') or os.path.exists('/navi/AA_INSTALL/disable-hud')
 
 def log(msg):
     try:

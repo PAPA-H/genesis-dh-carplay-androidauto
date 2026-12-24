@@ -719,6 +719,11 @@ static void mix_prewarm(void)
 static int disp_w = 1280, disp_h = 720, dpi = 140;
 static volatile int running = 1;
 
+static volatile int shown = 1;
+static const char *host_app;
+static int aa_guard_cfg = 1;            /* hold plughw:0,0 (mix OFF) while AA is shown so AppNavi cannot overlap/EBUSY */
+static int aa_guard_blocked = 0;        /* another OEM player (not AppNavi) owns plughw:0,0: yield until next show */
+
 /* ---------- AA-first on-demand voice/system PCM streamer + software gain (v7.5-beta3) ----------
  * Opens plughw:0,0 on demand when AA speaks (with 4s ring buffer + 220ms lead cushion so 0ms is
  * ever clipped) and releases plughw:0,0 after 2.0s of silence so OEM AppNavi / GSTAudioRouter
@@ -856,13 +861,11 @@ static int voice_reconcile_mix_off(int give_up)
     return done;
 }
 
-/* Who holds the single-open playback device right now? Read-only /proc scan on its own detached thread (the audio
- * thread never waits for it), at most once per 5 s. Called when a sink could not play and when a prompt is dropped. */
-static void *pcm_owner_scan(void *arg)
+/* Who holds the single-open playback device right now? Read-only /proc scan. */
+static void pcm_owner_text(char *out, size_t cap)
 {
-    const char *why = arg;
-    char out[256] = "";
     size_t on = 0;
+    out[0] = 0;
     DIR *pd = opendir("/proc");
     struct dirent *pe;
     while (pd && (pe = readdir(pd)) != NULL) {
@@ -886,15 +889,26 @@ static void *pcm_owner_scan(void *arg)
                 if (fgets(comm, sizeof comm, cf)) comm[strcspn(comm, "\n")] = 0;
                 fclose(cf);
             }
-            if (on < sizeof out - 64)
-                on += (size_t)snprintf(out + on, sizeof out - on, " %s(%.16s)", comm, pe->d_name);
+            if (on + 64 < cap)
+                on += (size_t)snprintf(out + on, cap - on, " %s(%.16s)", comm, pe->d_name);
             break;
         }
         closedir(fd);
     }
     if (pd) closedir(pd);
-    lg("pcm owner (%s): pcmC0D0p held by%s", why, on ? out : " nobody");
+}
+static void *pcm_owner_scan(void *arg)
+{
+    const char *why = arg;
+    char out[256];
+    pcm_owner_text(out, sizeof out);
+    lg("pcm owner (%s): pcmC0D0p held by%s", why, out[0] ? out : " nobody");
     return NULL;
+}
+static int aa_guard_wanted(void)
+{
+    if (!shown) { aa_guard_blocked = 0; return 0; }
+    return aa_guard_cfg && host_app && voice_session_live && !aa_guard_blocked && voice_vol > 0;
 }
 static void log_pcm_owner(const char *why)      /* why: string literal */
 {
@@ -951,6 +965,9 @@ static void *voice_thread(void *arg)
     uint8_t chunk[VOICE_CHUNK];
     uint64_t stall_since = 0;
     uint64_t idle_since = 0;
+    uint64_t guard_next_ms = 0, guard_scan_ms = 0;
+    unsigned guard_fails = 0;
+    int guard_held = 0, guard_unproven = 0;
     while (running) {
         const char *vcmd = audio_cmd[CH_SPEECH] ? audio_cmd[CH_SPEECH] : audio_cmd[CH_SYSTEM];
         if (!voice_session_live || !vcmd) {
@@ -964,6 +981,7 @@ static void *voice_thread(void *arg)
             voice_reopen_mask = 0;
             stall_since = 0;
             idle_since = 0;
+            guard_held = 0; guard_unproven = 0; guard_fails = 0; guard_scan_ms = 0;
             usleep(100000);
             continue;
         }
@@ -975,7 +993,73 @@ static void *voice_thread(void *arg)
         if (!active) {
             voice_retry_len = 0;        /* never replay the end of an old prompt into the next one */
             voice_reopen_mask = 0;
+            int guard = aa_guard_wanted();
+            if (!guard && !aa_guard_blocked) { guard_scan_ms = 0; guard_fails = 0; }
+            if (guard) {
+                uint64_t now_g = mono_ms();
+                if (voice_fd < 0) {
+                    if (now_g >= guard_next_ms) {
+                        int fd = -1;
+                        guard_next_ms = now_g + 500ULL;
+                        int pid = spawn_sink_pg(vcmd, &fd);
+                        if (pid > 0 && fd >= 0) {
+                            int fl = fcntl(fd, F_GETFL, 0);
+                            if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                            voice_fd = fd;
+                            voice_pid = (pid_t)pid;
+                            voice_open_ms = now_g;
+                            voice_proven = 0;
+                            voice_had_audio = 0;
+                            voice_sent = 0;
+                            stall_since = 0;
+                            idle_since = 0;
+                            guard_held = 1;
+                            guard_unproven = 1;
+                        }
+                    }
+                    usleep(20000);
+                    continue;
+                }
+                /* Sink is open under AA guard: monitor health so OEM EBUSY yields cleanly, hold while healthy (0x70 OFF) */
+                struct pollfd gpfd = { voice_fd, POLLOUT, 0 };
+                int gpr = poll(&gpfd, 1, 0);
+                if (gpr > 0 && (gpfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    voice_close_sink();
+                    voice_proven = 0;
+                    guard_held = 0;
+                    if (guard_unproven) {
+                        char own[256];
+                        own[0] = 0;
+                        guard_unproven = 0;
+                        if (guard_scan_ms == 0 || now_g - guard_scan_ms >= 1000ULL) {
+                            pcm_owner_text(own, sizeof own);
+                            guard_scan_ms = now_g;
+                        }
+                        if (own[0] && !strstr(own, "AppNavi(") && !strstr(own, "aplay(")) {
+                            aa_guard_blocked = 1;
+                            lg("audio device belongs to%s: stock navi voice is not blocked this time", own);
+                        } else if (guard_fails++ == 0) {
+                            lg("audio device busy (%s ), retrying", own);
+                        }
+                        guard_next_ms = now_g + (guard_fails > 20 ? 2000ULL : 300ULL);
+                    } else {
+                        guard_next_ms = now_g + 500ULL;
+                    }
+                    usleep(20000);
+                    continue;
+                }
+                guard_held = 1;
+                if (guard_unproven && now_g - voice_open_ms >= 1000ULL) {
+                    guard_unproven = 0;
+                    guard_fails = 0;
+                    lg("stock navi voice blocked (audio device held while AA is shown)");
+                }
+                idle_since = 0;
+                usleep(20000);
+                continue;
+            }
             if (voice_fd < 0) {
+                guard_held = 0; guard_unproven = 0;
                 voice_fail_logged = 0;
                 voice_fail_since = 0;
                 stall_since = 0;
@@ -984,7 +1068,7 @@ static void *voice_thread(void *arg)
                 continue;
             }
             uint64_t now_i = mono_ms();
-            uint64_t idle_limit = voice_had_audio ? 3000ULL : 0ULL;
+            uint64_t idle_limit = (guard_held || !voice_had_audio) ? 0ULL : 3000ULL;
             if (idle_since == 0 && idle_limit > 0) {
                 idle_since = now_i;
             } else if (idle_limit == 0 || (now_i - idle_since >= idle_limit)) {
@@ -1000,6 +1084,7 @@ static void *voice_thread(void *arg)
                 voice_close_sink();
                 lg("voice streamer idle %ums -> released plughw:0,0 for OEM", (unsigned)idle_limit);
                 voice_had_audio = 0;
+                guard_held = 0; guard_unproven = 0;
                 voice_fail_logged = 0;
                 voice_fail_since = 0;
                 stall_since = 0;
@@ -1009,6 +1094,10 @@ static void *voice_thread(void *arg)
             }
         } else {
             idle_since = 0;
+            guard_unproven = 0;
+            if (guard_held && !voice_proven && voice_sent == 0) {
+                voice_open_ms = now_v;  /* measure 3.5s give-up window from prompt start, not idle guard open! */
+            }
         }
         if (voice_fd < 0) {
             int fd = -1;
@@ -1236,8 +1325,6 @@ static void voice_on_stop(int ch)
 }
 
 /* Forward declarations for AppCamera-safe video queue guards */
-static volatile int shown = 1;
-static const char *host_app;
 static volatile int video_ready;
 static volatile int dismissed;
 
@@ -2922,6 +3009,7 @@ int main(int argc, char **argv)
             lg("FATAL-WARN: vwr_thread creation failed");
         }
     }
+    { const char *e = getenv("AAHU_NAVI_MUTE"); if (e && *e == '0') aa_guard_cfg = 0; }
     if ((audio_cmd[CH_SPEECH] || audio_cmd[CH_SYSTEM]) && !voice_started_thread) {
         if (pthread_create(&th, NULL, voice_thread, NULL) == 0) {
             voice_started_thread = 1;

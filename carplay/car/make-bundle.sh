@@ -8,14 +8,14 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 cp "$CP/build/dhcp-i386" "$OUT/dhcp"
 strip "$OUT/dhcp"          # drop debug info: the head unit only needs the code
 cp "$HERE/run-dhcp.sh" "$OUT/"
-cp "$HERE/start-cp.sh" "$HERE/install.sh" "$HERE/uninstall.sh" "$HERE/cp-video.sh" "$HERE/cp-audio.sh" "$HERE/cp-mic.sh" "$HERE/aa-mix.py" "$HERE/dh-ui.py" "$HERE/dhcp.conf.example" "$HERE/README-설치.txt" "$OUT/"
+cp "$HERE/start-cp.sh" "$HERE/install.sh" "$HERE/uninstall.sh" "$HERE/cp-video.sh" "$HERE/cp-audio.sh" "$HERE/cp-mic.sh" "$HERE/aa-mix.py" "$HERE/aa-hud.py" "$HERE/dh-ui.py" "$HERE/dhcp.conf.example" "$HERE/README-설치.txt" "$OUT/"
 src_sum=$(cat "$HERE/../src/dhcp.c" | md5sum | cut -c1-8)
 echo "dhcp $(date +%Y-%m-%d) src-$src_sum" > "$OUT/VERSION"
-chmod 755 "$OUT/dhcp" "$OUT"/*.sh "$OUT/aa-mix.py" "$OUT/dh-ui.py"
+chmod 755 "$OUT/dhcp" "$OUT"/*.sh "$OUT/aa-mix.py" "$OUT/aa-hud.py" "$OUT/dh-ui.py"
 # DOS line endings would break the scripts on the head unit
-if grep -l $'\r' "$OUT"/*.sh "$OUT/aa-mix.py" "$OUT/dh-ui.py" "$OUT/dhcp.conf.example"; then echo "CRLF found"; exit 1; fi
+if grep -l $'\r' "$OUT"/*.sh "$OUT/aa-mix.py" "$OUT/aa-hud.py" "$OUT/dh-ui.py" "$OUT/dhcp.conf.example"; then echo "CRLF found"; exit 1; fi
 for s in "$OUT"/*.sh; do sh -n "$s"; done
-(cd "$OUT" && md5sum install.sh dhcp run-dhcp.sh start-cp.sh cp-video.sh cp-audio.sh cp-mic.sh aa-mix.py dh-ui.py uninstall.sh dhcp.conf.example VERSION > MD5SUMS)
+(cd "$OUT" && md5sum install.sh dhcp run-dhcp.sh start-cp.sh cp-video.sh cp-audio.sh cp-mic.sh aa-mix.py aa-hud.py dh-ui.py uninstall.sh dhcp.conf.example VERSION > MD5SUMS)
 # AppUpgrade bootstrap goes NEXT TO CP_INSTALL (at the SD-card root = /navi), not inside it: the stock
 # UIStateManagerDaemon runs /navi/AppUpgrade as root via the sudoers /tmp/AppUpgrade whitelist, and it
 # then finds and runs CP_INSTALL/install.sh. Staged into bundle/ so stage-dist.sh copies it to the root.
