@@ -435,10 +435,10 @@ static int send_box_settings(void)
         snprintf(dash, sizeof dash, ",\"DashboardInfo\":%d", dv);
         lg("HUD: requesting DashboardInfo=%d", dv);
     }
-    char j[256];
+    char j[288];
     int n = snprintf(j, sizeof j,
-        "{\"mediaDelay\":300,\"syncTime\":%lld,\"androidAutoSizeW\":%d,\"androidAutoSizeH\":%d%s}",
-        ms, cfg_w, cfg_h, dash);
+        "{\"mediaDelay\":300,\"syncTime\":%lld,\"dpi\":%d,\"androidAutoSizeW\":%d,\"androidAutoSizeH\":%d%s}",
+        ms, cfg_dpi, cfg_w, cfg_h, dash);
     return send_msg(T_BOXSETTINGS, (uint8_t *)j, n);
 }
 
@@ -574,7 +574,7 @@ static void expand_audio_cmd(char *out, size_t cap, const char *tpl, int rate, i
  * vwr_thread when the first frame arrives while CarPlay is shown, and killed IMMEDIATELY (process
  * group) by set_shown(0) so AppCamera can take the EMGD Xv overlay at once.
  * ===================================================================== */
-#define VWR_SLOTS 6
+#define VWR_SLOTS 12
 typedef struct { uint8_t *buf; size_t len; int is_frame; unsigned gen; } vwr_item_t;
 static pthread_mutex_t vwr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vwr_not_empty;
@@ -2766,14 +2766,17 @@ static int read_one_message(void)
 
 static void start_session(void)
 {
-    /* init sequence (node-CarPlay DongleDriver.start order) */
+    /* init sequence (node-CarPlay DongleDriver.start order; send screen_dpi both before & after Open
+     * plus inside T_BOXSETTINGS JSON so both older and newer CPC200-CCPA firmwares pick up cfg_dpi) */
     send_file_u32("/tmp/screen_dpi", cfg_dpi);
     send_open();
+    send_file_u32("/tmp/screen_dpi", cfg_dpi);
     send_file_u32("/tmp/night_mode", cfg_night);
     send_file_u32("/tmp/hand_drive_mode", cfg_hand);
     send_file_u32("/tmp/charge_mode", 1);
     send_file_str("/etc/box_name", "nodePlay");
     send_box_settings();
+    lg("screen config: %dx%d@%dfps dpi=%d", cfg_w, cfg_h, cfg_fps, cfg_dpi);
     send_command(C_WIFI_EN);
     send_command(cfg_wifi5 ? C_WIFI5 : C_WIFI24);
     send_command(cfg_boxmic == 2 ? C_PHONEMIC : cfg_boxmic ? C_BOXMIC : C_MIC);

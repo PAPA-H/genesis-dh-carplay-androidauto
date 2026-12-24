@@ -1369,7 +1369,7 @@ static int send_focus_if_shown(int on)
  * NEVER freeze audio, HUD, touch, or control pings. Never auto-downgrades HD -> 480p!
  * Flow control is the phone's own max_unacked=3 window: a packet is ACKed only after the decoder pipe took it,
  * so a slow decoder slows the phone down instead of overflowing this queue. */
-#define VWR_SLOTS 6
+#define VWR_SLOTS 12
 typedef struct {
     uint8_t *buf; size_t len; int is_frame; int is_idr; unsigned gen;
     int need_ack;
@@ -1389,9 +1389,9 @@ static volatile int video_res_enum = 2;       /* 2=1280x720 (HD), 1=800x480 (480
 static volatile int v_stats_reset = 1;
 static unsigned long v_wr_sum_ms, v_wr_max_ms, v_wr_cnt;
 static unsigned long v_drops, v_drops_sess;  /* since the last stats line / since the phone connected */
-#define V_PULSE_FIRST_MS    1000ULL          /* P-frames without an IDR for this long: ask for one ... */
-#define V_PULSE_REPEAT_MS   3000ULL          /* ... and again every 3s */
-#define V_PULSE_COOLDOWN_MS 2500ULL          /* but never two pulses closer than this, whoever asks */
+#define V_PULSE_FIRST_MS    4500ULL          /* wait for phone's natural IDR before VideoFocus pulse (avoids ch3 stop/start flicker!) */
+#define V_PULSE_REPEAT_MS   6000ULL          /* repeat pulse only if still stuck without IDR */
+#define V_PULSE_COOLDOWN_MS 5000ULL          /* never pulse closer than 5s, whoever asks */
 static int v_wait_next_idr = 0;
 static uint64_t v_wait_idr_ms = 0;
 static uint64_t v_last_idr_pulse_ms = 0;

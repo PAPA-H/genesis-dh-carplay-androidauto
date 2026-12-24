@@ -84,6 +84,8 @@ if [ ! -f /tmp/aa-audio-hw.txt ]; then
     (
       {
         echo "=== /etc/asound.conf ==="; cat /etc/asound.conf 2>/dev/null || true
+        echo "=== vr_chan ALSA defs ==="; grep -rn "vr_chan" /etc/asound* /usr/share/alsa/ /home/meego/.asoundrc 2>/dev/null | head -n 30 || true
+        echo "=== arecord -L ==="; arecord -L 2>/dev/null | head -n 40 || true
         echo "=== arecord -l ==="; arecord -l 2>/dev/null || true
         echo "=== aplay -l ==="; aplay -l 2>/dev/null || true
         echo "=== amixer -c 0 scontrols ==="; amixer -c 0 scontrols 2>/dev/null || true

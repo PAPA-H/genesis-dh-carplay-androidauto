@@ -132,6 +132,7 @@ kill_tree() {
     sleep 1; w=$((w + 1))
   done
   for tok in $ALL; do sig_if_same "$tok" KILL; done
+  resume_recorded_navi
 }
 cleanup() {
   [ -n "$CPID" ] && kill_tree "$CPID"

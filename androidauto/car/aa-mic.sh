@@ -28,7 +28,8 @@ PIDF = '/tmp/aa-mic-probe.pid'
 BEST = '/tmp/aa-mic-best-dev'
 PROBED = '/tmp/aa-mic-probed'
 IEC_DEV = 'plughw:0,1'      # needs the IEC958 Capture Switch (numid=10) while it records
-DEVS = [IEC_DEV] + ['plughw:1,0,%d' % i for i in range(6)] + ['plughw:0,0']
+# Stock AppVR opens 'plug:vr_chan' (/dev/snd/pcmC1D0c); probe it FIRST before raw subdevices!
+DEVS = ['plug:vr_chan', IEC_DEV] + ['plughw:1,0,%d' % i for i in range(6)] + ['plughw:0,0']
 MIN_PEAK = 32               # less than this is silence: an input that is not routed, or converter noise
 MAX_RMS = 6000              # rail-to-rail non-mic digital noise (e.g. plughw:1,0,3 rms=20852) is rejected
 OPEN_S = 0.80               # limit for arecord to open the device and deliver its first bytes (car: 0.16-0.37s)
@@ -120,7 +121,7 @@ def dump_hw_diag():
     except Exception:
         pass
     lg('cap_owners=%s' % (','.join(caps[:8]) if caps else 'none'))
-    for hdev in ('hw:1,0,0', 'hw:1,0,3', 'hw:0,0', 'hw:0,1'):
+    for hdev in ('plug:vr_chan', 'hw:1,0,0', 'hw:1,0,3', 'hw:0,0', 'hw:0,1'):
         out = ''
         try:
             p = start(['arecord', '--dump-hw-params', '-D', hdev, '-f', 'S16_LE', '-r', '48000', '-c', '1', '-d', '1', '/dev/null'], err_to_out=True)
@@ -193,10 +194,13 @@ def listen(dev, rate):
         be_rms = int(math.sqrt(sqb / float(n)))
     return 'ok', len(buf), peak, rms, be_peak, be_rms
 
-def is_valid_mic(rate, nbytes, peak, rms, be_peak, be_rms):
+def is_valid_mic(dev, rate, nbytes, peak, rms, be_peak, be_rms):
     exp = int(rate * 2 * LISTEN_S)
     min_b = max(640, int(exp * 0.25))
     max_b = int(exp * 1.65)
+    # Known broken-clock TDM noise subdevice (plughw:1,0,3 returns LE peak=32767 rms~20k even under CPU load)
+    if dev == 'plughw:1,0,3':
+        return False, 'le', 'known_noise_subdev(peak=%d rms=%d be_rms=%d)' % (peak, rms, be_rms)
     if nbytes < min_b:
         return False, 'le', 'truncated(bytes=%d<%d)' % (nbytes, min_b)
     if peak < MIN_PEAK:
@@ -204,6 +208,8 @@ def is_valid_mic(rate, nbytes, peak, rms, be_peak, be_rms):
     if nbytes > max_b:
         extra = (' be_peak=%d be_rms=%d' % (be_peak, be_rms)) if be_peak else ''
         return False, 'le', 'bad_rate(bytes=%d>%d)%s' % (nbytes, max_b, extra)
+    if peak >= 32000 and rms >= 10000:
+        return False, 'le', 'rail_noise(peak=%d rms=%d be_peak=%d be_rms=%d)' % (peak, rms, be_peak, be_rms)
     if rms > MAX_RMS:
         if be_peak >= MIN_PEAK and be_rms <= MAX_RMS:
             return True, 'be', 'valid_S16_BE(be_peak=%d be_rms=%d)' % (be_peak, be_rms)
@@ -224,7 +230,7 @@ signal.signal(signal.SIGINT, on_signal)
 put(PIDF, str(os.getpid()))
 try:
     iec = iec958()
-    lg('start v7.8, IEC958 Capture Switch=%s' % (iec or 'unknown (left alone)'))
+    lg('start v7.10b (plug:vr_chan first), IEC958 Capture Switch=%s' % (iec or 'unknown (left alone)'))
     dump_hw_diag()
     for rate in (16000, 48000):
         if best:
@@ -234,7 +240,7 @@ try:
                 toggled = True
                 lg('IEC958 Capture Switch set: %s' % (iec958('on') or 'no answer'))
             res, nbytes, peak, rms, be_peak, be_rms = listen(dev, rate)
-            ok, endi, why = is_valid_mic(rate, nbytes, peak, rms, be_peak, be_rms) if res == 'ok' else (False, 'le', res)
+            ok, endi, why = is_valid_mic(dev, rate, nbytes, peak, rms, be_peak, be_rms) if res == 'ok' else (False, 'le', res)
             lg('%-12s r=%-5d bytes=%-5d peak=%-5d rms=%-5d %s' % (dev, rate, nbytes, peak, rms, why))
             if ok and not best:
                 if endi == 'be':
@@ -325,9 +331,9 @@ case "$DEV" in
     REC_RATE=48000; DEV="${DEV#48000:}"
     ;;
 esac
-# Never use known bad-clock digital-noise subdevice plughw:1,0,3 at 16kHz LE (returns 3x rate rms=20852)
-if [ "$DEV" = "plughw:1,0,3" ] && [ "$REC_RATE" = "16000" ] && [ "$REC_FMT" = "S16_LE" ] && [ -z "${AAHU_MIC_DEV:-}" ] && [ ! -r /rw_data/aahu/mic-dev ]; then
-  DEV="plughw:1,0"
+# Never auto-use known bad-clock digital-noise subdevice plughw:1,0,3 (LE or BE false-positive)
+if [ "$DEV" = "plughw:1,0,3" ] && [ -z "${AAHU_MIC_DEV:-}" ] && [ ! -r /rw_data/aahu/mic-dev ]; then
+  DEV="plug:vr_chan"; REC_RATE=16000; REC_FMT=S16_LE
 fi
 
 if [ "$DEV" = "plughw:0,1" ] && command -v amixer >/dev/null 2>&1; then

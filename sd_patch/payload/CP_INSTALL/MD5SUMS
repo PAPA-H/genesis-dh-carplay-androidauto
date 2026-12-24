@@ -2,12 +2,12 @@
 03b09d7815e2792fbb511ea88eac0d2e  aa-hud.py
 ca968efcfde24262eb224b2ab6abe43b  aa-mix.py
 e9991e1dd2bce00d9c1619669045b7bb  cp-audio.sh
-764769074e5acb5be4aa05f21149101a  cp-mic.sh
+21a23065b497aa6875836049b4c95642  cp-mic.sh
 4cbed35b4d33df021c8fb9881c3a78fa  cp-video.sh
-5ef69f17eb7766dfd94ab95b0837ef5a  dh-ui.py
-8dccc17c3ff3167f2eb01bf69b529351  dhcp
+0b225ebf7502eaaf002fe4bd66a88ec5  dh-ui.py
+52b008cacd746cb59cc80f2fe91797c1  dhcp
 ec51d989272f71d4f3a0b877e7e80a63  dhcp.conf.example
 be9e7993edad89498f1b017b840e5aa5  install.sh
 1b929eec17a58f2f9d0277db546d23c3  run-dhcp.sh
-9d98c997115073463b75a87d48710b3e  start-cp.sh
+af44023c25d025c82e527ba8fb6e0504  start-cp.sh
 c15400cf09a12f13f97c15ae882ad042  uninstall.sh

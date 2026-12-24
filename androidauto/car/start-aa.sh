@@ -274,6 +274,8 @@ dump_oplog() {
         if [ ! -f /tmp/aa-audio-hw.txt ] || { [ -f /tmp/aa-mic-err.log ] && [ /tmp/aa-mic-err.log -nt /tmp/aa-audio-hw.txt ]; }; then
           {
             cat /etc/asound.conf 2>/dev/null || true
+            grep -rn "vr_chan" /etc/asound* /usr/share/alsa/ /home/meego/.asoundrc 2>/dev/null | head -n 30 || true
+            arecord -L 2>/dev/null | head -n 40 || true
             arecord -l 2>/dev/null || true
             aplay -l 2>/dev/null || true
             amixer -c 0 scontrols 2>/dev/null || true

@@ -78,9 +78,9 @@ case "$DEV" in
     REC_RATE=48000; DEV="${DEV#48000:}"
     ;;
 esac
-# Never use known bad-clock digital-noise subdevice plughw:1,0,3 at 16kHz LE (returns 3x rate rms=20852)
-if [ "$DEV" = "plughw:1,0,3" ] && [ "$REC_RATE" = "16000" ] && [ "$REC_FMT" = "S16_LE" ] && [ -z "${DHCP_MIC_DEV:-}" ] && [ ! -r /rw_data/dhcp/mic-dev ] && [ ! -r /rw_data/aahu/mic-dev ]; then
-  DEV="plughw:1,0"
+# Never auto-use known bad-clock digital-noise subdevice plughw:1,0,3 (LE or BE false-positive)
+if [ "$DEV" = "plughw:1,0,3" ] && [ -z "${DHCP_MIC_DEV:-}" ] && [ ! -r /rw_data/dhcp/mic-dev ] && [ ! -r /rw_data/aahu/mic-dev ]; then
+  DEV="plug:vr_chan"; REC_RATE=16000; REC_FMT=S16_LE
 fi
 
 # Enable IEC958 Capture Switch ONLY when card 0 numid=10 is confirmed to be IEC958 and currently off.

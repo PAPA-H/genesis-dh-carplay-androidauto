@@ -676,16 +676,13 @@ def find_verified_pid(proc_name):
     return 0
 
 def _navi_pause_enabled():
-    # Opt-in only ('enable-navi-pause'): AppNavi feeds the smart cruise with map/camera data once per second
-    # (LgeDBus_NaviSCCDateSend), so freezing it also cuts that. By default only what collides is suppressed instead:
-    # its voice (dhcp keeps the audio device) and its HUD speed limit icon (hud_quiet).
+    # Default ON (user-approved): freezing background AppNavi frees ~39% Atom CPU & stops OEM map/voice
+    # contention while AA/CarPlay is on screen; resumed immediately on stock screen, AppCamera, or exit.
+    # Opt-out kill-switch: drop an empty 'disable-navi-pause' file in AA_INSTALL / CP_INSTALL (or /rw_data/*).
     for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
         if os.path.exists(d + 'disable-navi-pause') or os.path.exists(d + 'disable-navi-pause.txt'):
             return False
-    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
-        if os.path.exists(d + 'enable-navi-pause') or os.path.exists(d + 'enable-navi-pause.txt'):
-            return True
-    return False
+    return True
 
 # The bus watcher touches this file whenever UIStateManagerDaemon asks any stock app to come to the front
 # (afw event 2). AppNavi is woken right then, so a screen change (reverse camera too) never waits for a frozen app.
@@ -2327,6 +2324,37 @@ class LogTailer(object):
         except Exception:
             return []
 
+def _cp_log_has_live_phone(path):
+    # Backscan current dhcp session in dhcp.log so dh-ui never misses a 'phone plugged' / 'phase 8'
+    # logged during the ~1s startup race before LogTailer opened the file at EOF.
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        sz = os.path.getsize(path)
+        f = open(path, 'rb')
+        try:
+            if sz > 16384:
+                f.seek(sz - 16384)
+            raw = f.read(16384)
+        finally:
+            f.close()
+        if not isinstance(raw, str):
+            raw = raw.decode('ascii', 'ignore')
+        lines = raw.splitlines()
+        start_idx = 0
+        for i, ln in enumerate(lines):
+            if ('start from ' in ln) or ('waiting for CarLinkit dongle' in ln):
+                start_idx = i
+        plugged = False
+        for ln in lines[start_idx:]:
+            if re.search(r'\bdongle command 3\b', ln) or ('phone unplugged' in ln) or ('phone disconnected' in ln) or ('session ended' in ln):
+                plugged = False
+            elif ('phone plugged' in ln) or ('carplay connected' in ln) or ('phase 8 (streaming)' in ln):
+                plugged = True
+        return plugged
+    except Exception:
+        return False
+
 def main():
     log('starting v7.10 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off')))
@@ -2600,7 +2628,7 @@ def main():
     last_usb_check = 0.0
     was_connected = False
     prev_connected = False
-    auto_activate_pending = False
+    auto_activate_pending = (MODE == 'cp' and _cp_log_has_live_phone(DAEMON_LOG))
     camera_resume_pending = False
     camera_resume_at = 0.0
     camera_exit_cls = ''
@@ -2618,6 +2646,7 @@ def main():
     gst_scan_cached = False
     vid_lost_since = 0.0
     prev_real_video = 0
+    scan_had_xev = True
     last_cls_audit_ts = 0.0
     last_cfg_wake_ts = 0.0
     # X11 passive grab ONLY for the 6 DIS nav keys (Click 82, Back 36, Tilt 72/80/75/77 -> evdev + 8)
@@ -2793,15 +2822,15 @@ def main():
                 elif ev.window == root and ev.type == 2:
                     note_dis_keypress(ev)
 
-            # Tail dhcp.log chronologically for CarPlay Exit, iPhone disconnect, & fresh iPhone connect
+            # Tail dhcp.log chronologically for CarPlay Exit, iPhone disconnect, & fresh iPhone connect/streaming
             cp_ev = ''
             if tailer is not None:
                 for line in tailer.poll_lines():
                     if re.search(r'\bdongle command 3\b', line):
                         cp_ev = 'exit_manual'
-                    elif ('phone unplugged' in line) or ('phone disconnected' in line):
+                    elif ('phone unplugged' in line) or ('phone disconnected' in line) or ('session ended' in line):
                         cp_ev = 'unplugged'
-                    elif ('phone plugged' in line) or ('carplay connected' in line):
+                    elif ('phone plugged' in line) or ('carplay connected' in line) or ('phase 8 (streaming)' in line):
                         cp_ev = 'plugged'
             cp_exit_requested = (cp_ev in ('exit_manual', 'unplugged'))
             cp_exit_manual = (cp_ev == 'exit_manual')
@@ -2816,8 +2845,8 @@ def main():
                 else:
                     cp_unplug_ts = time.time()
             elif cp_phone_plugged and MODE == 'cp':
-                # Only clear aa_manual_exit if phone was disconnected >=60s (ignore brief dongle dropouts)
-                if cp_unplug_ts > 0.0 and (time.time() - cp_unplug_ts >= 60.0):
+                # Clear aa_manual_exit on fresh phone reconnect (>=5s after disconnect/unplug) so CarPlay auto-switches like AA
+                if cp_unplug_ts > 0.0 and (time.time() - cp_unplug_ts >= 5.0):
                     aa_manual_exit = False
                 cp_unplug_ts = 0.0
 
@@ -2924,10 +2953,17 @@ def main():
                 if viewable:
                     top_view_win = w
 
-                # SAFETY-CRITICAL: NEVER bypass or cache WM_CLASS on ANY visible fullscreen window (including
-                # prev_real_video in case of XID reuse/rename): AppCamera must ALWAYS be detected on this very scan!
+                # SAFETY-CRITICAL: Re-query WM_CLASS uncached on any X11 hierarchy event (scan_had_xev, which
+                # wakes immediately on AppCamera Map/Create/Configure), on unknown/non-stock/AppCamera windows,
+                # and on every 1 Hz audit; reuse cache on quiet idle ticks to save ~15% Atom CPU + Xorg load.
                 is_full = (attr.width >= SCR_W - 80 and attr.height >= SCR_H - 40)
-                wpair = None if (viewable and is_full) else win_cls_cache.get(w)
+                cached_pair = win_cls_cache.get(w)
+                need_fresh_cls = (
+                    (not cached_pair) or scan_had_xev or do_cls_audit
+                    or ('AppCamera' in cached_pair)
+                    or (cached_pair[0] not in KNOWN_STOCK_CLASSES and cached_pair[1] not in KNOWN_STOCK_CLASSES)
+                )
+                wpair = None if (viewable and is_full and need_fresh_cls) else cached_pair
                 if not wpair:
                     c_cls, c_name = x_get_classes(dpy, w)
                     if c_cls or c_name:
@@ -3369,27 +3405,34 @@ def main():
                 if vol_state['mapped']:
                     hide_vol()
 
-            # Event-driven wait on X11 fd (SubstructureNotifyMask wakes in <=40ms on AppCamera / app switches;
-            # throttles background ConfigureNotify spam from hidden stock apps so dh-ui stays <2% CPU!)
+            # Event-driven wait on X11 fd (SubstructureNotifyMask wakes in <5ms on AppCamera / app switches;
+            # 0.35s quiet idle interval while video is steady cuts dh-ui + Xorg CPU from ~20% down to <3%!).
             libx.XFlush(dpy)
-            wait_s = 0.08 if (vol_state['mapped'] or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0) else 0.10
+            scan_had_xev = False
+            if vol_state['mapped'] or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0 or auto_activate_pending or camera_resume_pending or (user_active and not state['ui_shown']):
+                wait_s = 0.08
+            elif state['ui_shown']:
+                wait_s = 0.35
+            else:
+                wait_s = 0.25
             if x_fd >= 0:
                 end_w = time.time() + wait_s
                 while state['running']:
                     check_front_request()
                     if state['aa_navi_dirty'] or state['trigger_deactivate'] or state['trigger_activate']:
+                        scan_had_xev = True
                         break
                     rem = end_w - time.time()
                     if rem <= 0.0:
                         break
                     if libx.XPending(dpy) == 0:
                         try:
-                            rw, _, _ = select.select([x_fd], [], [], rem)
+                            rw, _, _ = select.select([x_fd], [], [], min(rem, 0.12))
                         except Exception:
                             time.sleep(min(rem, 0.05))
                             break
                         if not rw:
-                            break
+                            continue
                     # Check if pending X11 events include any external window or Expose/ButtonRelease
                     ext_ev = False
                     while libx.XPending(dpy) > 0:
@@ -3422,10 +3465,11 @@ def main():
                                         ext_ev = True
                                     else:
                                         now_cfg = time.time()
-                                        if (now_cfg - last_cfg_wake_ts >= 0.12) or (now_cfg < last_cfg_wake_ts):
+                                        if (now_cfg - last_cfg_wake_ts >= 0.25) or (now_cfg < last_cfg_wake_ts):
                                             last_cfg_wake_ts = now_cfg
                                             ext_ev = True
                     if ext_ev:
+                        scan_had_xev = True
                         break
             else:
                 time.sleep(wait_s)
