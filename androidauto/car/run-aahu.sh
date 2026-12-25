@@ -22,6 +22,7 @@ done
 [ -z "${XAUTHORITY:-}" ] && [ -r /home/meego/.Xauthority ] && export XAUTHORITY=/home/meego/.Xauthority
 [ -f "$D/aahu.conf" ] && . "$D/aahu.conf"
 [ -n "${AAHU_DPI:-}" ] && export AAHU_DPI
+[ -n "${AAHU_MIXVIDEO:-}" ] && export AAHU_MIXVIDEO
 echo "$(date) start from $D; X: DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY (from ${FOUND_APP:-none})" >&2
 
 GST_DIR="$D/.gst"
@@ -52,11 +53,20 @@ if [ ! -f /tmp/aa-gst-probed ]; then
     printf '%s\n' "$FFINS" | grep -q 'max-threads' && DEC_OPT="max-threads=2"
     printf '%s\n' "$FFINS" | grep -q 'direct-rendering' && DEC_OPT="${DEC_OPT:+$DEC_OPT }direct-rendering=true"
     printf '%s' "$DEC_OPT" > /tmp/aa-gst-dec.opt.tmp 2>/dev/null && mv -f /tmp/aa-gst-dec.opt.tmp /tmp/aa-gst-dec.opt 2>/dev/null
-    HAS_VD=0; HAS_VDL=0; HAS_MIX=0
+    HAS_VD=0; HAS_VDL=0; HAS_MIXDEC=0; HAS_MIXSINK=0
     gst-inspect-0.10 vaapidecode >/dev/null 2>&1 && HAS_VD=1
     gst-inspect-0.10 vaapidownload >/dev/null 2>&1 && HAS_VDL=1
-    gst-inspect-0.10 mixvideoplugin >/dev/null 2>&1 && HAS_MIX=1
-    echo "$(date 2>/dev/null) boot probe: vaapidecode=$HAS_VD vaapidownload=$HAS_VDL mixvideo=$HAS_MIX dec_opt='$DEC_OPT'" >> "$VLOG" 2>/dev/null
+    if [ -e "$GST_DIR/libgstmixvideoplugin.so" ]; then
+      gst-inspect-0.10 MixVideoDecoderH264 >/dev/null 2>&1 && HAS_MIXDEC=1
+      gst-inspect-0.10 MixVideoSink >/dev/null 2>&1 && HAS_MIXSINK=1
+    fi
+    echo "$(date 2>/dev/null) boot probe: vaapidecode=$HAS_VD vaapidownload=$HAS_VDL mixdec=$HAS_MIXDEC mixsink=$HAS_MIXSINK dec_opt='$DEC_OPT'" >> "$VLOG" 2>/dev/null
+    if [ "$HAS_MIXDEC" = 1 ] && [ "$HAS_MIXSINK" = 1 ]; then
+      : > /tmp/aa-has-mixvideo 2>/dev/null
+      gst-inspect-0.10 MixVideoSink 2>/dev/null | grep -E 'Factory Details:|Long name:|sync|force-aspect|window|fullscreen|color|colorkey|overlay|port|display' | head -n 16 >> "$VLOG" 2>/dev/null || true
+    else
+      rm -f /tmp/aa-has-mixvideo
+    fi
     if [ "$HAS_VD" = 1 ] && [ "$HAS_VDL" = 1 ]; then
       : > /tmp/aa-has-vaapi 2>/dev/null
       echo "gst probe: vaapidecode+vaapidownload present (HD VA-API eligible), dec_opt='$DEC_OPT'" >&2

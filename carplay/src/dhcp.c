@@ -681,6 +681,17 @@ static void read_active_dec_backend(char *out, size_t sz)
     fclose(f);
 }
 
+static void arm_mixvideo_fallback(const char *reason)
+{
+    FILE *ff = fopen("/tmp/cp-mixvideo-failed.tmp", "w");
+    if (ff) {
+        int ok = (fprintf(ff, "%s\n", reason) > 0 && fflush(ff) == 0);
+        int frc = fclose(ff);
+        if (ok && frc == 0) rename("/tmp/cp-mixvideo-failed.tmp", "/tmp/cp-mixvideo-failed");
+    }
+    lg("MixVideo HW decode disabled (%s) -> falling back to dh-h264dec", reason);
+}
+
 static void arm_nativedec_gst_only(const char *reason)
 {
     FILE *ff = fopen("/tmp/cp-nativedec-failed.tmp", "w");
@@ -922,7 +933,9 @@ static void vwr_handle_sink_failure(int *vfd_p, pid_t *vpid_p, unsigned long *ok
     if (!intentional) {
         char backend[32];
         read_active_dec_backend(backend, sizeof backend);
-        if (strcmp(backend, "native") == 0 && access("/tmp/cp-nativedec-failed", F_OK) != 0) {
+        if (strcmp(backend, "mixvideo") == 0 && access("/tmp/cp-mixvideo-failed", F_OK) != 0) {
+            arm_mixvideo_fallback(werr == -2 ? "stall_3s" : "sink_exit");
+        } else if (strcmp(backend, "native") == 0 && access("/tmp/cp-nativedec-failed", F_OK) != 0) {
             if (werr != -2 && sink_rc == 31) {
                 /* dh-h264dec asked for a transient stream restart: keep it, unless it never recovers */
                 pthread_mutex_lock(&vwr_lock);
@@ -2502,13 +2515,33 @@ static struct {
     uint64_t man_ms, dist_ms;                   /* arrival time of the last maneuver / distance message */
     char road[256];                             /* hex of UTF-8, "-" = none */
     int dist_up;                /* the distance has jumped up and no turn has claimed it yet */
-} hn = { -1, -1, 0, 0, 0, "-", 0 };
+    int dist_valid;             /* 1 once a distance belonging to the current maneuver has been received */
+    char dest[256], eta[256];
+    long dest_m, dest_sec;
+} hn = { -1, -1, 0, 0, 0, "-", 0, 0, "-", "-", -1, -1 };
 
-static void hud_nav_forget(void) { hn.man = -1; hn.dist = 0; hn.dist_up = 0; hn.man_ms = hn.dist_ms = 0; strcpy(hn.road, "-"); }
+static struct {
+    char song[256], artist[256], app[256];
+    long dur;
+    int time_ms;
+} cm = { "-", "-", "-", -1, 0 };
+
+static void hud_media_forget(void)
+{
+    strcpy(cm.song, "-"); strcpy(cm.artist, "-"); strcpy(cm.app, "-");
+    cm.dur = -1; cm.time_ms = 0;
+}
+
+static void hud_nav_forget(void)
+{
+    hn.man = -1; hn.dist = 0; hn.dist_up = 0; hn.dist_valid = 0; hn.man_ms = hn.dist_ms = 0;
+    strcpy(hn.road, "-"); strcpy(hn.dest, "-"); strcpy(hn.eta, "-");
+    hn.dest_m = -1; hn.dest_sec = -1;
+}
 
 static void hud_nav_reset(void)
 {
-    hn.status = -1; hud_nav_forget();
+    hn.status = -1; hud_nav_forget(); hud_media_forget();
     if (hud_fd >= 0) hud_send("reset\n");
 }
 
@@ -2613,6 +2646,7 @@ static void hud_nav_json(const uint8_t *p, size_t n)
     if (resync) { hud_resync = 0; hud_send("status 1\n"); }
     int has_road = json_str_hex(j, "NaviRoadName", road, sizeof road);
     int has_man = json_int(j, "NaviManeuverType", &v);
+    int prev_man = hn.man;
     uint64_t now = mono_ms();
     if (has_man) {
         /* The dongle may send the turn after the next one right behind the current one (public CPC200-CCPA notes:
@@ -2630,15 +2664,75 @@ static void hud_nav_json(const uint8_t *p, size_t n)
     int has_dist = json_int(j, "NaviRemainDistance", &v) && v >= 0;
     if (has_dist) {
         if (v > hn.dist) hn.dist_up = 1;
-        hn.dist = v; hn.dist_ms = now;
+        hn.dist = v; hn.dist_ms = now; hn.dist_valid = 1;
     }
     /* At a turn change the new distance (a jump up) comes before the new maneuver: show both together at once.
      * Without that jump the last distance belongs to the old turn and is not used again. */
-    else if (has_man && hn.dist_up && now - hn.dist_ms < 2000) has_dist = 1;
+    else if (has_man && hn.dist_up && now - hn.dist_ms < 2000) {
+        has_dist = 1;
+        hn.dist_valid = 1;
+    } else if (has_man && hn.man != prev_man) {
+        hn.dist_valid = 0;
+    }
     if (has_man) hn.dist_up = 0;
-    if ((has_man || has_road || resync) && hn.man >= 0)
-        hud_send("mturn %d 0 0 %s - -\n", cp_to_aa_man[hn.man], hn.road);
-    if (has_dist && hn.man >= 0) hud_send("mdist %ld 0 0 0 0 - -\n", hn.dist);
+    char dest[256], eta[256];
+    int has_dest = (json_str_hex(j, "NaviDestinationName", dest, sizeof dest) ||
+                    json_str_hex(j, "NaviDestName", dest, sizeof dest));
+    if (has_dest) strcpy(hn.dest, dest);
+    int has_eta = json_str_hex(j, "NaviEta", eta, sizeof eta);
+    if (has_eta) strcpy(hn.eta, eta);
+    long vdm = -1, vds = -1;
+    int has_dm = (json_int(j, "NaviDistanceToDestination", &vdm) ||
+                  json_int(j, "NaviDestRemainDistance", &vdm) ||
+                  json_int(j, "NaviDestinationDistance", &vdm));
+    if (has_dm && vdm >= 0) hn.dest_m = vdm;
+    int has_ds = (json_int(j, "NaviTimeToDestination", &vds) ||
+                  json_int(j, "NaviDestRemainTime", &vds) ||
+                  json_int(j, "NaviDestinationTime", &vds));
+    if (has_ds && vds >= 0) hn.dest_sec = vds;
+    if ((has_man || has_road || has_dest || resync) && hn.man >= 0)
+        hud_send("mturn %d 0 0 %s - %s\n", cp_to_aa_man[hn.man], hn.road, hn.dest);
+    if ((has_dist || ((has_dm || has_ds || has_eta) && hn.dist_valid)) && hn.man >= 0)
+        hud_send("mdist %ld 0 %ld %ld 0 - %s\n", hn.dist, hn.dest_m, hn.dest_sec, hn.eta);
+    free(j);
+}
+
+/* Forward CarPlay media JSON (T_MEDIA type=1) to aa-hud.py for cluster iPod media display (0x114 + 0x48F). */
+static void hud_media_json(const uint8_t *p, size_t n)
+{
+    if (!hud_cmd || n == 0 || n > 65536) return;
+    char *j = malloc(n + 1);
+    if (!j) return;
+    memcpy(j, p, n); j[n] = 0;
+    char song[256], artist[256], app[256];
+    int has_song = json_str_hex(j, "MediaSongName", song, sizeof song);
+    int has_art  = json_str_hex(j, "MediaArtistName", artist, sizeof artist);
+    int has_app  = json_str_hex(j, "MediaAPPName", app, sizeof app);
+    if (has_song) strcpy(cm.song, song);
+    if (has_art)  strcpy(cm.artist, artist);
+    if (has_app)  strcpy(cm.app, app);
+    long dur = -1, ptime = -1, pstat = -1;
+    int has_dur  = json_int(j, "MediaSongDuration", &dur);
+    int has_pt   = json_int(j, "MediaSongPlayTime", &ptime);
+    /* Support both LIVI/CPC200-CCPA captured key ("MediaPlayStatus") and alias ("MediaSongPlayStatus") */
+    int has_pst  = (json_int(j, "MediaPlayStatus", &pstat) ||
+                    json_int(j, "MediaSongPlayStatus", &pstat));
+    /* CarLinkit dongles report duration/playtime in ms on modern firmwares (normal songs < 3600s, >= 4000ms) */
+    if ((has_dur && dur > 3600) || (has_pt && ptime > 3600)) cm.time_ms = 1;
+    if (cm.time_ms) {
+        if (has_dur && dur > 0) dur /= 1000;
+        if (has_pt && ptime > 0) ptime /= 1000;
+    }
+    if (has_dur && dur >= 0) cm.dur = dur;
+    if ((has_song || has_art || has_dur) && (strcmp(cm.song, "-") != 0 || strcmp(cm.artist, "-") != 0)) {
+        hud_send("mmeta %s %s %s %ld\n", cm.song, cm.artist, cm.app, cm.dur);
+    }
+    if (has_pst || has_pt || has_app) {
+        /* Map CarLinkit MediaPlayStatus (1=playing, 0=paused) -> AA convention (2=PLAYING, 3=PAUSED) */
+        int st = -1;
+        if (has_pst) st = (pstat == 1) ? 2 : 3;
+        hud_send("mstat %d %ld %s\n", st, has_pt ? ptime : -1L, cm.app);
+    }
     free(j);
 }
 
@@ -2648,7 +2742,10 @@ static void handle_media(const uint8_t *p, uint32_t n)
     uint32_t type = get_u32(p);
     if (type == 1 && n > 5) {
         /* JSON (drop trailing NUL) */
-        lg("media: %.*s", (int)(n - 5), (const char *)(p + 4));
+        size_t jlen = n - 4;
+        while (jlen > 0 && p[4 + jlen - 1] == '\0') jlen--;
+        lg("media: %.*s", (int)jlen, (const char *)(p + 4));
+        hud_media_json(p + 4, jlen);
     } else if (type == 3) {
         vlg("media: album cover %u bytes", n - 4);
     } else if (type == 200 && n > 4) {

@@ -55,6 +55,38 @@ if [ "$ACT_RES" = "720p" ] \
   exit 1
 fi
 
+# 1b. Opt-in stock Intel EMGD HW H.264 pipeline (MixVideoDecoderH264 ! MixVideoSink sync=false).
+#     Enable via /rw_data/aahu/enable-mixvideo, /navi/AA_INSTALL/enable-mixvideo, or AAHU_MIXVIDEO=1.
+#     Auto-blacklists for the rest of this boot (/tmp/aa-mixvideo-failed) and falls back to dh-h264dec
+#     if gst-launch crashes, exits quickly (<5s) without SIGTERM/SIGINT, or stalls (3s watchdog in aahu).
+MIX_REQ=0
+if [ "${AAHU_MIXVIDEO:-0}" = "1" ] \
+   || [ -e /rw_data/aahu/enable-mixvideo ] \
+   || [ -e /navi/AA_INSTALL/enable-mixvideo ]; then
+  MIX_REQ=1
+fi
+if [ "$MIX_REQ" = 1 ] \
+   && [ ! -f /tmp/aa-mixvideo-failed ] \
+   && [ ! -e /rw_data/aahu/disable-hwdec ] \
+   && [ ! -e /navi/AA_INSTALL/disable-hwdec ] \
+   && { [ -f /tmp/aa-has-mixvideo ] || [ ! -f /tmp/aa-gst-probed ]; }; then
+  T0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+  set_active_dec mixvideo
+  echo "$(date 2>/dev/null) trying opt-in MixVideo ($ACT_RES): h264parse ! MixVideoDecoderH264 ! MixVideoSink sync=false" >> "$VLOG" 2>/dev/null
+  nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! h264parse ! video/x-h264 ! MixVideoDecoderH264 ! MixVideoSink sync=false 2>>"$VLOG"
+  RC=$?
+  T1=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+  DT=$((T1 - T0))
+  # Exit 0/130/143 may be a clean intentional stop (HOME/camera/disconnect); unintentional rc=0
+  # is always blacklisted by aahu.c (which knows intentional==0), while non-zero crashes blacklist here too.
+  case "$RC" in
+    0|130|143) exit 0 ;;
+  esac
+  printf 'mixvideo_rc=%s_dt=%s\n' "$RC" "$DT" > /tmp/aa-mixvideo-failed.tmp 2>/dev/null && mv -f /tmp/aa-mixvideo-failed.tmp /tmp/aa-mixvideo-failed 2>/dev/null || true
+  echo "$(date 2>/dev/null) MixVideo failed (rc=$RC dt=${DT}s) -> blacklisted for boot, falling back to dh-h264dec" >> "$VLOG" 2>/dev/null
+  exit 1
+fi
+
 # 2. Try standalone native FFmpeg 4.4.9 SSSE3 + XvShm decoder (BOTH 720p and 480p)
 if [ -x "$D/dh-h264dec" ] \
    && [ ! -f /tmp/aa-nativedec-failed ] \

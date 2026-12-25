@@ -566,7 +566,10 @@ def _hud_quiet_main(hud_py, log_path, off_files):
                 last = fr[2]
                 if on and last != HUD_ICON_OFF:
                     if disabled():
-                        on = False      # switched off while running: stock icons pass from now on
+                        c.send_frame(HUD_ICON_ID, last)
+                        on = False      # switched off while running: restore & let stock icons pass
+                        say('stock speed limit icon restored (disabled mid-session)')
+                        hidden = 0
                         continue
                     c.send_frame(HUD_ICON_ID, HUD_ICON_OFF)
                     hidden += 1
@@ -915,9 +918,15 @@ def clear_stock_hud():
 
 _quiet = {'proc': None, 'on': False, 'retry': 0.0, 'hidden': 0.0}
 if MODE == 'cp':
-    HUD_OFF_FILES = ['/rw_data/dhcp/disable-hud', '/navi/CP_INSTALL/disable-hud']
+    HUD_OFF_FILES = [
+        '/rw_data/dhcp/disable-hud', '/navi/CP_INSTALL/disable-hud',
+        '/rw_data/dhcp/disable-hud-speed-hide', '/navi/CP_INSTALL/disable-hud-speed-hide',
+    ]
 else:
-    HUD_OFF_FILES = ['/rw_data/aahu/disable-hud', '/navi/AA_INSTALL/disable-hud']
+    HUD_OFF_FILES = [
+        '/rw_data/aahu/disable-hud', '/navi/AA_INSTALL/disable-hud',
+        '/rw_data/aahu/disable-hud-speed-hide', '/navi/AA_INSTALL/disable-hud-speed-hide',
+    ]
 
 def _own_hud_py():
     dirs = (MODE == 'cp') and ('dhcp', 'aahu') or ('aahu', 'dhcp')
@@ -3268,7 +3277,7 @@ def main():
 
                 if viewable and gst_running and wname and (w not in initial_wins) and (w not in tagged_vaapi):
                     wnl = wname.lower()
-                    is_gst_like = ('vaapi' in wnl) or ('gstreamer' in wnl) or (wnl.startswith('gst'))
+                    is_gst_like = ('vaapi' in wnl) or ('gstreamer' in wnl) or ('mixvideo' in wnl) or (wnl.startswith('gst'))
                     if is_gst_like and (not wname.startswith('gst-launch')) and attr.width >= 320 and attr.height >= 240:
                         libx.XStoreName(dpy, w, b'gst-launch-0.10')
                         libx.XMoveResizeWindow(dpy, w, 0, 0, SCR_W, SCR_H)

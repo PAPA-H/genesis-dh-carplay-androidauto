@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.0.1`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.1.0`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -38,7 +38,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.0.1.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.1.0.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -80,8 +80,11 @@
 | AA·CarPlay 중 CPU-0 코어 고정(`sched_setaffinity`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-cpu-pin` |
 | CarPlay HUD 길 안내 끄기 | `dhcp.conf`에 `DHCP_HUD=0` *(2023+ 동글 펌웨어 지원, 2022.04 구형은 미지원)* |
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
+| HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
+| 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-cluster-media` |
+| 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 (실험) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
-| CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=160` *(기본값 `160`)* / AA: `AAHU_DPI=160` *(80~320, 기본값 `160`)* |
+| CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=180` *(기본값 `180`)* / AA: `AAHU_DPI=180` *(80~320, 기본값 `180`)* |
 | CarPlay 디코더 옵션 변경 | `dhcp.conf`에 `DHCP_DEC_OPTS="-t 1 -l default"` *(기본값; 시험용 2스레드는 `-t 2 -T frame -l default`)* |
 | CarPlay 블루투스 직결 모드 (순정 BT 오디오·HFP 마이크) | `dhcp.conf`에 `DHCP_BT_AUDIO=1` |
 | 화면 우측 상단 볼륨 바 다시 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `show-volpill` |
@@ -115,7 +118,7 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-25 R1.0.1 (v8.1)` / `dhcp 2026-12-25 R1.0.1 (v8.1)` / `imirror 2026-12-23 v1.5`
+* **최신 버전**: `aahu 2026-12-25 R1.1.0 (v8.2)` / `dhcp 2026-12-25 R1.1.0 (v8.2)` / `imirror 2026-12-23 v1.5`
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
@@ -124,23 +127,38 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `R1.0.1`)
+## 🙏 참고 및 감사의 글 (Acknowledgements)
 
-### 한눈에 보기 (`R1.0.1` 정식 릴리즈 현황)
+본 프로젝트의 **`R1.1.0`** 고도화(HUD 목적지·남은 거리/시간·300m 정밀 게이지, 계기판 iPod 미디어 표시 및 비례폭 마키 스크롤, 순정 경로탐색 `0x09` 일시정지·`status 0` 400ms 디바운스, 그리고 2014 DH 순정 `MixVideoDecoderH264 ! MixVideoSink` 하드웨어 가속 활용 단서)는 **2018년식 제네시스 G80 순정 GCS를 2014~2015 DH에 이식해 실차 검증 결과를 오픈소스로 공개해 주신 [`emrdole-kr/genesis-dh-g80-gcs-aa`](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa) (MIT License)** 프로젝트의 연구 성과와 실차 프로토콜 분석을 깊이 참고하여 우리 순정 비침습(`aahu` + `dhcp` + `aa-hud.py`) 아키텍처에 맞게 독자 재구현했습니다.
+
+귀중한 실차 분석과 프로토콜 지식을 커뮤니티에 아낌없이 공유해 주신 **`emrdole-kr`** 님께 진심으로 감사드립니다.
+
+---
+
+## ✅ 지금까지 개선된 내용 (`v1` → `R1.1.0`)
+
+### 한눈에 보기 (`R1.1.0` 정식 릴리즈 현황)
 
 | 항목 | 바뀐 점 | 실차 확인 |
 |---|---|---|
-| Android Auto / CarPlay 720p 영상 & 배율 | 네이티브 `dh-h264dec` + `AppNavi nice +10` + `CPU 0` 동일 코어 고정 + **AA·CarPlay DPI 160 통일** | ✅ 정상 (`R1.0.1` 실차 확인 중) |
+| Android Auto / CarPlay 720p 영상 & 배율 | 네이티브 `dh-h264dec` + `AppNavi nice +10` + `CPU 0` 고정 + **AA·CarPlay DPI 180 통일** + **순정 `MixVideo` HW 가속 opt-in(`enable-mixvideo`, 자동 폴백 포함)** | ✅ 적용 (`R1.1.0`) |
+| 순정 HUD 확장 안내 (AA · CarPlay 공용) | 회전 화살표·도로명 + **목적지명(`0x49B F4`)·남은 거리/시간/실시간 나침반(`0x0506`)·300m 정밀 게이지·`0x09` 경로탐색 20초 양보·400ms 디바운스** + 제한속도 아이콘 독립 스위치(`disable-hud-speed-hide`) | ✅ 적용 (`R1.1.0`) |
+| 계기판 iPod 미디어 표시 (AA · CarPlay 공용) | **곡 제목·가수·실시간 재생시간(`0x0114`+`0x048F`) + 비례폭 마키 스크롤 + 정확한 KS X 1001 2,350자 한글 필터 + 순정 라디오/BT 양보** (`disable-cluster-media`로 끄기 가능) | ✅ 적용 (`R1.1.0`) |
 | 안전주행 경고음 & 순정 내비 음성 겹침 차단 | `aa-mix.py` root 비동기 `Line-Out(numid=3)` 자동 언뮤트 + `plughw:0,0` 가드로 안전주행 과속음 무음·겹침 차단 | ✅ 적용 (`R1.0.1`) |
 | 핸들 음성버튼 (Siri / Gemini) & 키 보호 | `event1 code=59` 직접 라우팅 + VR 직후 배경 `AppNavi` 1회 흡수(전화/라디오/홈/카메라 보호) + 비전환 키(65) FPS 드롭 방지 | ✅ 적용 (`R1.0.1`) |
-| 순정 HUD 연동 (Android Auto) | 회전 화살표·남은 거리·도로명 표시 + AA·CarPlay 중 순정 제한속도 아이콘(`0x01E5`) 숨김·복원 | ✅ 정상 |
 | 후방카메라·스마트 크루즈(SCC) 안전성 | 후진 시 `<=100ms` 최우선 전환, `AppNavi` 무중단(`nice +10`)으로 SCC 도로정보 유지·중복 실행 0건 | ✅ 정상 (`R1.0.0`) |
 | 상단 아이콘 버튼 & 볼륨 바 숨김 | 순정 홈 버튼과 같은 은색 아이콘 버튼 적용, 화면 볼륨 바 기본 숨김 | ✅ 정상 |
 | 차량 내장 마이크 (`plughw:1,0,3` + GPIO) | I2S 클럭(`0x741b`/`0x741c`) 7ms 안전 복구·순정 `card 1` 보호·`p=4096` 진단. BT 직결(`DHCP_BT_AUDIO=1`)은 순정 HFP 마이크 사용 | 🔧 진행 중 *(루프 마이크 경로 진단 중)* |
-| CarPlay HUD 길 안내 & 화면 배율 (`DPI`) | `DHCP_DASHINFO=7` · `DHCP_DPI=160` 구현 완료 | ⚠️ 동글 펌웨어 의존 *(2022.04 구형은 미지원, 2023+ 필요)* |
+| CarPlay HUD 길 안내 & 화면 배율 (`DPI`) | `DHCP_DASHINFO=7` · `DHCP_DPI=180` · `hn.dist_valid` 거리 정합성 보강 | ⚠️ 동글 펌웨어 의존 *(2022.04 구형은 미지원, 2023+ 필요)* |
 | 동글 없는 iPhone USB 미러링 (`imirror`) | USB 직결 + Valeria 720p 미러링 | ⚠️ iOS 16 이하 *(iOS 17/18 Apple USB 차단)* |
 
 ### 버전별 상세
+
+* **기능 확장 릴리즈 (`R1.1.0` · 2018 G80 순정 이식 [`emrdole-kr`](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa) 참고 · Codex `gpt-6-astra xhigh` · Claude `opus` 2회 교차검증 완료)**:
+  * **순정 Intel EMGD HW H.264 가속(`MixVideoDecoderH264 ! MixVideoSink`) 프로브 수정 및 opt-in 지원 (`run-aahu.sh`, `aa-video.sh`, `cp-video.sh`, `run-dhcp.sh`, `aahu.c`, `dhcp.c`, `dh-ui.py`)**: 기존 `mixvideoplugin` 오타 프로브를 `MixVideoDecoderH264`/`MixVideoSink` 개별 조회로 바로잡고, SD `AA_INSTALL`·`CP_INSTALL`의 `enable-mixvideo` 파일(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`)로 순정 VPU 하드웨어 가속을 시험할 수 있게 추가. 비의도 종료·크래시·3초 정지 시 해당 부팅 동안 자동 블랙리스트(`/tmp/{aa,cp}-mixvideo-failed`) 후 `dh-h264dec`로 즉시 폴백(정상 숨김/후방카메라 종료는 오차단 없음).
+  * **HUD 길안내 확장 & 상태 머신 고도화 (`aa-hud.py`, `aahu.c`, `dhcp.c`)**: 목적지 남은 거리·시간·실시간 순정 나침반(`CAN 0x0506`), 목적지명(`CAN-TP 0x049B F4`, 1.5초 재확인·15초 유지·BMP 안전 인코딩), 300m 이하 정밀 카운트다운 게이지(300m 초과 시 OFF로 310→300m 튐 제거), 순정 경로탐색(`0x0115=0x09`) 20초 일시정지 및 중도 수신 최신 턴 즉시 복원, `status 0` 400ms INACTIVE 디바운스(중도 도착 `mturn` 버퍼링 포함), CarPlay ETA 단독 갱신 시 `0m`/구 거리 오송신 차단(`hn.dist_valid`).
+  * **계기판 iPod 미디어 표시 & 정확한 KS X 1001 2,350자 필터 (`aahu.c`, `dhcp.c`, `aa-hud.py`)**: AA `MediaPlaybackStatusService(CH 9)`와 CarPlay 미디어 JSON(`MediaPlayStatus`·별칭 키 포함)을 계기판 iPod 채널(`CAN 0x0114` + `CAN-TP 0x048F`)로 출력. 비례폭 마키 스크롤, Python `euc_kr` 2바이트 길이 검증으로 **정확한 KS X 1001 2,350자 한글만 통과**(미지원 음절·이모지·한자 깨짐 방지), 순정 라디오/BT `0x0114` 감지 시 30초 자동 양보 및 양보 종료 후 짧은/긴 제목 자동 복구, 60초 일시정지 자동 해제(`disable-cluster-media` 지원).
+  * **AA · CarPlay 화면 배율 `DPI 180` 통일 & HUD 제한속도 아이콘 독립 스위치 (`aahu.c`, `run-dhcp.sh`, `dhcp.conf.example`, `dh-ui.py`)**: 기본 화면 배율을 `DPI 180`으로 통일하고, AA·CarPlay HUD 길안내는 유지하면서 순정 제한속도·단속 아이콘(`0x01E5`)만 계속 표시할 수 있는 독립 스위치 `disable-hud-speed-hide` 추가(세션 중 생성 시 즉시 복원).
 
 * **안정화 릴리즈 (`R1.0.1` · Codex `gpt-6-astra xhigh` · Claude 구현 전/후 2회 교차검증 완료)**:
   * **안전주행 경고음 무음 해결 — root 비동기 ALSA `Line-Out` 자동 복구 (`aa-mix.py`)**: `DHCP_NAVI_MUTE=1` 상태에서 순정 `AppNavi`/`AppVR`가 하드웨어 `Line-Out Playback Switch(numid=3)`를 `off,off`로 끄면서 안전주행 중 과속방지음 등 짧은 알림음이 들리지 않던 문제를 해결. D-Bus 세션 합류(`uid 500`) 전에 root 비동기 헬퍼를 포크해 `0x70 ON` 전송 직후(`<0.07ms` 무지연) 및 활성 중 2초마다 `numid=3`을 자동 복구(`rc == 0` 검증 포함).

@@ -59,7 +59,7 @@ load_dhcp_conf() {
     PATH=""
     . "$_tmp" >/dev/null 2>&1
     PATH="$_sp"
-    for _k in DHCP_TOUCH DHCP_SCREEN DHCP_FPS DHCP_DPI DHCP_APP DHCP_DEC_OPTS DHCP_XV_PORT DH_XV_PORT DHCP_VIDEO LIBVA_DRIVER_NAME \
+    for _k in DHCP_TOUCH DHCP_SCREEN DHCP_FPS DHCP_DPI DHCP_APP DHCP_DEC_OPTS DHCP_MIXVIDEO DHCP_XV_PORT DH_XV_PORT DHCP_VIDEO LIBVA_DRIVER_NAME \
               DHCP_AUDIO_DEV DHCP_AUDIO DHCP_MIC_DEV DHCP_MIC DHCP_BT_AUDIO DHCP_WIFI DHCP_MIC_OWNER \
               DHCP_DASHINFO DHCP_HUD DHCP_NAVI_MUTE; do
       eval "_set=\${$_k+set}; _val=\${$_k-}"
@@ -127,6 +127,7 @@ if [ -x "$D/dh-ui.py" ] && [ -x /usr/bin/python ]; then
 fi
 
 [ -n "${DHCP_DEC_OPTS:-}" ] && export DHCP_DEC_OPTS
+[ -n "${DHCP_MIXVIDEO:-}" ] && export DHCP_MIXVIDEO
 if [ -n "${DHCP_XV_PORT:-}" ]; then
   export DH_XV_PORT="$DHCP_XV_PORT"
 elif [ -n "${DH_XV_PORT:-}" ]; then
@@ -212,8 +213,8 @@ echo "hud: ${HUD_CMD:-disabled}" >&2
 echo "mix: ${MIX_CMD:-disabled} bt-flag: ${BT_OPT:-none}" >&2
 echo "front app: ${APP:-<always shown>} (fifo=$FIFO)" >&2
 # -U accepts any CarLinkit PID on VID 1314; -d logs control events ("dongle command 3" for native Exit)
-# v7.8: default 20 FPS (eliminates 53.4% queue drops on single-core Atom) ; R1.0.1: 160 DPI (matches Android Auto)
-set -- -U -d -W "$SCR" -f "${DHCP_FPS:-20}" -p "${DHCP_DPI:-160}"
+# v7.8: default 20 FPS (eliminates 53.4% queue drops on single-core Atom) ; R1.1.0: 180 DPI (matches Android Auto)
+set -- -U -d -W "$SCR" -f "${DHCP_FPS:-20}" -p "${DHCP_DPI:-180}"
 [ -n "$APP" ] && set -- "$@" -D "$APP"
 set -- "$@" -P "$FIFO" -V "$VIDEO" -A "$AUDIO"
 [ -n "$MIC_OPT" ] && set -- "$@" -M "$MIC_CMD"

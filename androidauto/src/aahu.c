@@ -69,7 +69,7 @@ static void b_need(buf_t *b, size_t add)
     b->p = realloc(b->p, c); if (!b->p) die("oom");
     b->cap = c;
 }
-static void b_put(buf_t *b, const void *d, size_t n) { b_need(b, n); memcpy(b->p + b->n, d, n); b->n += n; }
+static void b_put(buf_t *b, const void *d, size_t n) { if (!n) return; b_need(b, n); memcpy(b->p + b->n, d, n); b->n += n; }
 static void b_u8(buf_t *b, uint8_t v) { b_put(b, &v, 1); }
 static void b_u16(buf_t *b, uint16_t v) { uint8_t t[2] = { v >> 8, v }; b_put(b, t, 2); }
 static void b_drop(buf_t *b, size_t n) { if (n >= b->n) b->n = 0; else { memmove(b->p, b->p + n, b->n - n); b->n -= n; } }
@@ -512,7 +512,7 @@ static void rx_exact(uint8_t *out, size_t n)
 }
 
 /* ---------- head unit state ---------- */
-enum { CH_CONTROL, CH_INPUT, CH_SENSOR, CH_VIDEO, CH_MEDIA, CH_SPEECH, CH_SYSTEM, CH_MIC, CH_NAV };
+enum { CH_CONTROL, CH_INPUT, CH_SENSOR, CH_VIDEO, CH_MEDIA, CH_SPEECH, CH_SYSTEM, CH_MIC, CH_NAV, CH_MSTAT };
 static const char *video_cmd, *audio_cmd[8];
 static int sink_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static pid_t sink_pid[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
@@ -716,7 +716,7 @@ static void mix_prewarm(void)
     pthread_mutex_unlock(&mix_lock);
 }
 
-static int disp_w = 1280, disp_h = 720, dpi = 160;
+static int disp_w = 1280, disp_h = 720, dpi = 180;
 static volatile int running = 1;
 
 static volatile int shown = 1;
@@ -1611,6 +1611,19 @@ static void vwr_flush_and_close_mode(int hide_val)
 
 static void vwr_flush_and_close(void) { vwr_flush_and_close_mode(-1); }
 
+static void arm_mixvideo_fallback(const char *reason)
+{
+    FILE *ff = fopen("/tmp/aa-mixvideo-failed.tmp", "w");
+    if (ff) {
+        int ok = (fprintf(ff, "%s\n", reason) > 0 && fflush(ff) == 0);
+        int frc = fclose(ff);
+        if (ok && frc == 0) {
+            rename("/tmp/aa-mixvideo-failed.tmp", "/tmp/aa-mixvideo-failed");
+        }
+    }
+    lg("MixVideo HW decode disabled (%s) -> falling back to dh-h264dec", reason);
+}
+
 static void arm_hwdec_sw_only(const char *reason)
 {
     /* Stay in 720p HD via SW ffdec_h264; NEVER auto-downgrade user to blurry 480p! */
@@ -1762,6 +1775,9 @@ static void vwr_handle_sink_failure(int *vfd_p, pid_t *vpid_p, int *broken_strea
         if (strcmp(backend, "vaapi") == 0 && access("/tmp/aa-hwdec-failed", F_OK) != 0 &&
             (werr == -2 || *broken_streak_p >= 2)) {
             arm_hwdec_sw_only(werr == -2 ? "stall_3s" : "sink_broken");
+            *broken_streak_p = 0;
+        } else if (strcmp(backend, "mixvideo") == 0 && access("/tmp/aa-mixvideo-failed", F_OK) != 0) {
+            arm_mixvideo_fallback(werr == -2 ? "stall_3s" : "sink_exit");
             *broken_streak_p = 0;
         } else if (strcmp(backend, "native") == 0 && access("/tmp/aa-nativedec-failed", F_OK) != 0) {
             if (werr != -2 && sink_rc == 31) {
@@ -1952,7 +1968,7 @@ static void select_video_mode(void)
         write_active_res_file(1);
         lg("video mode selected: 480p (force-480p override)");
     } else {
-        disp_w = 1280; disp_h = 720; dpi = 160; video_res_enum = 2;
+        disp_w = 1280; disp_h = 720; dpi = 180; video_res_enum = 2;
         const char *edpi = getenv("AAHU_DPI");
         if (edpi && *edpi) {
             int v = atoi(edpi);
@@ -2557,6 +2573,9 @@ static void send_service_discovery(void)
         pb_int(&x, 1, 500); pb_int(&x, 2, 2);
         pb_int(&c, 1, CH_NAV); pb_msg(&c, 8, &x); pb_msg(&sd, 1, &c);
         nch++;
+        /* MediaPlaybackStatusService: ch 9, field 9 (empty message) for cluster media title/time */
+        pb_int(&c, 1, CH_MSTAT); pb_bytes(&c, 9, "", 0); pb_msg(&sd, 1, &c);
+        nch++;
     }
 
     pb_str(&sd, 2, "DH");               /* head_unit_name */
@@ -2869,24 +2888,56 @@ static void handle_channel(int ch, int ctl, uint16_t id, const uint8_t *p, size_
                 pb_get(sdm, sdl, 2, &step_sec);
             }
             size_t ddl = 0; const uint8_t *ddm = pb_sub(p, n, 2, &ddl);
+            int has_dest_m = 0, has_dest_sec = 0;
             if (ddm) {
                 size_t dl3 = 0; const uint8_t *dm3 = pb_sub(ddm, ddl, 1, &dl3);
-                if (dm3) pb_get(dm3, dl3, 1, &dest_m);
+                if (dm3) has_dest_m = pb_get(dm3, dl3, 1, &dest_m);
                 eta = pb_sub(ddm, ddl, 2, &el);
-                pb_get(ddm, ddl, 3, &dest_sec);
+                has_dest_sec = pb_get(ddm, ddl, 3, &dest_sec);
             }
             size_t crl2 = 0; const uint8_t *crm = pb_sub(p, n, 3, &crl2);
             if (crm) cur_road = pb_sub(crm, crl2, 1, &crl);
             if (sdm && has_meters) {
                 hex_enc(cur_road, crl, h1, sizeof h1);
                 hex_enc(eta, el, h2, sizeof h2);
-                hud_send("mdist %llu %llu %llu %llu %llu %s %s\n",
+                hud_send("mdist %llu %llu %lld %lld %llu %s %s\n",
                     (unsigned long long)meters, (unsigned long long)step_sec,
-                    (unsigned long long)dest_m, (unsigned long long)dest_sec,
+                    has_dest_m ? (long long)dest_m : -1LL,
+                    has_dest_sec ? (long long)dest_sec : -1LL,
                     (unsigned long long)unit, h1, h2);
             }
         } else {
             lg("nav: unhandled id %04x len %zu", id, n);
+        }
+        free(b.p); return;
+    }
+    if (ch == CH_MSTAT) {
+        char h1[256], h2[256], h3[256];
+        if (id == 0x8001) {     /* gal.MediaPlaybackStatus */
+            uint64_t st = 0, psec = 0;
+            int has_st = pb_get(p, n, 1, &st);
+            int has_ps = pb_get(p, n, 3, &psec);
+            size_t sl = 0; const uint8_t *sp = pb_sub(p, n, 2, &sl);
+            if (has_st || has_ps || sl) {
+                hex_enc(sp, sl, h1, sizeof h1);
+                hud_send("mstat %d %lld %s\n",
+                    has_st ? (int)st : -1,
+                    has_ps ? (long long)psec : -1LL,
+                    h1);
+            }
+        } else if (id == 0x8003) { /* gal.MediaPlaybackMetadata */
+            size_t sl = 0, al = 0, pl = 0;
+            const uint8_t *sp = pb_sub(p, n, 1, &sl);
+            const uint8_t *ap = pb_sub(p, n, 2, &al);
+            const uint8_t *pp = pb_sub(p, n, 5, &pl);
+            uint64_t dur = 0;
+            int has_dur = pb_get(p, n, 6, &dur);
+            hex_enc(sp, sl, h1, sizeof h1);
+            hex_enc(ap, al, h2, sizeof h2);
+            hex_enc(pp, pl, h3, sizeof h3);
+            hud_send("mmeta %s %s %s %lld\n", h1, h2, h3, has_dur ? (long long)dur : -1LL);
+        } else {
+            lg("mstat: unhandled id %04x len %zu", id, n);
         }
         free(b.p); return;
     }
