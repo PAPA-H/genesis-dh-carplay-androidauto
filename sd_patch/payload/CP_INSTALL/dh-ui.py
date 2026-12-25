@@ -125,6 +125,9 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         "type='signal',interface='com.lge.car.micom.system'",
         # v7.10d: capture LgeDBus_SetPhoneMicControl (0x0165) & /System micom method calls (roof mic switch!)
         "type='method_call',interface='com.lge.car.micom.system'",
+        # R1.0.0+: capture LgeDBus_AuxMicCompleteMsg (0x018B) & LgeDBus_AuxMicStatusEvent (0x8377) on micom.dtc
+        "type='method_call',interface='com.lge.car.micom.dtc',member='LgeDBus_AuxMicCompleteMsg'",
+        "type='signal',interface='com.lge.car.micom.dtc',member='LgeDBus_AuxMicStatusEvent'",
         # Every key/VR event that UISM hands to a stock app travels as afw ReceiveEvent(id, src, dst, ...)
         "interface='com.lge.car.afw.iface',member='ReceiveEvent'",
         "type='method_call',interface='com.lge.car.micom.audioif',member='ProcessAudioControlMessage'",
@@ -662,6 +665,8 @@ state = {
     'running': True,
     'send_bt_audio': False,
     'send_vr_key': False,
+    'vr_key_ts': 0.0,
+    'vr_pending_absorb': False,
     'aa_navi_vol': _init_nvol,
     'aa_navi_prev': _init_nvol if _init_nvol > 0 else 15,
     'aa_navi_dirty': False,
@@ -669,6 +674,7 @@ state = {
 }
 
 _navi_lock = threading.Lock()
+_vr_lock = threading.Lock()
 NAVI_PAUSE_FILE = '/tmp/dh-navi-paused'
 NAVI_THROTTLE_FILE = '/tmp/dh-navi-throttled'
 # Proven from BIN/APPNAVI (0x807cc70..0x807ccbe): AppNavi installs a crash handler on SIGCONT (sig 18)
@@ -678,10 +684,33 @@ NAVI_THROTTLE_FILE = '/tmp/dh-navi-throttled'
 NAVI_NICE_BG = 10
 NAVI_NICE_FG = 0
 navi_state = {
-    'paused_pid': 0, 'throttled_pids': [], 'orig_nice': {}, 'disabled': False, 'last': 0.0, 'hold': 0.0,
+    'paused_pid': 0, 'throttled_pids': [], 'orig_nice': {}, 'orig_aff': {}, 'pinned_dec': [], 'disabled': False, 'last': 0.0, 'hold': 0.0,
 }
 
 _libc_prio = None
+_num_cpus = None
+def _get_num_cpus():
+    global _num_cpus
+    if _num_cpus is None:
+        n = 1
+        try:
+            n = int(os.sysconf('SC_NPROCESSORS_CONF'))
+        except Exception:
+            try:
+                n = sum(1 for ln in open('/proc/cpuinfo', 'r') if ln.startswith('processor'))
+            except Exception:
+                n = 1
+        _num_cpus = max(1, n)
+    return _num_cpus
+
+def _cpu_pin_enabled():
+    if _get_num_cpus() < 2:
+        return False
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
+        if os.path.exists(d + 'disable-cpu-pin') or os.path.exists(d + 'disable-cpu-pin.txt'):
+            return False
+    return True
+
 def _get_libc_prio():
     global _libc_prio
     if _libc_prio is None:
@@ -689,6 +718,13 @@ def _get_libc_prio():
             _libc_prio = ctypes.CDLL('libc.so.6')
             _libc_prio.setpriority.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]
             _libc_prio.setpriority.restype = ctypes.c_int
+            try:
+                _libc_prio.sched_getaffinity.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p]
+                _libc_prio.sched_getaffinity.restype = ctypes.c_int
+                _libc_prio.sched_setaffinity.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p]
+                _libc_prio.sched_setaffinity.restype = ctypes.c_int
+            except Exception:
+                pass
         except Exception:
             _libc_prio = False
     return _libc_prio
@@ -701,6 +737,38 @@ def _read_tid_nice(pid, tid):
         return int(parts[16])
     except Exception:
         return NAVI_NICE_FG
+
+def _set_proc_affinity(pid, cpu_mask, save_orig=None, restore_map=None):
+    libc = _get_libc_prio()
+    if not libc or not hasattr(libc, 'sched_setaffinity'):
+        return 0
+    ok = 0
+    tids = []
+    try:
+        for t in os.listdir('/proc/%d/task' % pid):
+            if t.isdigit():
+                tids.append(int(t))
+    except Exception:
+        tids = [pid]
+    if not tids:
+        tids = [pid]
+    for tid in tids:
+        try:
+            if save_orig is not None and tid not in save_orig:
+                obuf = ctypes.create_string_buffer(128)
+                if libc.sched_getaffinity(tid, 128, obuf) == 0:
+                    save_orig[tid] = obuf.raw
+            if restore_map is not None and tid in restore_map:
+                sbuf = ctypes.create_string_buffer(restore_map[tid], 128)
+            else:
+                sbuf = ctypes.create_string_buffer(128)
+                # Write little-endian unsigned long mask into first 4/8 bytes of cpu_set_t
+                ctypes.cast(sbuf, ctypes.POINTER(ctypes.c_ulong))[0] = ctypes.c_ulong(cpu_mask)
+            if libc.sched_setaffinity(tid, 128, sbuf) == 0:
+                ok += 1
+        except Exception:
+            pass
+    return ok
 
 def _set_proc_nice(pid, prio, save_orig=None, restore_map=None):
     libc = _get_libc_prio()
@@ -941,27 +1009,65 @@ def resume_appnavi(reason):
         if ppid > 0 and ppid not in tpids:
             tpids.append(ppid)
         orig_map = dict(navi_state['orig_nice'])
+        orig_aff = dict(navi_state['orig_aff'])
+        pdec = list(navi_state['pinned_dec'])
         navi_state['paused_pid'] = 0
         navi_state['throttled_pids'] = []
         navi_state['orig_nice'] = {}
+        navi_state['orig_aff'] = {}
+        navi_state['pinned_dec'] = []
         navi_state['hold'] = time.time() + 5.0
     hud_quiet(False)
+    all_mask = (1 << min(_get_num_cpus(), 31)) - 1
+    for dp in pdec:
+        _set_proc_affinity(dp, all_mask)
     if tpids:
         total_ok = 0
+        aff_ok = 0
         for p in tpids:
             total_ok += _set_proc_nice(p, NAVI_NICE_FG, restore_map=orig_map)
+            if orig_aff or _cpu_pin_enabled():
+                aff_ok += _set_proc_affinity(p, all_mask, restore_map=orig_aff)
         _unlink_navi_throttled_file()
-        log('AppNavi priority restored (nice=%d pids=%s threads=%d reason=%s)' % (
-            NAVI_NICE_FG, tpids, total_ok, reason))
+        log('AppNavi priority restored (nice=%d pids=%s threads=%d aff=%d reason=%s)' % (
+            NAVI_NICE_FG, tpids, total_ok, aff_ok, reason))
 
 def recover_stale_appnavi_nice():
-    # Crash recovery: if a previous dh-ui died while throttling AppNavi, restore nice 0 on startup
+    # Crash recovery: if a previous dh-ui died while throttling AppNavi, restore nice 0 + all-CPU affinity
     if not os.path.exists(NAVI_THROTTLE_FILE):
         return
+    all_mask = (1 << min(_get_num_cpus(), 31)) - 1
     pids = find_verified_pids('AppNavi')
     for p in pids:
         _set_proc_nice(p, NAVI_NICE_FG)
+        _set_proc_affinity(p, all_mask)
     _unlink_navi_throttled_file()
+
+def _pin_decoder_cpu0():
+    if not _cpu_pin_enabled():
+        return 0
+    dpids = find_verified_pids('dh-h264dec')
+    with _navi_lock:
+        if navi_state['disabled'] or time.time() < navi_state['hold']:
+            return 0
+        if dpids and dpids == navi_state['pinned_dec']:
+            return 0
+    ok = 0
+    for dp in dpids:
+        ok += _set_proc_affinity(dp, 0x1)
+    if dpids and ok > 0:
+        unpin = False
+        with _navi_lock:
+            if navi_state['disabled'] or time.time() < navi_state['hold']:
+                unpin = True
+            else:
+                navi_state['pinned_dec'] = list(dpids)
+        if unpin:
+            all_mask = (1 << min(_get_num_cpus(), 31)) - 1
+            for dp in dpids:
+                _set_proc_affinity(dp, all_mask)
+            return 0
+    return ok
 
 def pause_appnavi():
     hud_quiet(True)
@@ -974,6 +1080,8 @@ def pause_appnavi():
         if 0.0 <= now - navi_state['last'] < 5.0:
             return
         navi_state['last'] = now
+    # Always keep any newly-spawned dh-h264dec pinned to CPU 0 alongside throttled AppNavi
+    dec_aff = _pin_decoder_cpu0()
     pids = find_verified_pids('AppNavi')
     if not pids:
         return
@@ -982,26 +1090,35 @@ def pause_appnavi():
             return
         already = (navi_state['throttled_pids'] == pids)
         orig_map = dict(navi_state['orig_nice'])
+        orig_aff = dict(navi_state['orig_aff'])
     if already:
         return
+    pin_on = _cpu_pin_enabled()
     total_ok = 0
+    aff_ok = 0
     for p in pids:
         total_ok += _set_proc_nice(p, NAVI_NICE_BG, save_orig=orig_map)
+        if pin_on:
+            aff_ok += _set_proc_affinity(p, 0x1, save_orig=orig_aff)
     if total_ok <= 0:
         return
     with _navi_lock:
         if navi_state['disabled'] or time.time() < navi_state['hold']:
+            all_mask = (1 << min(_get_num_cpus(), 31)) - 1
             for p in pids:
                 _set_proc_nice(p, NAVI_NICE_FG, restore_map=orig_map)
+                if pin_on:
+                    _set_proc_affinity(p, all_mask, restore_map=orig_aff)
             return
         first_time = not navi_state['throttled_pids']
         navi_state['paused_pid'] = pids[0]
         navi_state['throttled_pids'] = list(pids)
         navi_state['orig_nice'] = orig_map
+        navi_state['orig_aff'] = orig_aff
     _write_navi_throttled_file(pids)
     if first_time:
-        log('AppNavi throttled (nice=%d pids=%s threads=%d, zero SIGSTOP)' % (
-            NAVI_NICE_BG, pids, total_ok))
+        log('AppNavi throttled (nice=%d pids=%s threads=%d cpu0=%d dec_cpu0=%d, zero SIGSTOP)' % (
+            NAVI_NICE_BG, pids, total_ok, aff_ok, dec_aff))
         clear_stock_hud()
 
 recover_stale_appnavi_nice()
@@ -1851,13 +1968,19 @@ def touch_loop():
                 if PILL_ENABLED and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
-                if state['send_vr_key']:
+                with _vr_lock:
+                    do_vr = state['send_vr_key']
+                if do_vr:
+                    sent_vr = False
                     if MODE == 'aa' and writer.send('k 84 1\nk 84 0\n'):
                         log('sent AA KEYCODE_SEARCH(84) for steering VR')
-                        state['send_vr_key'] = False
+                        sent_vr = True
                     elif MODE == 'cp' and writer.send('c 5\n'):
                         log('sent c 5 (C_SIRI) for steering VR')
-                        state['send_vr_key'] = False
+                        sent_vr = True
+                    if sent_vr:
+                        with _vr_lock:
+                            state['send_vr_key'] = False
                 time.sleep(0.5)
         finally:
             writer.close()
@@ -2007,14 +2130,20 @@ def touch_loop():
                 if PILL_ENABLED and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
-                if state['send_vr_key']:
+                with _vr_lock:
+                    do_vr = state['send_vr_key']
+                if do_vr:
+                    sent_vr = False
                     if MODE == 'aa':
                         if writer.send('k 84 1\nk 84 0\n'):
                             log('sent AA KEYCODE_SEARCH(84) for steering VR')
-                            state['send_vr_key'] = False
+                            sent_vr = True
                     elif MODE == 'cp':
                         if writer.send('c 5\n'):
                             log('sent c 5 (C_SIRI) for steering VR')
+                            sent_vr = True
+                    if sent_vr:
+                        with _vr_lock:
                             state['send_vr_key'] = False
 
             want_grab = bool(state['ui_shown'])
@@ -2092,22 +2221,38 @@ def touch_loop():
                                     elif oval == 0 and (aa_kc in dis_held_keys):
                                         dis_held_keys.discard(aa_kc)
                                         writer.send('k %d 0\n' % aa_kc)
+                                elif ocode == 59 and oval == 1 and state['ui_shown']:
+                                    # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
+                                    now_vrk = time.time()
+                                    fire_vr = False
+                                    with _vr_lock:
+                                        if not (0.0 <= now_vrk - state['vr_key_ts'] < 2.0):
+                                            state['vr_key_ts'] = now_vrk
+                                            state['send_vr_key'] = True
+                                            state['vr_pending_absorb'] = True
+                                            fire_vr = True
+                                    if fire_vr:
+                                        log('steering VR key 59 -> routing to AA KEYCODE_SEARCH(84)')
                                 elif ocode == 37 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     state['last_dis_input_ts'] = 0.0
+                                    with _vr_lock:
+                                        state['vr_key_ts'] = 0.0
+                                        state['vr_pending_absorb'] = False
                                     state['deactivate_reason'] = 'DIS HOME key'
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS HOME key')
                                 elif ocode == 33 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     state['last_dis_input_ts'] = 0.0
+                                    with _vr_lock:
+                                        state['vr_key_ts'] = 0.0
+                                        state['vr_pending_absorb'] = False
                                     state['deactivate_reason'] = 'DIS MAP/NAVI key'
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Any non-AA hard key clears the 1.8s DIS guard; only wake AppNavi if opt-in paused
-                                    # (do not prematurely un-hide HUD speed icon; real screen switches trigger check_front_request/deactivate!)
+                                    # Non-navigation hard key (e.g. steering key 65): clear DIS absorb window,
+                                    # do NOT wake AppNavi here (real stock screen switches trigger check_front_request/deactivate!)
                                     state['last_dis_input_ts'] = 0.0
-                                    if _navi_managed():
-                                        resume_appnavi('DIS key %d' % ocode)
                         elif MODE == 'cp':
                             # CarPlay: jog dial -> focus left/right, Click -> select down/up, Back, tilt -> D-pad
                             if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
@@ -2134,21 +2279,38 @@ def touch_loop():
                                     if oval == 1 and state['ui_shown']:
                                         state['last_dis_input_ts'] = time.time()
                                         writer.send('c %d\n' % _CP_DIS_KEY_MAP[ocode])
+                                elif ocode == 59 and oval == 1 and state['ui_shown']:
+                                    # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
+                                    now_vrk = time.time()
+                                    fire_vr = False
+                                    with _vr_lock:
+                                        if not (0.0 <= now_vrk - state['vr_key_ts'] < 2.0):
+                                            state['vr_key_ts'] = now_vrk
+                                            state['send_vr_key'] = True
+                                            state['vr_pending_absorb'] = True
+                                            fire_vr = True
+                                    if fire_vr:
+                                        log('steering VR key 59 -> routing to CarPlay Siri (c 5)')
                                 elif ocode == 37 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     state['last_dis_input_ts'] = 0.0
+                                    with _vr_lock:
+                                        state['vr_key_ts'] = 0.0
+                                        state['vr_pending_absorb'] = False
                                     state['deactivate_reason'] = 'DIS HOME key'
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS HOME key')
                                 elif ocode == 33 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     state['last_dis_input_ts'] = 0.0
+                                    with _vr_lock:
+                                        state['vr_key_ts'] = 0.0
+                                        state['vr_pending_absorb'] = False
                                     state['deactivate_reason'] = 'DIS MAP/NAVI key'
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Any other hard key clears the 1.8s DIS guard; only wake AppNavi if opt-in paused
+                                    # Non-navigation hard key (e.g. steering key 65): clear DIS absorb window,
+                                    # do NOT wake AppNavi here (real stock screen switches trigger check_front_request/deactivate!)
                                     state['last_dis_input_ts'] = 0.0
-                                    if _navi_managed():
-                                        resume_appnavi('DIS key %d' % ocode)
 
             # CRITICAL (C5): if wake pipe fired (AppCamera/hide), drain & restart loop immediately
             # so grab release + synthetic UP ALWAYS run before processing new evdev records!
@@ -2721,6 +2883,7 @@ def main():
     activate_grace_until = 0.0
     last_vr_intercept_ts = 0.0
     vr_intercept_active = False
+    vr_intercept_ts = 0.0
     pre_vr_stock_wins = set()
     init_start_ts = 0.0
     init_pulsed = False
@@ -3267,20 +3430,33 @@ def main():
                     stock_changed = False
                 cur_vr_set = set(cur_vr_wins)
                 vr_edge = (bool(cur_vr_set - bg_vr_wins) or vr_above_marker)
+                now_vr = time.time()
+                if vr_intercept_active and not (0.0 <= now_vr - vr_intercept_ts <= 12.0):
+                    vr_intercept_active = False
+                with _vr_lock:
+                    vr_kts = state['vr_key_ts']
+                    vr_pend = state['vr_pending_absorb']
+                vr_recent = vr_pend and (0.0 <= now_vr - vr_kts <= 10.0)
                 non_vr_switch = (stock_changed and top_stock_cls not in ('', 'AppVR', 'AppVoice'))
                 if (not non_vr_switch) and MODE in ('aa', 'cp') and state['ui_shown'] and (vr_edge or (stock_changed and top_stock_cls in ('AppVR', 'AppVoice'))):
                     # Steering-wheel Voice button opened stock AppVR/AppVoice while AA/CarPlay active:
-                    # edge-triggered once per new VR window/raise so it never loops or swallows AppPhone/Home!
+                    # 6.0s cooldown vs event1 key 59 so one press NEVER fires Siri/Gemini twice!
                     if not vr_intercept_active:
                         pre_vr_stock_wins = set(bg_stock_wins)
                         vr_intercept_active = True
-                    now_vr = time.time()
-                    if now_vr - last_vr_intercept_ts >= 2.0:
-                        last_vr_intercept_ts = now_vr
+                    vr_intercept_ts = now_vr
+                    fire_x_vr = False
+                    with _vr_lock:
+                        if not (0.0 <= now_vr - max(last_vr_intercept_ts, state['vr_key_ts']) < 6.0):
+                            last_vr_intercept_ts = now_vr
+                            state['vr_key_ts'] = now_vr
+                            state['send_vr_key'] = True
+                            state['vr_pending_absorb'] = True
+                            fire_x_vr = True
+                    if fire_x_vr:
                         log('steering VR intercepted (cls=%s vr_edge=%d) -> routing to %s' % (
                             top_stock_cls or 'AppVR', 1 if vr_edge else 0,
                             'AA KEYCODE_SEARCH(84)' if MODE == 'aa' else 'CarPlay Siri (c 5)'))
-                        state['send_vr_key'] = True
                         wake_touch()
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
@@ -3292,10 +3468,16 @@ def main():
                     if top_m:
                         marker_mapped = place_marker(top_m)
                     stock_changed = False
-                elif stock_changed and vr_intercept_active and (cur_set == pre_vr_stock_wins):
-                    # Stock AppVR auto-closed in background 5-10s later: absorb return to pre-VR windows!
-                    log('absorbed background AppVR exit (restored pre-VR stack)')
-                    vr_intercept_active = False
+                elif stock_changed and (not camera_up) and (not home_up) and (
+                        top_stock_cls in ('AppNavi', 'AppVR', 'AppVoice')) and (
+                        vr_recent or (vr_intercept_active and cur_set == pre_vr_stock_wins)):
+                    # Stock AppVR opened/closed in background and UISM raised AppNavi behind it:
+                    # absorb ONLY AppNavi/AppVR return (NEVER AppBtPhone/Radio/Home/Camera) and consume once!
+                    log('absorbed post-VR background stock return (cls=%s)' % (top_stock_cls or 'pre-vr'))
+                    if not cur_vr_wins:
+                        vr_intercept_active = False
+                    with _vr_lock:
+                        state['vr_pending_absorb'] = False
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
                     with _navi_lock:

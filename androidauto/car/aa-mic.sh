@@ -49,6 +49,31 @@ LISTEN_S = 0.35
 GPIO_I2S_HIGH = 0x741b
 GPIO_I2S_LOW  = 0x741c
 
+def is_card1(dev):
+    return (dev.startswith('plughw:1') or dev.startswith('hw:1') or
+            dev.startswith('default:1') or dev == 'plug:vr_chan')
+
+def peek_appvr_dev():
+    try:
+        if not os.path.isfile('/app/bin/AppVR'):
+            return
+        f = open('/app/bin/AppVR', 'rb')
+        try:
+            f.seek(0x826748)
+            raw = f.read(64)
+        finally:
+            f.close()
+        s = raw.split(b'\x00', 1)[0]
+        if isinstance(raw, str):
+            hx = ' '.join(['%02x' % ord(c) for c in raw[:24]])
+            asc = ''.join([c if 32 <= ord(c) <= 126 else '.' for c in s[:48]])
+        else:
+            hx = ' '.join(['%02x' % c for c in raw[:24]])
+            asc = ''.join([chr(c) if 32 <= c <= 126 else '.' for c in s[:48]])
+        lg('AppVR@0x826748: str=%r hex=[%s]' % (asc, hx))
+    except Exception:
+        pass
+
 devnull = open('/dev/null', 'r+')
 
 def lg(msg):
@@ -75,8 +100,9 @@ def put(path, text):
     except Exception:
         lg('cannot write %s: %s' % (path, sys.exc_info()[1]))
 
-def start(argv):
-    return subprocess.Popen(argv, stdin=devnull, stdout=subprocess.PIPE, stderr=devnull, close_fds=True)
+def start(argv, keep_err=False):
+    return subprocess.Popen(argv, stdin=devnull, stdout=subprocess.PIPE,
+                            stderr=(subprocess.PIPE if keep_err else devnull), close_fds=True)
 
 def wait_end(p, limit):
     end = time.time() + limit
@@ -202,33 +228,63 @@ def is_valid_ch(raw_pk, ac_pk, ac_rms):
         return False, 'digital_noise'
     return True, 'ok'
 
-def listen(dev, rate, chans):
+def listen(dev, rate, chans, extra_args=None):
     try:
-        p = start(['arecord', '-q', '-D', dev, '-t', 'raw', '-f', 'S16_LE', '-r', str(rate), '-c', str(chans), '-'])
+        cmd = ['arecord', '-q', '-D', dev, '-t', 'raw', '-f', 'S16_LE', '-r', str(rate), '-c', str(chans)]
+        if extra_args:
+            cmd.extend(extra_args)
+        cmd.append('-')
+        p = start(cmd, keep_err=True)
     except Exception:
         return 'arecord_err:%s' % sys.exc_info()[1], b''
-    buf = b''; rc = None
+    buf = b''; rc = None; err_raw = b''
     try:
         fd = p.stdout.fileno()
+        efd = p.stderr.fileno() if p.stderr is not None else -1
         limit = OPEN_S
         end = time.time() + limit
         while True:
             left = end - time.time()
             if not (0.0 < left <= limit):
                 break
-            r, _, _ = select.select([fd], [], [], left)
-            chunk = os.read(fd, 8192) if r else b''
-            if not chunk:
+            rlist = [fd] + ([efd] if efd >= 0 else [])
+            r, _, _ = select.select(rlist, [], [], left)
+            if not r:
                 break
-            if not buf:
-                limit = LISTEN_S
-                end = time.time() + limit
-            buf += chunk
+            if efd >= 0 and efd in r:
+                ec = os.read(efd, 4096)
+                if not ec:
+                    efd = -1
+                elif len(err_raw) < 512:
+                    err_raw += ec[:512 - len(err_raw)]
+            if fd in r:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                if not buf:
+                    limit = LISTEN_S
+                    end = time.time() + limit
+                buf += chunk
         if not buf:
             rc = wait_end(p, 0.10)
+            if efd >= 0 and len(err_raw) < 512:
+                try:
+                    er, _, _ = select.select([efd], [], [], 0.02)
+                    if er:
+                        err_raw += os.read(efd, 512 - len(err_raw))
+                except Exception:
+                    pass
     finally:
+        try:
+            if p.stderr is not None: p.stderr.close()
+        except Exception:
+            pass
         stop(p)
-    return ('ok', buf) if buf else (('no_data' if rc is None else 'rc=%s' % rc), b'')
+    emsg = err_raw.decode('ascii', 'ignore').replace('\n', ' ').strip()[:120]
+    if buf:
+        return 'ok', buf
+    st = 'no_data' if rc is None else 'rc=%s' % rc
+    return (st + (' err=%s' % emsg if emsg else '')), b''
 
 def eval_buf(dev, rate, chans, buf):
     exp = int(rate * 2 * chans * LISTEN_S)
@@ -302,8 +358,9 @@ put(PIDF, str(os.getpid()))
 try:
     c1_busy = card1_owners(0, include_all_arecord=True)
     iec = iec958()
-    lg('start v7.10d (AppVR GPIO 0x741b + stereo c=2), c1_owners=%s IEC958=%s' % (
+    lg('start R1.0.0+ (AppVR GPIO 0x741b + stereo c=2 + p4096 diag), c1_owners=%s IEC958=%s' % (
         ','.join(c1_busy[:4]) if c1_busy else 'none', iec or 'unknown'))
+    peek_appvr_dev()
 
     if c1_busy:
         c1_skipped = True
@@ -332,6 +389,11 @@ try:
                 lg('%-12s r=%-5d c=2 bytes=%-5d %s' % (dev, rate, len(buf), detail))
                 if spec and not best:
                     best = spec
+                # Diagnostic comparison: AppVR 0x082e3270 calls snd_pcm_hw_params_set_period_size_near(4096) on ch=3
+                if dev == 'plughw:1,0,3' and rate == 16000 and not card1_owners(0, include_all_arecord=True):
+                    res4, buf4 = listen(dev, 16000, 2, ['--period-size', '4096'])
+                    _, det4 = eval_buf(dev, 16000, 2, buf4) if res4 == 'ok' else ('', res4)
+                    lg('%-12s r=16000 c=2 p=4096 bytes=%-5d %s' % (dev, len(buf4), det4))
         if clk_owned:
             if not card1_owners(0, include_all_arecord=True):
                 ok_lo, rc_lo = set_i2s_clk(False, retries=3)
@@ -367,7 +429,7 @@ finally:
         try: os.unlink(BEST)
         except Exception: pass
     if completed:
-        lg('chosen=%s' % (best or 'none (fallback STEREO_L:16000:plughw:1,0)'))
+        lg('chosen=%s' % (best or 'none (fallback STEREO_L:16000:plughw:1,0,3)'))
         put(PROBED, best or 'none')
     else:
         lg('probe incomplete/busy (not cached)')
@@ -405,7 +467,7 @@ fi
 if [ -z "$DEV" ] && [ -r /tmp/aa-mic-best-dev ]; then
   read -r DEV < /tmp/aa-mic-best-dev || true
 fi
-[ -n "$DEV" ] || DEV="STEREO_L:16000:plughw:1,0"
+[ -n "$DEV" ] || DEV="STEREO_L:16000:plughw:1,0,3"
 
 exec python - "aa-mic" "$DEV" "$MLOG" "$ERRLOG" 2>/dev/null <<'PYEOF'
 import array, ctypes, errno, fcntl, math, os, select, signal, subprocess, sys, time
@@ -419,7 +481,7 @@ TAG = sys.argv[1]
 SPEC = sys.argv[2]
 MLOG = sys.argv[3]
 ERRLOG = sys.argv[4]
-FALLBACK_SPEC = 'STEREO_L:16000:plughw:1,0'
+FALLBACK_SPEC = 'STEREO_L:16000:plughw:1,0,3'
 GPIO_I2S_HIGH = 0x741b
 GPIO_I2S_LOW  = 0x741c
 

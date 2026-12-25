@@ -2,10 +2,10 @@
 # 터치 패널: 로그(/rw_data/dhcp/dhcp.log 또는 SD dh-hwinfo.log)를 보고 eventN 을 적어요 (event1/event2는 DIS 하드키/조그이므로 지정 금지)
 #DHCP_TOUCH=event0
 # 터치 브리지는 dh-ui.py 가 전담하므로 별도 독점 설정 불필요
-# 화면 크기 / FPS / DPI (기본: 1280x720, 20 FPS, DPI 100 — 참고: CarPlay 1280x720은 iOS 고정 배율 구간이라 100/120 차이가 없을 수 있음; 극단값 시험은 80 또는 240)
+# 화면 크기 / FPS / DPI (기본: 1280x720, 20 FPS, DPI 160 — AA와 동일 160 DPI 통일; 참고: CarPlay 1280x720은 iOS 고정 배율 구간이라 중간값 차이가 없을 수 있음, 극단값 시험은 80 또는 240)
 #DHCP_SCREEN=1280x720
 #DHCP_FPS=20
-#DHCP_DPI=100
+#DHCP_DPI=160
 # CarPlay 화면을 띄울 순정 앱 프록시 (기본: DHSwitchHostCP)
 #DHCP_APP=DHSwitchHostCP
 # 영상 재생 명령 (기본은 네이티브 dh-h264dec 동적 FPS 30<->24<->20 -> gst-launch 자동 폴백; vaapisink 금지)

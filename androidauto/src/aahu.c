@@ -716,7 +716,7 @@ static void mix_prewarm(void)
     pthread_mutex_unlock(&mix_lock);
 }
 
-static int disp_w = 1280, disp_h = 720, dpi = 140;
+static int disp_w = 1280, disp_h = 720, dpi = 160;
 static volatile int running = 1;
 
 static volatile int shown = 1;
@@ -1952,9 +1952,14 @@ static void select_video_mode(void)
         write_active_res_file(1);
         lg("video mode selected: 480p (force-480p override)");
     } else {
-        disp_w = 1280; disp_h = 720; dpi = 140; video_res_enum = 2;
+        disp_w = 1280; disp_h = 720; dpi = 160; video_res_enum = 2;
+        const char *edpi = getenv("AAHU_DPI");
+        if (edpi && *edpi) {
+            int v = atoi(edpi);
+            if (v >= 80 && v <= 320) dpi = v;
+        }
         write_active_res_file(0);
-        lg("video mode selected: HD 720p (1280x720@30, HW->Native->SW stays 720p)");
+        lg("video mode selected: HD 720p (1280x720@30, dpi=%d, HW->Native->SW stays 720p)", dpi);
     }
 }
 /* AA audio channels to declare, bits: 1 media, 2 speech (guidance), 4 system, 8 mic.

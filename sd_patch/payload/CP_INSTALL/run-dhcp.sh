@@ -212,8 +212,8 @@ echo "hud: ${HUD_CMD:-disabled}" >&2
 echo "mix: ${MIX_CMD:-disabled} bt-flag: ${BT_OPT:-none}" >&2
 echo "front app: ${APP:-<always shown>} (fifo=$FIFO)" >&2
 # -U accepts any CarLinkit PID on VID 1314; -d logs control events ("dongle command 3" for native Exit)
-# v7.8: default 20 FPS (eliminates 53.4% queue drops on single-core Atom) ; v7.10: 100 DPI (smaller UI, more map)
-set -- -U -d -W "$SCR" -f "${DHCP_FPS:-20}" -p "${DHCP_DPI:-100}"
+# v7.8: default 20 FPS (eliminates 53.4% queue drops on single-core Atom) ; R1.0.1: 160 DPI (matches Android Auto)
+set -- -U -d -W "$SCR" -f "${DHCP_FPS:-20}" -p "${DHCP_DPI:-160}"
 [ -n "$APP" ] && set -- "$@" -D "$APP"
 set -- "$@" -P "$FIFO" -V "$VIDEO" -A "$AUDIO"
 [ -n "$MIC_OPT" ] && set -- "$@" -M "$MIC_CMD"

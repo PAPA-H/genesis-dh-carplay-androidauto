@@ -21,6 +21,7 @@ for app in AppHomeMenu UIStateManagerDaemon AppStandBy; do
 done
 [ -z "${XAUTHORITY:-}" ] && [ -r /home/meego/.Xauthority ] && export XAUTHORITY=/home/meego/.Xauthority
 [ -f "$D/aahu.conf" ] && . "$D/aahu.conf"
+[ -n "${AAHU_DPI:-}" ] && export AAHU_DPI
 echo "$(date) start from $D; X: DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY (from ${FOUND_APP:-none})" >&2
 
 GST_DIR="$D/.gst"

@@ -32,6 +32,125 @@ SRC_STATE_PATH = '/tmp/dh-audio-src.state'
 def log(s):
     sys.stderr.write('[aa-mix %.3f] %s\n' % (time.time(), s)); sys.stderr.flush()
 
+_lo_err_ts = 0.0
+last_lo_chk = 0.0
+
+def ensure_line_out_on(reason):
+    # Ensure Cirrus HDA Line-Out Playback Switch (numid=3) is unmuted while AA/CarPlay audio is active
+    # (OEM AppNavi/AppVR can flip numid=3 to off,off while aplay stays open under NAVI_MUTE=1).
+    global last_lo_chk, _lo_err_ts
+    now = time.time()
+    last_lo_chk = now
+    try:
+        dn = open('/dev/null', 'r+')
+        try:
+            p = subprocess.Popen(['amixer', '-c', '0', 'cget', 'numid=3'],
+                                 stdin=dn, stdout=subprocess.PIPE, stderr=dn, close_fds=True)
+            end = time.time() + 0.25
+            while p.poll() is None and 0.0 <= end - time.time() <= 0.25:
+                time.sleep(0.005)
+            if p.poll() is None:
+                try: p.kill()
+                except Exception: pass
+                try: p.wait()
+                except Exception: pass
+                try: p.stdout.close()
+                except Exception: pass
+                return False
+            out = p.stdout.read()
+            try: p.stdout.close()
+            except Exception: pass
+            if p.returncode != 0:
+                if now - _lo_err_ts >= 30.0 or now < _lo_err_ts:
+                    _lo_err_ts = now
+                    log('amixer cget numid=3 failed rc=%d (%s)' % (p.returncode, reason))
+                return False
+            if not isinstance(out, str):
+                out = out.decode('ascii', 'ignore')
+            if 'Line-Out Playback Switch' in out and (': values=off' in out or ',off' in out):
+                p2 = subprocess.Popen(['amixer', '-c', '0', '-q', 'cset', 'numid=3', 'on,on'],
+                                      stdin=dn, stdout=dn, stderr=dn, close_fds=True)
+                end2 = time.time() + 0.25
+                while p2.poll() is None and 0.0 <= end2 - time.time() <= 0.25:
+                    time.sleep(0.005)
+                if p2.poll() is None:
+                    try: p2.kill()
+                    except Exception: pass
+                    try: p2.wait()
+                    except Exception: pass
+                    return False
+                if p2.returncode == 0:
+                    log('restored Line-Out Playback Switch off -> on,on (%s)' % reason)
+                    return True
+                if now - _lo_err_ts >= 30.0 or now < _lo_err_ts:
+                    _lo_err_ts = now
+                    log('amixer cset numid=3 failed rc=%d (%s)' % (p2.returncode, reason))
+                return False
+            return True
+        finally:
+            dn.close()
+    except Exception:
+        return False
+
+# Spawn a tiny root-privileged helper BEFORE join_ui_session() drops to uid 500 + setgroups([]),
+# so amixer always has full /dev/snd/controlC0 access and NEVER blocks D-Bus 0x70 ON routing!
+lo_w = -1
+lo_pid = 0
+if os.getuid() == 0:
+    try:
+        _rfd, _wfd = os.pipe()
+        _pid = os.fork()
+        if _pid == 0:
+            try: os.close(_wfd)
+            except Exception: pass
+            try: os.close(0)
+            except Exception: pass
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            buf = ''
+            try:
+                while True:
+                    chunk = os.read(_rfd, 256)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if '\n' in buf:
+                        lines = buf.split('\n')
+                        buf = lines[-1]
+                        # Coalesce bursts to latest reason
+                        last_r = ''
+                        for ln in lines[:-1]:
+                            if ln.strip():
+                                last_r = ln.strip()
+                        if last_r:
+                            ensure_line_out_on(last_r)
+            except Exception:
+                pass
+            os._exit(0)
+        else:
+            os.close(_rfd)
+            try:
+                fl_lo = fcntl.fcntl(_wfd, fcntl.F_GETFL)
+                fcntl.fcntl(_wfd, fcntl.F_SETFL, fl_lo | os.O_NONBLOCK)
+            except Exception:
+                pass
+            lo_w = _wfd
+            lo_pid = _pid
+    except Exception:
+        lo_w = -1
+        lo_pid = 0
+
+def request_line_out_check(reason):
+    global last_lo_chk
+    last_lo_chk = time.time()
+    if lo_w >= 0:
+        try:
+            os.write(lo_w, (reason + '\n').encode('ascii'))
+            return
+        except Exception:
+            pass
+    ensure_line_out_on(reason)
+
 def join_ui_session():
     for p in os.listdir('/proc'):
         if not p.isdigit(): continue
@@ -125,9 +244,12 @@ def reassert_wait():
 def send_mix(on, what):
     global route_live, off_pending, off_retry_ts
     try:
+        # Send D-Bus 0x70 FIRST so audio routing has zero delay, then trigger async root Line-Out check!
         call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(on))
         route_live = bool(on)
-        if not on:
+        if on:
+            request_line_out_check('mix-on')
+        else:
             off_pending = False
         log(what)
         return True
@@ -272,9 +394,20 @@ try:
             if not route_live:      # else a peer has opened it again meanwhile
                 last_reassert_ts = time.time()
                 send_mix(1, 're-asserted AA 0x70 mix on after peer closed')
+
+        if aa_requested and route_live:
+            dt_lo = time.time() - last_lo_chk
+            if dt_lo >= 2.0 or dt_lo < 0.0:
+                request_line_out_check('periodic')
 finally:
     if call is not None and (aa_requested or deferred_off) and route_live and (not stock_active()):
         try: call(dbus.Int32(MIX_CMD), dbus.Int32(NAVI_MIX), dbus.Int32(0))
+        except Exception: pass
+    if lo_w >= 0:
+        try: os.close(lo_w)
+        except Exception: pass
+    if lo_pid > 0:
+        try: os.waitpid(lo_pid, 0)
         except Exception: pass
     if mon_proc is not None:
         try: mon_proc.terminate()

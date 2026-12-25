@@ -48,8 +48,12 @@ restore_navi_nice() {
       _tid=${_td##*/}
       case "$_tid" in ''|*[!0-9]*) continue ;; esac
       renice 0 -p "$_tid" >/dev/null 2>&1 || true
+      command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 "$_tid" >/dev/null 2>&1 || true
     done
   done
+  if ! command -v taskset >/dev/null 2>&1; then
+    python -c "import ctypes,os,sys; lc=ctypes.CDLL('libc.so.6'); b=ctypes.create_string_buffer(128); ctypes.cast(b,ctypes.POINTER(ctypes.c_ulong))[0]=ctypes.c_ulong(3); [lc.sched_setaffinity(int(t),128,b) for p in sys.argv[1].split(',') if p.isdigit() and os.path.isdir('/proc/'+p+'/task') for t in os.listdir('/proc/'+p+'/task') if t.isdigit()]" "$1" >/dev/null 2>&1 || true
+  fi
 }
 check_navi_paused() {
   if [ -s /tmp/dh-navi-paused ]; then
