@@ -202,8 +202,6 @@ cleanup() {
 trap 'exit 0' INT TERM
 trap 'cleanup' EXIT
 
-# Clear any leftover root-owned OEM upgrade_pass/upgrade_fail flags so stock UI never repeats "Update completed" on reboot
-rm -f /rw_data/home/meego/upgrade_pass /rw_data/home/meego/upgrade_fail /home/meego/upgrade_pass /home/meego/upgrade_fail 2>/dev/null || true
 rotate_live
 echo "$(date) start-aa: waiting for the stock UI" >> "$LOG"
 n=0

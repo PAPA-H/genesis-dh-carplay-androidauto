@@ -10,6 +10,6 @@ ba7066e241ee7ce53b882c6a348f1bb5  aa-mix.py
 0d77f25449ce0ca143afd7c8911338f2  dh-ui.py
 40ff7dbde0c9fa2221dc1150979c331d  install.sh
 7fc1da663af48d379eb5c1e2e01a7583  run-aahu.sh
-3446241c9f623483460e5012dbd34ca6  start-aa.sh
+5dfe5eba211ad161ab83a4d5ff425ee4  start-aa.sh
 258ec9e03ccacb5622a8d442479e1abc  uninstall.sh
 d41d8cd98f00b204e9800998ecf8427e  use-usb

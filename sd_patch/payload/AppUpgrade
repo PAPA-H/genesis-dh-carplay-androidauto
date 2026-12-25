@@ -251,89 +251,59 @@ if [ -n "$LOGSD" ]; then
   rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
 fi
 
-# Never leave stock /rw_data/home/meego/upgrade_pass|upgrade_fail behind (otherwise OEM UI pops up
-# "Update completed" on every subsequent reboot!).
-rm -f /rw_data/home/meego/upgrade_pass /rw_data/home/meego/upgrade_fail /home/meego/upgrade_pass /home/meego/upgrade_fail 2>/dev/null || true
-
-bundle_up_to_date() {
-  _name="$1"; _dst="$2"; _bin="$3"; _tag="$4"
-  _b="$SDROOT/$_name"
-  [ -d "$_b" ] || return 0
-  [ ! -e "$SDROOT/force-reinstall" ] && [ ! -e "$_b/force-reinstall" ] || return 1
-  [ -f "$_b/MD5SUMS" ] && [ -f "$_dst/MD5SUMS" ] || return 1
-  cmp -s "$_b/MD5SUMS" "$_dst/MD5SUMS" 2>/dev/null || return 1
-  [ -x "$_dst/$_bin" ] || return 1
-  [ -f /home/meego/myip.sh ] && grep -q "$_tag" /home/meego/myip.sh 2>/dev/null || return 1
-  return 0
-}
-
-NEED_CP=0; NEED_AA=0; NEED_IM=0
-[ -d "$SDROOT/CP_INSTALL" ] && { bundle_up_to_date CP_INSTALL /rw_data/dhcp dhcp '>>> dhcp' || NEED_CP=1; }
-[ -d "$SDROOT/AA_INSTALL" ] && { bundle_up_to_date AA_INSTALL /rw_data/aahu aahu '>>> aahu' || NEED_AA=1; }
-[ -d "$SDROOT/IM_INSTALL" ] && { bundle_up_to_date IM_INSTALL /rw_data/imirror imirror '>>> imirror' || NEED_IM=1; }
+# Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
+stop_existing
 
 INSTALLED=0
 FAIL=0
-LOGS_ONLY=0
-if [ "$NEED_CP" = 0 ] && [ "$NEED_AA" = 0 ] && [ "$NEED_IM" = 0 ] \
-   && { [ -d "$SDROOT/CP_INSTALL" ] || [ -d "$SDROOT/AA_INSTALL" ]; }; then
-  LOGS_ONLY=1
-  log "all bundles already up-to-date -> fast log-only mode (skipping reinstall & daemon restart)"
-else
-  # Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
-  stop_existing
+install_bundle() {
+  NAME="$1"
+  BUNDLE="$SDROOT/$NAME"
+  if [ ! -d "$BUNDLE" ]; then
+    return 0
+  fi
+  if [ ! -r "$BUNDLE/install.sh" ]; then
+    log "$NAME install.sh missing or unreadable (possible SD I/O error) - FAIL"
+    return 1
+  fi
 
-  install_bundle() {
-    NAME="$1"
-    BUNDLE="$SDROOT/$NAME"
-    if [ ! -d "$BUNDLE" ]; then
-      return 0
-    fi
-    if [ ! -r "$BUNDLE/install.sh" ]; then
-      log "$NAME install.sh missing or unreadable (possible SD I/O error) - FAIL"
-      return 1
-    fi
-
-    log "checking $NAME ($BUNDLE)"
-    if [ ! -r "$BUNDLE/MD5SUMS" ]; then
-      log "$NAME MD5SUMS missing or unreadable - refusing to install"
-      return 1
-    fi
-    if command -v md5sum >/dev/null 2>&1; then
-      MOUT=$(cd "$BUNDLE" && md5sum -c MD5SUMS 2>&1)
-      if [ $? = 0 ]; then
-        log "$NAME MD5 OK"
-      else
-        log "$NAME MD5 FAILED - refusing to install"
-        log_raw "$MOUT"
-        return 1
-      fi
-    fi
-
-    log "running $BUNDLE/install.sh"
-    IOUT=$(AA_SKIP_MD5=1 CP_SKIP_MD5=1 sh "$BUNDLE/install.sh" 2>&1)
-    IRC=$?
-    [ -n "$IOUT" ] && log_raw "$IOUT"
-    if [ "$IRC" = 0 ]; then
-      log "$NAME install.sh OK"
-      INSTALLED=$((INSTALLED + 1))
-      return 0
+  log "checking $NAME ($BUNDLE)"
+  if [ ! -r "$BUNDLE/MD5SUMS" ]; then
+    log "$NAME MD5SUMS missing or unreadable - refusing to install"
+    return 1
+  fi
+  if command -v md5sum >/dev/null 2>&1; then
+    MOUT=$(cd "$BUNDLE" && md5sum -c MD5SUMS 2>&1)
+    if [ $? = 0 ]; then
+      log "$NAME MD5 OK"
     else
-      log "$NAME install.sh FAILED (rc=$IRC)"
+      log "$NAME MD5 FAILED - refusing to install"
+      log_raw "$MOUT"
       return 1
     fi
-  }
+  fi
 
-  if [ "$NEED_CP" = 1 ]; then install_bundle CP_INSTALL || FAIL=1; else [ -d "$SDROOT/CP_INSTALL" ] && INSTALLED=$((INSTALLED + 1)); fi
-  if [ "$NEED_AA" = 1 ]; then install_bundle AA_INSTALL || FAIL=1; else [ -d "$SDROOT/AA_INSTALL" ] && INSTALLED=$((INSTALLED + 1)); fi
-  # Optional Dongle-Free iPhone Mirror bundle (never fails AA/CP install if absent or skipped)
-  if [ "$NEED_IM" = 1 ]; then
-    install_bundle IM_INSTALL || log "IM_INSTALL skipped or optional install error (non-fatal)"
+  log "running $BUNDLE/install.sh"
+  IOUT=$(AA_SKIP_MD5=1 CP_SKIP_MD5=1 sh "$BUNDLE/install.sh" 2>&1)
+  IRC=$?
+  [ -n "$IOUT" ] && log_raw "$IOUT"
+  if [ "$IRC" = 0 ]; then
+    log "$NAME install.sh OK"
+    INSTALLED=$((INSTALLED + 1))
+    return 0
+  else
+    log "$NAME install.sh FAILED (rc=$IRC)"
+    return 1
   fi
-  if [ "$INSTALLED" -eq 0 ]; then
-    log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
-    FAIL=1
-  fi
+}
+
+install_bundle CP_INSTALL || FAIL=1
+install_bundle AA_INSTALL || FAIL=1
+# Optional Dongle-Free iPhone Mirror bundle (never fails AA/CP install if absent or skipped)
+install_bundle IM_INSTALL || log "IM_INSTALL skipped or optional install error (non-fatal)"
+if [ "$INSTALLED" -eq 0 ]; then
+  log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
+  FAIL=1
 fi
 
 # Optional one-time helper, only on the owner's own card (never part of a release): copy stock sound programs to the SD
@@ -355,11 +325,9 @@ launch_bg() {
   fi
 }
 
-if [ "$LOGS_ONLY" = 0 ]; then
-  launch_bg /rw_data/dhcp/start-cp.sh
-  launch_bg /rw_data/aahu/start-aa.sh
-  launch_bg /rw_data/imirror/start-im.sh
-fi
+launch_bg /rw_data/dhcp/start-cp.sh
+launch_bg /rw_data/aahu/start-aa.sh
+launch_bg /rw_data/imirror/start-im.sh
 
 # Show a 4-second on-screen X11 confirmation banner (pure-ASCII Python 2.6, non-fatal if no X11)
 show_banner() {
@@ -488,22 +456,24 @@ PYEOF
 }
 
 if [ "$FAIL" = 0 ]; then
-  rm -f /rw_data/home/meego/upgrade_pass /rw_data/home/meego/upgrade_fail /home/meego/upgrade_pass /home/meego/upgrade_fail 2>/dev/null || true
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "R1.1.0")
-  if [ "$LOGS_ONLY" = 1 ]; then
-    log "done (fast log dump only)"
-    restore_sd_ro
-    show_banner 1 "DH LOGS SAVED OK! (Already Up-to-Date)" "Build: $VER  |  SD DH_LOGS & diag-logs.txt updated"
-  else
-    log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
-    log "done"
-    restore_sd_ro
-    show_banner 1 "DH CarPlay + AA PATCH INSTALLED OK!" "Build: $VER"
+  log "all bundles installed OK - CarPlay & Android Auto will auto-start from next boot"
+  rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null || true
+  if touch /rw_data/home/meego/upgrade_pass 2>/dev/null; then
+    chown 500:500 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
+    chmod 666 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
   fi
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "R1.1.0")
+  log "done"
+  restore_sd_ro
+  show_banner 1 "DH CarPlay + AA PATCH INSTALLED OK!" "Build: $VER"
   exit 0
 else
   log "one or more bundles FAILED"
-  rm -f /rw_data/home/meego/upgrade_pass /rw_data/home/meego/upgrade_fail /home/meego/upgrade_pass /home/meego/upgrade_fail 2>/dev/null || true
+  rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null || true
+  if touch /rw_data/home/meego/upgrade_fail 2>/dev/null; then
+    chown 500:500 /rw_data/home/meego/upgrade_fail 2>/dev/null || true
+    chmod 666 /rw_data/home/meego/upgrade_fail 2>/dev/null || true
+  fi
   restore_sd_ro
   show_banner 0 "DH PATCH FAILED - CHECK SD cp-appupgrade.log" "Please safely eject SD, re-verify, and retry Update"
   exit 1
