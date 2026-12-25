@@ -19,7 +19,7 @@ if [ "${AA_SKIP_MD5:-0}" != "1" ] && command -v md5sum >/dev/null 2>&1; then
   md5sum -c MD5SUMS >/dev/null 2>&1 || { md5sum -c MD5SUMS; fail "묶음 파일이 손상됐습니다"; }
   say "파일 검사 통과"
 fi
-FILES="aahu dh-h264dec run-aahu.sh start-aa.sh aa-video.sh aa-voice.sh aa-mic.sh aa-mix.py aa-hud.py dh-ui.py uninstall.sh use-usb aahu.conf.example VERSION"
+FILES="aahu dh-h264dec libdh-mixwin.so run-aahu.sh start-aa.sh aa-video.sh aa-voice.sh aa-mic.sh aa-mix.py aa-hud.py dh-ui.py uninstall.sh use-usb aahu.conf.example VERSION"
 # room for the files (rounded up KB) + 3 MB for the log (aahu.log + aahu.log.old)
 need=$(( ( $(cat $FILES | wc -c) + 1023 ) / 1024 + 3072 ))
 free=$(df -Pk "$R/rw_data" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}')
@@ -31,10 +31,10 @@ for f in $FILES; do
   cp "$SRC/$f" "$DST/.$f.tmp" && mv -f "$DST/.$f.tmp" "$DST/$f" || fail "$f 복사 실패"
 done
 [ -f "$SRC/MD5SUMS" ] && { cp "$SRC/MD5SUMS" "$DST/.MD5SUMS.tmp" && mv -f "$DST/.MD5SUMS.tmp" "$DST/MD5SUMS" 2>/dev/null; }
-chmod 755 "$DST/aahu" "$DST/dh-h264dec" "$DST/run-aahu.sh" "$DST/start-aa.sh" "$DST/aa-video.sh" "$DST/aa-voice.sh" "$DST/aa-mic.sh" "$DST/aa-mix.py" "$DST/aa-hud.py" "$DST/dh-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
+chmod 755 "$DST/aahu" "$DST/dh-h264dec" "$DST/libdh-mixwin.so" "$DST/run-aahu.sh" "$DST/start-aa.sh" "$DST/aa-video.sh" "$DST/aa-voice.sh" "$DST/aa-mic.sh" "$DST/aa-mix.py" "$DST/aa-hud.py" "$DST/dh-ui.py" "$DST/uninstall.sh" || fail "권한 설정 실패"
 rm -f "$DST/disable" "$DST/auto-480p" "$DST/res-mode" 2>/dev/null || true
 if [ -z "$R" ]; then
-  rm -f /tmp/aa-res-480p /tmp/aa-nativedec-failed /tmp/aa-nativedec-transient 2>/dev/null || true
+  rm -f /tmp/aa-res-480p /tmp/aa-nativedec-failed /tmp/aa-nativedec-transient /tmp/aa-mixvideo-failed 2>/dev/null || true
   "$DST/dh-h264dec" -b /dev/null >/dev/null 2>&1
   DRC=$?
   case "$DRC" in

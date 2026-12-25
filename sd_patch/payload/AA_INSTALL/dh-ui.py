@@ -21,6 +21,17 @@ try:
 except Exception:
     pass
 
+def _mono_time():
+    """Monotonic seconds from /proc/uptime (Python 2.6 safe, immune to RTC SetHwRTCSet jumps)."""
+    try:
+        f = open('/proc/uptime', 'r')
+        try:
+            return float(f.read().split()[0])
+        finally:
+            f.close()
+    except Exception:
+        return time.time()
+
 # ---------- Optional zero-polling uid=500 D-Bus Volume Watcher mode ----------
 # Invoked as: dh-ui.py --vol-watch <parent_pid> <osd_file> <log_file> [bus_diag_file]
 def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
@@ -2029,6 +2040,8 @@ def touch_loop():
     pill_pt = None
     dis_held_keys = set()
     cp_sel_down = False    # CarPlay: DIS Click is held (C_SELDOWN sent, C_SELUP still owed)
+    back_down_ts = 0.0     # DIS Back (code=36) press timestamp for 0.65s long-press Siri/Gemini trigger
+    back_long_fired = False
     last_drag_ts = 0.0
     pend_move = None       # list of (slot_id, px, py) waiting for 8ms coalesced deadline
     sample_logs = 0
@@ -2156,6 +2169,9 @@ def touch_loop():
                             state['send_vr_key'] = False
 
             want_grab = bool(state['ui_shown'])
+            if not want_grab:
+                back_down_ts = 0.0
+                back_long_fired = False
             if (not want_grab) and cp_sel_down:
                 # CarPlay picture left the screen with the DIS Click held: retry release if FIFO briefly full
                 if writer.send('c 105\n') or (writer.fd < 0):
@@ -2181,6 +2197,33 @@ def touch_loop():
 
             # Flush coalesced drag move on exact 8ms deadline (backward-clock safe!)
             sel_to = 0.1
+            if back_down_ts > 0.0 and (not back_long_fired):
+                now_bk = _mono_time()
+                if now_bk < back_down_ts:
+                    back_down_ts = now_bk
+                elif (now_bk - back_down_ts) >= 0.65:
+                    if state['ui_shown']:
+                        back_long_fired = True
+                        state['last_dis_input_ts'] = time.time()
+                        sent_bk = False
+                        if MODE == 'aa':
+                            if writer.send('k 84 1\nk 84 0\n'):
+                                log('DIS BACK long-press (0.65s) -> sent AA KEYCODE_SEARCH(84)')
+                                sent_bk = True
+                        elif MODE == 'cp':
+                            if writer.send('c 5\n'):
+                                log('DIS BACK long-press (0.65s) -> sent c 5 (C_SIRI)')
+                                sent_bk = True
+                        if not sent_bk:
+                            with _vr_lock:
+                                state['send_vr_key'] = True
+                            log('DIS BACK long-press (0.65s) -> queued retry via send_vr_key')
+                    else:
+                        back_down_ts = 0.0
+                else:
+                    rem_bk = 0.65 - (now_bk - back_down_ts)
+                    if rem_bk < sel_to:
+                        sel_to = max(0.01, rem_bk)
             if pend_move is not None:
                 dt = time.time() - last_drag_ts
                 if not (0.0 <= dt < 0.008):
@@ -2220,8 +2263,28 @@ def touch_loop():
                                 if state['ui_shown']:
                                     writer.send('r %d\n' % oval)
                             elif ev_name == 'event1' and otype == 1:
-                                _DIS_KEY_MAP = {82: 23, 36: 4, 72: 19, 80: 20, 75: 21, 77: 22}
-                                if ocode in _DIS_KEY_MAP:
+                                _DIS_KEY_MAP = {82: 23, 72: 19, 80: 20, 75: 21, 77: 22}
+                                if ocode == 36:
+                                    # DIS BACK: short tap = AA Back (keycode 4); hold >=0.65s = direct Gemini (no stock AppVR!)
+                                    if oval == 1 and state['ui_shown']:
+                                        back_down_ts = _mono_time()
+                                        back_long_fired = False
+                                        state['last_dis_input_ts'] = time.time()
+                                    elif oval == 0:
+                                        if back_down_ts > 0.0 and (not back_long_fired) and state['ui_shown']:
+                                            held_bk = _mono_time() - back_down_ts
+                                            state['last_dis_input_ts'] = time.time()
+                                            if held_bk >= 0.65:
+                                                if writer.send('k 84 1\nk 84 0\n'):
+                                                    log('DIS BACK long-press (release %.2fs) -> sent AA KEYCODE_SEARCH(84)' % held_bk)
+                                                else:
+                                                    with _vr_lock:
+                                                        state['send_vr_key'] = True
+                                            else:
+                                                writer.send('k 4 1\nk 4 0\n')
+                                        back_down_ts = 0.0
+                                        back_long_fired = False
+                                elif ocode in _DIS_KEY_MAP:
                                     aa_kc = _DIS_KEY_MAP[ocode]
                                     if oval == 1 and state['ui_shown']:
                                         state['last_dis_input_ts'] = time.time()
@@ -2281,9 +2344,25 @@ def touch_loop():
                                         if writer.send('c 105\n') or (writer.fd < 0):
                                             cp_sel_down = False
                                 elif ocode == 36:
+                                    # DIS BACK: short tap = CarPlay Back (c 106); hold >=0.65s = direct Siri (no stock AppVR!)
                                     if oval == 1 and state['ui_shown']:
+                                        back_down_ts = _mono_time()
+                                        back_long_fired = False
                                         state['last_dis_input_ts'] = time.time()
-                                        writer.send('c 106\n')
+                                    elif oval == 0:
+                                        if back_down_ts > 0.0 and (not back_long_fired) and state['ui_shown']:
+                                            held_bk = _mono_time() - back_down_ts
+                                            state['last_dis_input_ts'] = time.time()
+                                            if held_bk >= 0.65:
+                                                if writer.send('c 5\n'):
+                                                    log('DIS BACK long-press (release %.2fs) -> sent c 5 (C_SIRI)' % held_bk)
+                                                else:
+                                                    with _vr_lock:
+                                                        state['send_vr_key'] = True
+                                            else:
+                                                writer.send('c 106\n')
+                                        back_down_ts = 0.0
+                                        back_long_fired = False
                                 elif ocode in _CP_DIS_KEY_MAP:
                                     if oval == 1 and state['ui_shown']:
                                         state['last_dis_input_ts'] = time.time()
@@ -3338,13 +3417,13 @@ def main():
                     state['trigger_deactivate'] = False
                     libx.XSync(dpy, 0)
                 resume_appnavi('AppCamera active')
-                time.sleep(0.25)
+                time.sleep(0.04)
                 continue
 
             if was_camera_up:
                 was_camera_up = False
                 if camera_resume_pending:
-                    camera_resume_at = time.time() + 0.6
+                    camera_resume_at = time.time() + 1.8
                     camera_exit_cls = top_stock_cls
 
             if not stock_media_up:
@@ -3440,8 +3519,11 @@ def main():
                 cur_vr_set = set(cur_vr_wins)
                 vr_edge = (bool(cur_vr_set - bg_vr_wins) or vr_above_marker)
                 now_vr = time.time()
-                if vr_intercept_active and not (0.0 <= now_vr - vr_intercept_ts <= 12.0):
-                    vr_intercept_active = False
+                if vr_intercept_active:
+                    if cur_vr_wins:
+                        vr_intercept_ts = now_vr
+                    elif not (0.0 <= now_vr - vr_intercept_ts <= 12.0):
+                        vr_intercept_active = False
                 with _vr_lock:
                     vr_kts = state['vr_key_ts']
                     vr_pend = state['vr_pending_absorb']
@@ -3469,6 +3551,7 @@ def main():
                         wake_touch()
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
+                        real_video_top = True
                     with _navi_lock:
                         navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set
@@ -3477,18 +3560,23 @@ def main():
                     if top_m:
                         marker_mapped = place_marker(top_m)
                     stock_changed = False
-                elif stock_changed and (not camera_up) and (not home_up) and (
-                        top_stock_cls in ('AppNavi', 'AppVR', 'AppVoice')) and (
-                        vr_recent or (vr_intercept_active and cur_set == pre_vr_stock_wins)):
-                    # Stock AppVR opened/closed in background and UISM raised AppNavi behind it:
-                    # absorb ONLY AppNavi/AppVR return (NEVER AppBtPhone/Radio/Home/Camera) and consume once!
+                elif stock_changed and (not camera_up) and (not state['trigger_deactivate']) and (
+                        top_stock_cls not in ('AppCamera', 'AppBtPhone', 'AppPhone', 'AppStandBy')) and (
+                        ((not home_up) and (top_stock_cls in ('AppNavi', 'AppVR', 'AppVoice')) and (
+                            vr_recent or (vr_intercept_active and (cur_set - cur_vr_set) == pre_vr_stock_wins))) or
+                        (vr_intercept_active and bool(pre_vr_stock_wins) and ((cur_set - cur_vr_set) == pre_vr_stock_wins))):
+                    # Stock AppVR opened/closed in background and UISM returned to pre-VR stock screen
+                    # (covers AppHomeMenu, AppNavi, AppRadio, AppMediaPlayer, etc., including 30ms overlap
+                    # where stock app rises before AppVR unmaps; explicit DIS HOME key 37 sets trigger_deactivate).
+                    # NEVER absorb AppCamera/AppBtPhone/AppPhone/AppStandBy!
                     log('absorbed post-VR background stock return (cls=%s)' % (top_stock_cls or 'pre-vr'))
                     if not cur_vr_wins:
                         vr_intercept_active = False
-                    with _vr_lock:
-                        state['vr_pending_absorb'] = False
+                        with _vr_lock:
+                            state['vr_pending_absorb'] = False
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
+                        real_video_top = True
                     with _navi_lock:
                         navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set
@@ -3501,6 +3589,7 @@ def main():
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
+                        real_video_top = True
                     with _navi_lock:
                         navi_state['hold'] = 0.0
                     bg_stock_wins = cur_set

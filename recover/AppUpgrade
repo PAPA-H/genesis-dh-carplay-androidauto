@@ -1,0 +1,383 @@
+#!/bin/sh
+# Genesis DH 9.2" DIS 2.0 - Full Factory Stock Recovery (AppUpgrade)
+#
+# Usage:
+#   1. Copy this file (AppUpgrade) to the root of your navigation SD card (e.g. E:\AppUpgrade),
+#      or run Patch-Recover-SD.cmd on PC.
+#   2. Insert the SD card into the vehicle and tap:
+#        HOME -> Settings -> System Info -> Update
+#   3. This script safely preserves logs to DH_LOGS/, stops all patch daemons, restores AppNavi
+#      priority/affinity, removes /rw_data/{aahu,dhcp,imirror}, removes all patch hooks from
+#      /home/meego/myip.sh, cleans patch folders (AA_INSTALL, CP_INSTALL, IM_INSTALL, AppUpgrade)
+#      from the SD card, and returns the vehicle to 100% pure factory stock.
+#
+# Safety:
+#   - NEVER touches signed OEM firmware, stock navigation maps, .ver, or DH_STOCK/.
+#   - Restores read-only mount state on exit via trap.
+#   - Completes stock /rw_data/home/meego/upgrade_pass (500:500, 0666) handshake cleanly.
+
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+
+find_sdroot() {
+  for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/* "$(dirname "$SELF")"; do
+    [ -d "$d" ] || continue
+    if [ -f "$d/AppUpgrade" ] || [ -d "$d/AA_INSTALL" ] || [ -d "$d/CP_INSTALL" ] || [ -d "$d/IM_INSTALL" ] || [ -f "$d/.ver" ]; then
+      echo "$d"
+      return 0
+    fi
+  done
+  echo "/navi"
+  return 0
+}
+
+SDROOT=$(find_sdroot)
+WAS_RO=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^ro(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+RESTORE_RO_DONE=0
+LOGSD=""
+
+log() {
+  echo "[AppUpgrade/RECOVER] $*"
+  [ -n "$LOGSD" ] && echo "$(date 2>/dev/null) $*" >> "$LOGSD" 2>/dev/null
+  echo "$(date 2>/dev/null) $*" >> /rw_data/dh-recover.log 2>/dev/null
+}
+
+restore_sd_ro() {
+  [ "$RESTORE_RO_DONE" = 1 ] && return 0
+  RESTORE_RO_DONE=1
+  LOGSD=""
+  sync
+  if [ "$WAS_RO" = 1 ]; then
+    mount -o remount,ro "$SDROOT" 2>/dev/null || true
+  fi
+}
+trap 'restore_sd_ro' EXIT INT TERM
+
+if [ "$WAS_RO" = 1 ]; then
+  mount -o remount,rw "$SDROOT" 2>/dev/null || true
+fi
+mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null || true
+if [ -d "$SDROOT/DH_LOGS" ] && [ -w "$SDROOT/DH_LOGS" ]; then
+  LOGSD="$SDROOT/DH_LOGS/dh-recover.log"
+fi
+
+log "=== Genesis DH Factory Stock Recovery started (SDROOT=$SDROOT WAS_RO=${WAS_RO:-0}) ==="
+
+# 1. Preserve any existing diagnostic logs onto SD card BEFORE removing /rw_data patch folders
+if [ -d "$SDROOT/DH_LOGS" ] && [ -w "$SDROOT/DH_LOGS" ]; then
+  for lf in /rw_data/aahu/op-latest.log /rw_data/aahu/op-prev.log \
+            /rw_data/aahu/bus-diag-aahu.log /rw_data/dhcp/bus-diag-dhcp.log \
+            /rw_data/cp-appupgrade.log; do
+    [ -s "$lf" ] && cp "$lf" "$SDROOT/DH_LOGS/$(basename "$lf").pre-recover" 2>/dev/null || true
+  done
+  log "preserved pre-recovery logs to $SDROOT/DH_LOGS/"
+fi
+
+# 2. Safely kill process tree (Wheezy mawk safe, starttime-checked)
+same_alive() {
+  _tok="$1"
+  _p=${_tok%%:*}; _st=${_tok#*:}
+  [ -n "$_p" ] && [ -r "/proc/$_p/stat" ] || return 1
+  if [ -n "$_st" ] && [ "$_st" != "$_p" ]; then
+    _cur=$(awk 'BEGIN{f=ARGV[1]; if((getline l < f)>0){i=0; pos=1; rem=l; while((k=index(rem,") "))>0){i=pos+k-1; pos=i+2; rem=substr(l,pos)} if(i>0){split(rem,a," "); print a[20]}} close(f); ARGC=1}' "/proc/$_p/stat" 2>/dev/null)
+    [ "$_cur" = "$_st" ] || return 1
+  fi
+  kill -0 "$_p" 2>/dev/null
+}
+sig_if_same() {
+  same_alive "$1" && kill -"$2" "${1%%:*}" 2>/dev/null
+}
+kill_tree() {
+  ROOT_PID="$1"
+  [ -n "$ROOT_PID" ] || return 0
+  kill -0 "$ROOT_PID" 2>/dev/null || return 0
+  ALL=$(awk -v root="$ROOT_PID" '
+    BEGIN {
+      for (idx = 1; idx < ARGC; idx++) {
+        f = ARGV[idx]
+        if ((getline line < f) > 0) {
+          i = 0; pos = 1; rem = line
+          while ((k = index(rem, ") ")) > 0) {
+            i = pos + k - 1; pos = i + 2; rem = substr(line, pos)
+          }
+          if (i > 0) {
+            sp = index(line, " ")
+            if (sp > 1) {
+              p = substr(line, 1, sp - 1) + 0
+              split(rem, a, " ")
+              pp[p] = a[2] + 0
+              st[p] = a[20]
+            }
+          }
+        }
+        close(f)
+      }
+      ARGC = 1
+      out = ""
+      if (root in st) out = root ":" st[root]
+      q[1] = root; qh = 1; qt = 1
+      while (qh <= qt) {
+        cur = q[qh++]
+        for (p in pp) {
+          if (pp[p] == cur && !(p in seen)) {
+            seen[p] = 1
+            q[++qt] = p
+            tok = p ":" st[p]
+            out = (out == "" ? tok : tok " " out)
+          }
+        }
+      }
+      print out
+    }
+  ' /proc/[0-9]*/stat 2>/dev/null)
+  [ -n "$ALL" ] || ALL="$ROOT_PID:"
+  for tok in $ALL; do sig_if_same "$tok" TERM; done
+  w=0
+  while [ $w -lt 4 ]; do
+    alive=0
+    for tok in $ALL; do same_alive "$tok" && alive=1; done
+    [ "$alive" = 0 ] && break
+    sleep 1; w=$((w + 1))
+  done
+  for tok in $ALL; do sig_if_same "$tok" KILL; done
+}
+
+stop_pidfile() {
+  PF="$1"; PAT="$2"
+  [ -f "$PF" ] || return 0
+  P=$(cat "$PF" 2>/dev/null)
+  case "$P" in ''|*[!0-9]*) rm -f "$PF"; return 0 ;; esac
+  if [ -r "/proc/$P/cmdline" ] && tr '\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -q "$PAT"; then
+    kill_tree "$P"
+  fi
+  rm -f "$PF"
+}
+
+log "stopping all running patch supervisors and daemons..."
+stop_pidfile /tmp/dhcp-start.pid 'start-cp\.sh'
+stop_pidfile /tmp/aahu-start.pid 'start-aa\.sh'
+stop_pidfile /tmp/imirror-start.pid 'start-im\.sh'
+for p in dhcp aahu imirror dh-h264dec; do
+  for pid in $(pidof "$p" 2>/dev/null); do
+    kill_tree "$pid"
+  done
+done
+# Also sweep any lingering dh-ui.py / aa-hud.py / aa-mix.py / im-ui.py python helpers
+for _pd in /proc/[0-9]*; do
+  _pid=${_pd#/proc/}
+  [ "$_pid" = "$$" ] && continue
+  [ -r "$_pd/cmdline" ] || continue
+  _cmd=$(tr '\0' ' ' < "$_pd/cmdline" 2>/dev/null || true)
+  case "$_cmd" in
+    */rw_data/aahu/*|*/rw_data/dhcp/*|*/rw_data/imirror/*)
+      kill_tree "$_pid"
+      ;;
+  esac
+done
+
+# 3. Restore AppNavi priority/affinity safely (NEVER send SIGCONT unless literally in 'T' state)
+if [ -s /tmp/dh-navi-paused ]; then
+  read np up < /tmp/dh-navi-paused 2>/dev/null || true
+  case "${np:-}" in ''|*[!0-9]*) ;; *)
+    if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
+      kill -CONT "$np" 2>/dev/null || true
+    fi
+  ;; esac
+  rm -f /tmp/dh-navi-paused
+fi
+if [ -s /tmp/dh-navi-throttled ]; then
+  read nps up < /tmp/dh-navi-throttled 2>/dev/null || true
+  for _np in $(echo "${nps:-}" | tr ',' ' '); do
+    case "$_np" in ''|*[!0-9]*) continue ;; esac
+    for _td in "/proc/$_np/task"/*; do
+      _tid=${_td##*/}
+      case "$_tid" in ''|*[!0-9]*) continue ;; esac
+      renice 0 -p "$_tid" >/dev/null 2>&1 || true
+      command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 "$_tid" >/dev/null 2>&1 || true
+    done
+  done
+  if ! command -v taskset >/dev/null 2>&1 && [ -x /usr/bin/python ]; then
+    /usr/bin/python -c "import ctypes,os,sys; lc=ctypes.CDLL('libc.so.6'); b=ctypes.create_string_buffer(128); ctypes.cast(b,ctypes.POINTER(ctypes.c_ulong))[0]=ctypes.c_ulong(3); [lc.sched_setaffinity(int(t),128,b) for p in sys.argv[1].split(',') if p.isdigit() and os.path.isdir('/proc/'+p+'/task') for t in os.listdir('/proc/'+p+'/task') if t.isdigit()]" "${nps:-}" >/dev/null 2>&1 || true
+  fi
+  rm -f /tmp/dh-navi-throttled
+fi
+
+# 4. Run installed uninstallers (if present) and remove all patch hooks from /home/meego/myip.sh
+CREATED_MYIP=0
+for u in /rw_data/aahu/created-myip /rw_data/dhcp/created-myip /rw_data/imirror/created-myip; do
+  [ -e "$u" ] && CREATED_MYIP=1
+done
+for un in /rw_data/aahu/uninstall.sh /rw_data/dhcp/uninstall.sh /rw_data/imirror/uninstall.sh; do
+  if [ -x "$un" ]; then
+    log "running $un"
+    sh "$un" >> /rw_data/dh-recover.log 2>&1 || true
+  fi
+done
+
+MYIP=/home/meego/myip.sh
+if [ -f "$MYIP" ]; then
+  TMPM=/tmp/.recover-myip.$$
+  awk '
+    /^# >>> (aahu|dhcp|imirror)/ { skip=1; next }
+    /^# <<< (aahu|dhcp|imirror)/ { skip=0; next }
+    /\/rw_data\/(aahu|dhcp|imirror)\// { next }
+    !skip { print }
+  ' "$MYIP" > "$TMPM" 2>/dev/null
+  if [ -f "$TMPM" ]; then
+    # If we originally created myip.sh and nothing non-comment remains, remove it cleanly
+    NON_EMPTY=$(grep -vE '^[[:space:]]*(#.*)?$' "$TMPM" 2>/dev/null || true)
+    if [ "$CREATED_MYIP" = 1 ] && [ -z "$NON_EMPTY" ]; then
+      rm -f "$MYIP" "$TMPM" 2>/dev/null || true
+      log "removed created $MYIP"
+    else
+      mv -f "$TMPM" "$MYIP" 2>/dev/null || true
+      chmod 755 "$MYIP" 2>/dev/null || true
+      log "cleaned patch blocks from $MYIP"
+    fi
+  fi
+fi
+
+# 5. Remove all /rw_data patch directories, udev rules, and /tmp runtime artifacts
+rm -rf /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null || true
+if [ -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules ]; then
+  rm -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules 2>/dev/null || true
+  command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+fi
+rm -f /tmp/aa-* /tmp/aa.fifo /tmp/aahu* /tmp/cp-* /tmp/cp.fifo /tmp/dhcp* \
+      /tmp/im-* /tmp/im.fifo /tmp/imirror* /tmp/dh-* 2>/dev/null || true
+log "removed /rw_data/{aahu,dhcp,imirror} and runtime /tmp files"
+
+# 6. Clean patch folders & AppUpgrade from SD card (NEVER touch stock maps, Bin, Data, .ver, DH_LOGS, DH_STOCK!)
+if [ -d "$SDROOT" ] && [ -w "$SDROOT" ]; then
+  for pf in AA_INSTALL CP_INSTALL IM_INSTALL AppUpgrade; do
+    if [ -e "$SDROOT/$pf" ]; then
+      rm -rf "$SDROOT/$pf" 2>/dev/null || true
+      log "removed SD patch artifact: $SDROOT/$pf"
+    fi
+  done
+fi
+
+# 7. Complete stock UIStateManager upgrade_pass handshake so the HU finishes cleanly
+rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null || true
+if touch /rw_data/home/meego/upgrade_pass 2>/dev/null; then
+  chown 500:500 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
+  chmod 666 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
+fi
+
+# 8. Show green completion banner on X11 (AppCamera-safe)
+show_banner() {
+  [ -x /usr/bin/python ] || return 0
+  P=$(pidof AppHomeMenu UIStateManagerDaemon AppSettings 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$P" ] && [ -r "/proc/$P/environ" ]; then
+    eval "$(tr '\0' '\n' < "/proc/$P/environ" | grep -E '^(DISPLAY|XAUTHORITY)=' | sed 's/^/export /')" 2>/dev/null
+  fi
+  export DISPLAY=${DISPLAY:-:0}
+  [ -z "${XAUTHORITY:-}" ] && [ -r /home/meego/.Xauthority ] && export XAUTHORITY=/home/meego/.Xauthority
+  /usr/bin/python - "$1" "$2" >/dev/null 2>&1 <<'PYEOF'
+import sys, time, ctypes
+from ctypes import c_void_p, c_int, c_uint, c_ulong, c_char_p
+try:
+    l1 = sys.argv[1].encode('ascii', 'replace')
+    l2 = sys.argv[2].encode('ascii', 'replace')
+    libx = ctypes.CDLL('libX11.so.6')
+    class XSetWinAttr(ctypes.Structure):
+        _fields_ = [('bg_pix', c_ulong), ('bg_px', c_ulong), ('bd_pix', c_ulong), ('bd_px', c_ulong),
+                    ('bit_g', c_int), ('win_g', c_int), ('bs', c_int), ('bp', c_ulong), ('bpx', c_ulong),
+                    ('su', c_int), ('em', ctypes.c_long), ('dnp', ctypes.c_long), ('override_redirect', c_int),
+                    ('cm', c_ulong), ('cur', c_ulong)]
+    class XWinAttr(ctypes.Structure):
+        _fields_ = [('x', c_int), ('y', c_int), ('w', c_int), ('h', c_int), ('bw', c_int), ('depth', c_int),
+                    ('visual', c_void_p), ('root', c_ulong), ('cls', c_int), ('bg', c_int), ('wg', c_int),
+                    ('bs', c_int), ('bp', c_ulong), ('bpx', c_ulong), ('su', c_int), ('cm', c_ulong),
+                    ('mi', c_int), ('map_state', c_int), ('aem', ctypes.c_long), ('yem', ctypes.c_long),
+                    ('dnp', ctypes.c_long), ('or_', c_int), ('scr', c_void_p)]
+    class XClassHint(ctypes.Structure):
+        _fields_ = [('res_name', c_void_p), ('res_class', c_void_p)]
+    libx.XQueryTree.argtypes = [c_void_p, c_ulong, ctypes.POINTER(c_ulong), ctypes.POINTER(c_ulong),
+                                ctypes.POINTER(ctypes.POINTER(c_ulong)), ctypes.POINTER(c_uint)]
+    libx.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XWinAttr)]
+    libx.XGetClassHint.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XClassHint)]
+    libx.XFree.argtypes = [c_void_p]
+    def is_camera_up(dpy, root):
+        rr, pr, nk = c_ulong(0), c_ulong(0), c_uint(0)
+        kids = ctypes.POINTER(c_ulong)()
+        if not libx.XQueryTree(dpy, root, ctypes.byref(rr), ctypes.byref(pr), ctypes.byref(kids), ctypes.byref(nk)):
+            return False
+        found = False
+        try:
+            for i in range(nk.value):
+                wa = XWinAttr()
+                if not libx.XGetWindowAttributes(dpy, kids[i], ctypes.byref(wa)) or wa.map_state != 2:
+                    continue
+                ch = XClassHint()
+                if libx.XGetClassHint(dpy, kids[i], ctypes.byref(ch)):
+                    try:
+                        c1 = ctypes.string_at(ch.res_name) if ch.res_name else b''
+                        c2 = ctypes.string_at(ch.res_class) if ch.res_class else b''
+                        if c1 == b'AppCamera' or c2 == b'AppCamera':
+                            found = True
+                            break
+                    finally:
+                        if ch.res_name: libx.XFree(ch.res_name)
+                        if ch.res_class: libx.XFree(ch.res_class)
+        finally:
+            if kids: libx.XFree(kids)
+        return found
+    libx.XOpenDisplay.argtypes = [c_char_p]; libx.XOpenDisplay.restype = c_void_p
+    libx.XDefaultScreen.argtypes = [c_void_p]; libx.XDefaultScreen.restype = c_int
+    libx.XDefaultDepth.argtypes = [c_void_p, c_int]; libx.XDefaultDepth.restype = c_int
+    libx.XDefaultRootWindow.argtypes = [c_void_p]; libx.XDefaultRootWindow.restype = c_ulong
+    libx.XWhitePixel.argtypes = [c_void_p, c_int]; libx.XWhitePixel.restype = c_ulong
+    libx.XCreateSimpleWindow.argtypes = [c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong]
+    libx.XCreateSimpleWindow.restype = c_ulong
+    libx.XChangeWindowAttributes.argtypes = [c_void_p, c_ulong, c_ulong, ctypes.POINTER(XSetWinAttr)]
+    libx.XCreateGC.argtypes = [c_void_p, c_ulong, c_ulong, c_void_p]; libx.XCreateGC.restype = c_void_p
+    libx.XSetForeground.argtypes = [c_void_p, c_void_p, c_ulong]
+    libx.XFillRectangle.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_uint, c_uint]
+    libx.XDrawRectangle.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_uint, c_uint]
+    libx.XDrawString.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_char_p, c_int]
+    libx.XMapRaised.argtypes = [c_void_p, c_ulong]
+    libx.XUnmapWindow.argtypes = [c_void_p, c_ulong]
+    libx.XDestroyWindow.argtypes = [c_void_p, c_ulong]
+    libx.XSync.argtypes = [c_void_p, c_int]
+    libx.XCloseDisplay.argtypes = [c_void_p]
+    dpy = libx.XOpenDisplay(None)
+    if not dpy:
+        sys.exit(0)
+    scr = libx.XDefaultScreen(dpy)
+    depth = libx.XDefaultDepth(dpy, scr)
+    root = libx.XDefaultRootWindow(dpy)
+    white = libx.XWhitePixel(dpy, scr)
+    r, g, b = (0x1b, 0x5e, 0x20)
+    bg = (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)) if depth <= 16 else ((r << 16) | (g << 8) | b)
+    W, H = 680, 110
+    win = libx.XCreateSimpleWindow(dpy, root, 300, 140, W, H, 3, white, bg)
+    swa = XSetWinAttr(); swa.override_redirect = 1
+    libx.XChangeWindowAttributes(dpy, win, 1 << 9, ctypes.byref(swa))
+    gc = libx.XCreateGC(dpy, win, 0, None)
+    t0 = time.time()
+    while time.time() - t0 < 2.2:
+        if is_camera_up(dpy, root):
+            break
+        libx.XMapRaised(dpy, win)
+        libx.XSetForeground(dpy, gc, bg)
+        libx.XFillRectangle(dpy, win, gc, 0, 0, W, H)
+        libx.XSetForeground(dpy, gc, white)
+        libx.XDrawRectangle(dpy, win, gc, 4, 4, W - 9, H - 9)
+        libx.XDrawString(dpy, win, gc, 36, 46, l1, len(l1))
+        libx.XDrawString(dpy, win, gc, 36, 78, l2, len(l2))
+        libx.XSync(dpy, 0)
+        time.sleep(0.25)
+    libx.XUnmapWindow(dpy, win)
+    libx.XDestroyWindow(dpy, win)
+    libx.XSync(dpy, 0)
+    libx.XCloseDisplay(dpy)
+except Exception:
+    pass
+PYEOF
+}
+
+log "=== Factory Stock Recovery COMPLETE - rebooting returns to 100% stock ==="
+restore_sd_ro
+show_banner "DH FACTORY STOCK RESTORED OK!" "All AA/CarPlay patch files removed. Please reboot."
+exit 0

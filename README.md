@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.1.0`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.1.1`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -9,12 +9,9 @@
 > ✅ **안심하세요**: 사용 중인 내비 SD카드를 포맷하지 않으며, 지도 파일은 전혀 건드리지 않습니다. 원할 때 버튼 한 번으로 원래 순정 상태로 되돌릴 수 있습니다.
 
 > [!TIP]
-> **⏪ 이전 버전으로 되돌리기 (롤백 방법)**
-> 최신 버전에서 문제가 생기면 언제든 GitHub **[전체 릴리즈 목록](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases)**(예: [`R1.0.1`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.0.1) · [`R1.0.0`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.0.0))에서 이전 버전으로 바로 돌아갈 수 있습니다.
-> 1. 원하는 이전 버전의 **`Genesis_DH_CarPlay_AA_R*.zip`** 을 내려받아 압축을 풉니다.
-> 2. 차량 SD카드를 PC에 꽂고 이전 버전 폴더의 **`Patch-SD.cmd`** 실행 → **`1`** 입력 *(SD카드를 이전 버전으로 덮어쓰기)*.
-> 3. SD카드를 차량에 꽂고 **`홈` → `설정` → `시스템 정보` → `업데이트`** 를 **1회** 누른 뒤 재부팅합니다.
->    *(※ 부팅 자동 동기화는 실수로 구버전이 덮어씌워지는 것을 막기 위해 다운그레이드를 건너뛰므로, 이전 버전으로 되돌릴 때는 반드시 **`업데이트`를 1번** 눌러 주세요. 완전 순정 복원은 `Patch-SD.cmd` → **`2`** 선택)*
+> **⏪ 이전 버전으로 되돌리기 / 완전 순정 복원 (`recover`)**
+> * **이전 버전 롤백**: GitHub **[전체 릴리즈 목록](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases)**(예: [`R1.0.1`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.0.1) · [`R1.0.0`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.0.0))에서 원하는 버전의 ZIP을 받아 `Patch-SD.cmd` → **`1`** 실행 후, 차량에서 **`업데이트` 1회** 누르면 즉시 해당 버전으로 돌아갑니다.
+> * **완전 순정 복원 (`recover`)**: **[`recover` 릴리즈](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/recover)** (`Genesis_DH_Recover_Stock.zip`)의 **`Patch-Recover-SD.cmd`** 를 실행(또는 `AppUpgrade` 1개만 SD 최상위에 복사)한 뒤 차량에서 **`홈` → `설정` → `시스템 정보` → `업데이트`를 1회** 누르면 차량 내부(`/rw_data`, `myip.sh`)와 SD카드 패치 파일이 모두 제거되어 **100% 공장 순정 상태**로 돌아갑니다. *(복원 전 기존 로그는 `DH_LOGS\`에 자동 보존)*
 
 ---
 
@@ -46,7 +43,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.1.0.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.1.1.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -71,7 +68,11 @@
 ## 🚗 차량에서 쓰는 법
 
 * **안드로이드 폰 (Android Auto · 유선)**: USB 케이블만 꽂으면 자동 실행됩니다.
-* **아이폰 (CarPlay · 무선)**: **CarLinkit CPC200-CCPA** 동글을 차 USB에 꽂고 아이폰 블루투스/CarPlay 연결.
+* **아이폰 (CarPlay · 무선 — 순정 블루투스 직결 권장)**: **CarLinkit CPC200-CCPA** 동글을 차 USB에 꽂고 아이폰 블루투스/CarPlay 연결.
+  * **🎙️ 아이폰 권장 설정 (`DHCP_BT_AUDIO=1`)**: SD카드 `CP_INSTALL\dhcp.conf` 파일에 **`DHCP_BT_AUDIO=1`** 한 줄을 넣고 아이폰을 차량 순정 블루투스에 직결(오디오 소스 BT)하면, **차량 순정 HFP 마이크(통화·Siri 완벽 동작)·순정 스피커·물리 볼륨 노브·핸들 버튼**을 에코 없이 가장 안정적으로 사용할 수 있습니다. *(구형 동글 펌웨어 `2022.04`에서도 Siri 마이크 정상 동작!)*
+* **음성인식 (Siri / Gemini 호출)**:
+  * **추천 (순정 음성인식 간섭 없음)**: AA·CarPlay 화면에서 센터 콘솔 **DIS `BACK` 버튼을 0.65초 길게 누르기** *(짧게 누르면 일반 뒤로가기, 0.65초 길게 누르면 순정 `AppVR`을 깨우지 않고 바로 Siri/Gemini 호출)*.
+  * **핸들 음성인식 버튼**: AA·CarPlay 화면에서 눌러도 Siri/Gemini로 연결되며, 배경 순정 `AppVR` 종료 후 홈으로 튕기지 않게 자동 흡수합니다.
 * **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료. iOS 16 이하 지원 — iOS 17/18은 Apple USB Valeria 프로토콜 차단으로 CarLinkit 무선 CarPlay 사용을 권장합니다)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
 * **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. *(CarPlay도 연결 시 Android Auto와 동일하게 자동 화면 전환)*
@@ -90,11 +91,12 @@
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
 | 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-cluster-media` |
-| 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 (실험) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
+| 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, `libdh-mixwin.so`로 `+0+0` 정규화 + 후방카메라 가드 내장, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
 | CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=180` *(기본값 `180`)* / AA: `AAHU_DPI=180` *(80~320, 기본값 `180`)* |
 | CarPlay 디코더 옵션 변경 | `dhcp.conf`에 `DHCP_DEC_OPTS="-t 1 -l default"` *(기본값; 시험용 2스레드는 `-t 2 -T frame -l default`)* |
-| CarPlay 블루투스 직결 모드 (순정 BT 오디오·HFP 마이크) | `dhcp.conf`에 `DHCP_BT_AUDIO=1` |
+| CarPlay 블루투스 직결 모드 (**아이폰 권장**: 순정 BT 오디오·HFP 마이크·물리 볼륨) | SD `CP_INSTALL\dhcp.conf`에 `DHCP_BT_AUDIO=1` |
+| 일부 차량 후방카메라 색감 이상(분홍/녹색) 시 Xv Blend 포트 우회 | CarPlay: `CP_INSTALL\dhcp.conf`에 `DHCP_XV_PORT=64` / AA: `AA_INSTALL\aahu.conf`에 `AAHU_XV_PORT=64` |
 | 화면 우측 상단 볼륨 바 다시 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `show-volpill` |
 
 </details>

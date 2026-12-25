@@ -72,8 +72,14 @@ if [ "$MIX_REQ" = 1 ] \
    && { [ -f /tmp/aa-has-mixvideo ] || [ ! -f /tmp/aa-gst-probed ]; }; then
   T0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
   set_active_dec mixvideo
-  echo "$(date 2>/dev/null) trying opt-in MixVideo ($ACT_RES): h264parse ! MixVideoDecoderH264 ! MixVideoSink sync=false" >> "$VLOG" 2>/dev/null
-  nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! h264parse ! video/x-h264 ! MixVideoDecoderH264 ! MixVideoSink sync=false 2>>"$VLOG"
+  MIXWIN="$D/libdh-mixwin.so"
+  [ -r "$MIXWIN" ] || MIXWIN=/rw_data/aahu/libdh-mixwin.so
+  echo "$(date 2>/dev/null) trying opt-in MixVideo ($ACT_RES): h264parse ! MixVideoDecoderH264 ! MixVideoSink sync=false (mixwin=$([ -r "$MIXWIN" ] && echo 1 || echo 0))" >> "$VLOG" 2>/dev/null
+  if [ -r "$MIXWIN" ]; then
+    LD_PRELOAD="$MIXWIN" nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! h264parse ! video/x-h264 ! MixVideoDecoderH264 ! MixVideoSink sync=false 2>>"$VLOG"
+  else
+    nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! h264parse ! video/x-h264 ! MixVideoDecoderH264 ! MixVideoSink sync=false 2>>"$VLOG"
+  fi
   RC=$?
   T1=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
   DT=$((T1 - T0))

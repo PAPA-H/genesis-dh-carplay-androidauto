@@ -20,7 +20,54 @@ for app in AppHomeMenu UIStateManagerDaemon AppStandBy; do
   [ -n "${XAUTHORITY:-}" ] && break
 done
 [ -z "${XAUTHORITY:-}" ] && [ -r /home/meego/.Xauthority ] && export XAUTHORITY=/home/meego/.Xauthority
-[ -f "$D/aahu.conf" ] && . "$D/aahu.conf"
+load_aahu_conf() {
+  _cf="$1"
+  [ -f "$_cf" ] && [ -r "$_cf" ] || return 0
+  _tmp="/tmp/.aa-conf.$$"
+  _err="/tmp/.aa-conf-err.$$"
+  _vars="/tmp/.aa-conf-vars.$$"
+  rm -f "$_tmp" "$_err" "$_vars"
+  _raw_n=$(wc -c < "$_cf" 2>/dev/null | tr -d ' \t')
+  _nul_n=$(tr -d '\000' < "$_cf" 2>/dev/null | wc -c | tr -d ' \t')
+  if [ "$_raw_n" != "$_nul_n" ] || ! LC_ALL=C awk 'NR==1 && (/^\377\376/ || /^\376\377/) { exit 1 }' "$_cf" 2>/dev/null; then
+    echo "$(date) WARNING: ignoring $_cf (UTF-16/binary encoding; save as UTF-8)" >&2
+    return 0
+  fi
+  if ! tr -d '\r' < "$_cf" 2>/dev/null | LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {print}' > "$_tmp" 2>/dev/null; then
+    rm -f "$_tmp" "$_err" "$_vars"
+    return 0
+  fi
+  _chk=$(
+    /bin/sh -n "$_tmp" 2>"$_err" || exit 1
+    PATH=""
+    set -e
+    . "$_tmp" >/dev/null 2>>"$_err"
+    printf 'OK'
+  )
+  if [ "$_chk" != "OK" ] || [ -s "$_err" ]; then
+    echo "$(date) WARNING: ignoring invalid $_cf: $(head -n 1 "$_err" 2>/dev/null)" >&2
+    rm -f "$_tmp" "$_err" "$_vars"
+    return 0
+  fi
+  (
+    _sp="$PATH"
+    PATH=""
+    . "$_tmp" >/dev/null 2>&1
+    PATH="$_sp"
+    for _k in AAHU_TOUCH AAHU_SCREEN AAHU_DPI AAHU_APP AAHU_MIXVIDEO AAHU_XV_PORT DH_XV_PORT AAHU_VIDEO \
+              LIBVA_DRIVER_NAME AAHU_VOICE_DEV AAHU_MIC_DEV AAHU_NAVI_MUTE AAHU_HUD AAHU_LOG; do
+      eval "_set=\${$_k+set}; _val=\${$_k-}"
+      if [ "$_set" = "set" ]; then
+        _esc=$(printf '%s' "$_val" | LC_ALL=C sed "s/'/'\\\\''/g")
+        printf "%s='%s'\n" "$_k" "$_esc"
+      fi
+    done
+  ) > "$_vars" 2>/dev/null
+  [ -s "$_vars" ] && . "$_vars"
+  rm -f "$_tmp" "$_err" "$_vars"
+}
+load_aahu_conf "$D/aahu.conf"
+load_aahu_conf /navi/AA_INSTALL/aahu.conf
 [ -n "${AAHU_DPI:-}" ] && export AAHU_DPI
 [ -n "${AAHU_MIXVIDEO:-}" ] && export AAHU_MIXVIDEO
 echo "$(date) start from $D; X: DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY (from ${FOUND_APP:-none})" >&2
