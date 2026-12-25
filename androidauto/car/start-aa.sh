@@ -240,6 +240,49 @@ if [ -z "${AAHU_SELF_UPDATED:-}" ] && [ -f /navi/AA_INSTALL/MD5SUMS ] && [ -f /n
   fi
 fi
 echo "$(date) start-aa: ready (yields to CarLinkit VID 1314 when start-cp alive)" >> "$LOG"
+# One-shot parked boot log export to /navi/DH_LOGS (runs ONCE per boot right after UI settles,
+# BEFORE dump_oplog rotates op-latest.log -> op-prev.log, so previous drive logs are saved even
+# without pressing Update; immediately restores original RO mount via subshell trap).
+export_boot_logs_once() {
+  [ -f /tmp/aa-boot-log-exported ] && return 0
+  [ -e "$D/disable-boot-log" ] || [ -e /navi/AA_INSTALL/disable-boot-log ] && return 0
+  grep -q ' /navi ' /proc/mounts 2>/dev/null || return 0
+  : > /tmp/aa-boot-log-exported 2>/dev/null || true
+  (
+    WAS_RO=$(awk '$2=="/navi" && $4 ~ /^ro(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+    restore_ro() {
+      sync 2>/dev/null || true
+      [ "$WAS_RO" = 1 ] && mount -o remount,ro /navi 2>/dev/null || true
+    }
+    trap 'restore_ro' EXIT INT TERM
+    if [ ! -w /navi ]; then
+      mount -o remount,rw /navi 2>/dev/null || exit 0
+    fi
+    [ -w /navi ] && mkdir -p /navi/DH_LOGS 2>/dev/null || exit 0
+    for f in /rw_data/aahu/op-latest.log /rw_data/aahu/op-prev.log; do
+      if [ -f "$f" ]; then
+        bn=$(basename "$f")
+        cp -f "$f" "/navi/DH_LOGS/$bn.tmp" 2>/dev/null && mv -f "/navi/DH_LOGS/$bn.tmp" "/navi/DH_LOGS/$bn" 2>/dev/null || true
+      fi
+    done
+    [ -f /rw_data/aahu/bus-diag.log ] && cp -f /rw_data/aahu/bus-diag.log /navi/DH_LOGS/bus-diag-aahu.log 2>/dev/null || true
+    [ -f /rw_data/dhcp/bus-diag.log ] && cp -f /rw_data/dhcp/bus-diag.log /navi/DH_LOGS/bus-diag-dhcp.log 2>/dev/null || true
+    {
+      echo "=== BOOT LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) ==="
+      echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION /rw_data/imirror/VERSION 2>/dev/null
+      echo "--- /proc/mounts ---"; grep -E 'navi|rw_data|media|sd[a-z]|mmc' /proc/mounts 2>/dev/null
+      echo "--- /etc/mtab ---"; grep -E 'navi|rw_data|media|sd[a-z]|mmc' /etc/mtab 2>/dev/null
+      echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dh-h264dec|dhcp|dh-ui|aa-hud|aa-mix|gst-launch|AppNavi|AppHome|AppSettings|UIStateManager' | grep -v grep
+      echo "--- dmesg (mmc/fat/navi/usb tail 50) ---"; dmesg 2>/dev/null | grep -v 'Overlay2 Check failed' | grep -iE 'mmc|fat|vfat|navi|io error|readonly|remount|usb|emgd|vaapi|mixvideo|segfault|oom' | tail -n 50
+      for tf in /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/hud.log; do
+        [ -f "$tf" ] || continue
+        echo "--- $tf (tail 100) ---"
+        tail -n 100 "$tf" 2>/dev/null
+      done
+    } > /navi/DH_LOGS/boot-snapshot.tmp 2>/dev/null && mv -f /navi/DH_LOGS/boot-snapshot.tmp /navi/DH_LOGS/boot-snapshot.log 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1
+}
+export_boot_logs_once
 # Optional one-shot Phase-1 READ-ONLY HUD diagnostic capture (only runs if /navi/HUD_CAPTURE/ARMED exists)
 if [ -f /navi/HUD_CAPTURE/ARMED ] && [ -f /navi/HUD_CAPTURE/run.sh ]; then
   sh /navi/HUD_CAPTURE/run.sh </dev/null >/dev/null 2>&1 &

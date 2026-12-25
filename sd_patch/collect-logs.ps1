@@ -95,6 +95,7 @@ $zipPath = Join-Path $outDir ("DH_Logs_" + $stamp + ".zip")
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $candidates = @(
+    "DH_LOGS\boot-snapshot.log",
     "DH_LOGS\op-latest.log",
     "DH_LOGS\op-prev.log",
     "DH_LOGS\bus-diag-aahu.log",
