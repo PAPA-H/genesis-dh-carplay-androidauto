@@ -8,8 +8,8 @@ ba7066e241ee7ce53b882c6a348f1bb5  aa-mix.py
 6616646ab2929eba92695b2f164d15ac  aahu.conf.example
 172838afba224971ec850a8fb8696e63  dh-h264dec
 0d77f25449ce0ca143afd7c8911338f2  dh-ui.py
-8b089ec4564da8120bc9c646359e7fb7  install.sh
+40ff7dbde0c9fa2221dc1150979c331d  install.sh
 7fc1da663af48d379eb5c1e2e01a7583  run-aahu.sh
-ac102f2ecbe5fb9ba0671b44498febdb  start-aa.sh
+b8cafb818c904c10cd6f5643aebba272  start-aa.sh
 258ec9e03ccacb5622a8d442479e1abc  uninstall.sh
 d41d8cd98f00b204e9800998ecf8427e  use-usb

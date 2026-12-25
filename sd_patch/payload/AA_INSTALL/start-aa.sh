@@ -202,6 +202,8 @@ cleanup() {
 trap 'exit 0' INT TERM
 trap 'cleanup' EXIT
 
+# Clear any leftover root-owned OEM upgrade_pass/upgrade_fail flags so stock UI never repeats "Update completed" on reboot
+rm -f /rw_data/home/meego/upgrade_pass /rw_data/home/meego/upgrade_fail /home/meego/upgrade_pass /home/meego/upgrade_fail 2>/dev/null || true
 rotate_live
 echo "$(date) start-aa: waiting for the stock UI" >> "$LOG"
 n=0
@@ -286,7 +288,7 @@ dump_oplog() {
       {
         echo "=== DH OP-LOG SNAPSHOT $(date 2>/dev/null) up=$(cut -d" " -f1 /proc/uptime 2>/dev/null) ==="
         echo "--- version ---"; cat /rw_data/aahu/VERSION /rw_data/dhcp/VERSION /rw_data/imirror/VERSION 2>/dev/null
-        echo "--- res/im status ---"; printf "active-res=%s active-dec=%s nativedec-fail=%s im-nativedec-fail=%s im-status=%s cp-active-dec=%s cp-nativedec-fail=%s\n" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/aa-active-dec 2>/dev/null || echo none)" "$(cat /tmp/aa-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)" "$(cat /tmp/cp-active-dec 2>/dev/null || echo none)" "$(cat /tmp/cp-nativedec-failed 2>/dev/null || echo none)"
+        echo "--- res/im status ---"; printf "active-res=%s active-dec=%s has-mixvideo=%s mixvideo-fail=%s nativedec-fail=%s im-nativedec-fail=%s im-status=%s cp-active-dec=%s cp-mixvideo-fail=%s cp-nativedec-fail=%s\n" "$(cat /tmp/aa-active-res 2>/dev/null || echo unknown)" "$(cat /tmp/aa-active-dec 2>/dev/null || echo none)" "$([ -f /tmp/aa-has-mixvideo ] && echo 1 || echo 0)" "$(cat /tmp/aa-mixvideo-failed 2>/dev/null || echo none)" "$(cat /tmp/aa-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-nativedec-failed 2>/dev/null || echo none)" "$(cat /tmp/im-status.txt 2>/dev/null || echo none)" "$(cat /tmp/cp-active-dec 2>/dev/null || echo none)" "$(cat /tmp/cp-mixvideo-failed 2>/dev/null || echo none)" "$(cat /tmp/cp-nativedec-failed 2>/dev/null || echo none)"
         echo "--- uptime / load / mem ---"
         cat /proc/uptime /proc/loadavg 2>/dev/null
         free 2>/dev/null || head -n 5 /proc/meminfo 2>/dev/null

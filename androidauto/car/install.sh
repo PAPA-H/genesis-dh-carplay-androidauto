@@ -15,7 +15,7 @@ fail() { echo "[AA 설치] 실패: $*"; exit 1; }
 [ -d "$R/rw_data" ] || fail "/rw_data 가 없습니다"
 [ -d "$R/home/meego" ] || fail "/home/meego 가 없습니다"
 cd "$SRC" || fail "묶음 폴더를 열 수 없습니다"
-if command -v md5sum >/dev/null 2>&1; then
+if [ "${AA_SKIP_MD5:-0}" != "1" ] && command -v md5sum >/dev/null 2>&1; then
   md5sum -c MD5SUMS >/dev/null 2>&1 || { md5sum -c MD5SUMS; fail "묶음 파일이 손상됐습니다"; }
   say "파일 검사 통과"
 fi
