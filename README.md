@@ -8,6 +8,14 @@
 
 > ✅ **안심하세요**: 사용 중인 내비 SD카드를 포맷하지 않으며, 지도 파일은 전혀 건드리지 않습니다. 원할 때 버튼 한 번으로 원래 순정 상태로 되돌릴 수 있습니다.
 
+> [!TIP]
+> **⏪ 이전 버전으로 되돌리기 (롤백 방법)**
+> 최신 버전에서 문제가 생기면 언제든 GitHub **[전체 릴리즈 목록](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases)**(예: [`R1.0.1`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.0.1) · [`R1.0.0`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.0.0))에서 이전 버전으로 바로 돌아갈 수 있습니다.
+> 1. 원하는 이전 버전의 **`Genesis_DH_CarPlay_AA_R*.zip`** 을 내려받아 압축을 풉니다.
+> 2. 차량 SD카드를 PC에 꽂고 이전 버전 폴더의 **`Patch-SD.cmd`** 실행 → **`1`** 입력 *(SD카드를 이전 버전으로 덮어쓰기)*.
+> 3. SD카드를 차량에 꽂고 **`홈` → `설정` → `시스템 정보` → `업데이트`** 를 **1회** 누른 뒤 재부팅합니다.
+>    *(※ 부팅 자동 동기화는 실수로 구버전이 덮어씌워지는 것을 막기 위해 다운그레이드를 건너뛰므로, 이전 버전으로 되돌릴 때는 반드시 **`업데이트`를 1번** 눌러 주세요. 완전 순정 복원은 `Patch-SD.cmd` → **`2`** 선택)*
+
 ---
 
 ## ⚠️ 세부 면책 및 라이선스 안내 (`MIT License`)
