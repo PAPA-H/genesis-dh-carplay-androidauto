@@ -7,8 +7,8 @@ a644dd2b0207bef0a7b71655b7650502  cp-video.sh
 e9991e1dd2bce00d9c1619669045b7bb  cp-audio.sh
 12984fb26d19d0c9614ce5b1823d3656  cp-mic.sh
 ba7066e241ee7ce53b882c6a348f1bb5  aa-mix.py
-aee749112f26c44ec18c49dbb4a3dd25  aa-hud.py
-fd2d797c782a0d9cef36fd642d9cdd56  dh-ui.py
+ce8e06bd433bfdc78d36bf4af65f5681  aa-hud.py
+53ff96588eef2a393dc9b6b97d808c03  dh-ui.py
 c15400cf09a12f13f97c15ae882ad042  uninstall.sh
 90678fed95c57e70ac97bfc37756bd91  dhcp.conf.example
-5a5902d7516d23af8cc9463653c0ed51  VERSION
+5d2170b21f373d9adfcca38bbc358057  VERSION

@@ -167,8 +167,24 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         # lcd_mode: 0=Forced Night, 1=Forced Day, 2=Auto ILL (verified from BIN/APPNAVI 0x080cdd90)
         # ill_night: from AskLcdSetInfoValue reply[1] / LgeDBus_EventDayNightStatus (0=Night, !=0=Day)
         st = {'mix': False, 'vol': -1, 'max': 45, 'main_vol': -1, 'main_max': 45, 'svs_ts': 0.0, 'dbg': 0, 'kdbg': 0, 'lcd_mode': 2, 'ill_night': 0, 'last_night': -1,
-              'afw_n': 0, 'vcmd': 0, 'q_n': 0, 'q_due': 0.0, 'q_why': '', 'q_last': 0.0, 'q_raw': None}
+              'afw_n': 0, 'vcmd': 0, 'q_n': 0, 'q_due': 0.0, 'q_why': '', 'q_last': 0.0, 'q_raw': None, 'q_force': False,
+              'v02': -1, 'v70': -1, 'main01': -1, 'nv_synced': 0, 'cmd_sig': None, 'cmd_s02': 0, 'cmd_s70': 0, 'cmd_sq': 0, 'fast_until': 0.0}
         afw_seen = {}       # (event id, dst) -> times logged
+        navivol_cmd = osd_path.replace('dh-vol-', 'dh-navivol-cmd-').replace('.osd', '')
+        navivol_state = osd_path.replace('dh-vol-', 'dh-navivol-state-').replace('.osd', '')
+
+        def write_navivol_state():
+            tmp = navivol_state + '.tmp'
+            try:
+                f = open(tmp, 'w')
+                f.write('%.3f %d %d %d %d %d %d\n' % (
+                    time.time(), st['v02'], st['v70'], st['main01'], st['nv_synced'],
+                    st['cmd_s02'], st['cmd_s70']))
+                f.close()
+                os.chmod(tmp, 0x1a4)
+                os.rename(tmp, navivol_state)
+            except Exception:
+                pass
 
         def apply_night():
             if st['lcd_mode'] == 0:
@@ -230,8 +246,10 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 return res
             return [int(v)] if v is not None else []
 
-        def query_volumes(why):
-            if _nbus is None or _dbus_ll is None or st['q_n'] >= 60:
+        def query_volumes(why, force=False):
+            if _nbus is None or _dbus_ll is None:
+                return
+            if (not force) and st['q_n'] >= 60:
                 return
             st['q_n'] += 1
             st['q_last'] = time.time()
@@ -244,17 +262,88 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 if old is not None and len(old) == len(raw):
                     diff = ' changed=%s' % str([(i, old[i], raw[i]) for i in range(len(raw)) if old[i] != raw[i]])
                 st['q_raw'] = raw
-                dlog('volinfo 0x0211 (%s) n=%d raw=%s%s main_seen=%d' % (why, len(raw), str(raw), diff, st['main_vol']))
+                # Verified from BIN/AppNavi + librpmclient.so + real-car n=53 0x0211 replies:
+                # raw[2]=main(0x01), raw[4]=navi voice(0x02), raw[52]=navi alert/mix(0x70)
+                if len(raw) >= 5:
+                    if 0 <= raw[2] <= 100:
+                        st['main01'] = raw[2]
+                    if 0 <= raw[4] <= 45:
+                        st['v02'] = raw[4]
+                    if len(raw) > 52 and 0 <= raw[52] <= 45:
+                        st['v70'] = raw[52]
+                    elif st['v02'] >= 0:
+                        st['v70'] = st['v02']
+                    st['nv_synced'] = 1
+                    write_navivol_state()
+                if st['q_n'] <= 120:
+                    dlog('volinfo 0x0211 (%s) n=%d raw=%s%s main_seen=%d' % (why, len(raw), str(raw), diff, st['main_vol']))
             except Exception:
-                dlog('volinfo 0x0211 (%s) err=%s' % (why, sys.exc_info()[1]))
-        def want_query(why, delay):
-            # One query once the changes have settled, and never more often than every 2 s
+                if st['q_n'] <= 120:
+                    dlog('volinfo 0x0211 (%s) err=%s' % (why, sys.exc_info()[1]))
+
+        def want_query(why, delay, force=False):
+            # One query once the changes have settled; passive queries capped to every 2s
             now_q = time.time()
             due = now_q + delay
-            if 0.0 <= now_q - st['q_last'] < 2.0:
+            if (not force) and (0.0 <= now_q - st['q_last'] < 2.0):
                 due = max(due, st['q_last'] + 2.0)
             st['q_due'] = due
             st['q_why'] = why
+            st['q_force'] = bool(force)
+
+        def set_stock_navi_vol(mode, val):
+            if mode not in (0x02, 0x70):
+                return
+            iv = max(0, min(45, int(val)))
+            if _nbus is None:
+                vlog('stock navi vol 0x0113 skipped: session bus unavailable')
+                return
+            try:
+                # Exact stock AppNavi / librpmclient.so path (0x7988..0x7a49):
+                # com.lge.car.micom / com.lge.car.micom.audioif ProcessAudioControlMessage(0x0113, mode, vol)
+                _nbus.call_blocking('com.lge.car.micom', '/', 'com.lge.car.micom.audioif',
+                                    'ProcessAudioControlMessage', 'iii',
+                                    (int(0x0113), int(mode), iv), timeout=0.8)
+                if mode == 0x02:
+                    st['v02'] = iv
+                else:
+                    st['v70'] = iv
+                st['nv_synced'] = 1
+                write_navivol_state()
+                vlog('stock navi vol set 0x0113 mode=0x%02x val=%d' % (mode, iv))
+                want_query('after menu 0x0113 mode=0x%02x val=%d' % (mode, iv), 0.4, force=True)
+            except Exception:
+                vlog('stock navi vol 0x0113 mode=0x%02x val=%d err=%s' % (mode, iv, sys.exc_info()[1]))
+
+        def poll_navivol_cmd():
+            try:
+                sc = os.stat(navivol_cmd)
+                sig = (sc.st_ino, sc.st_mtime, sc.st_size)
+                if sig == st['cmd_sig']:
+                    return
+                st['cmd_sig'] = sig
+                f = open(navivol_cmd, 'r')
+                parts = f.read().strip().split()
+                f.close()
+                if len(parts) < 5:
+                    return
+                s02, v02, s70, v70, sq = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+            except Exception:
+                return
+            now_m = _mono_time()
+            if sq > st['cmd_sq']:
+                st['cmd_sq'] = sq
+                st['fast_until'] = now_m + 10.0
+                query_volumes('menu', force=True)
+            if s02 > st['cmd_s02']:
+                st['cmd_s02'] = s02
+                st['fast_until'] = now_m + 10.0
+                set_stock_navi_vol(0x02, v02)
+            if s70 > st['cmd_s70']:
+                st['cmd_s70'] = s70
+                st['fast_until'] = now_m + 10.0
+                set_stock_navi_vol(0x70, v70)
+
         # Stock apps ask 0x0211 themselves while booting, and micommanager keeps one pending reply per command: stay away
         want_query('start', 45.0)
 
@@ -314,10 +403,19 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
             elif cur_member == 'ProcessAudioControlMessage':
                 # A stock volume command (navigation sound settings): log it, then read all volumes back
                 if len(cur_ints) >= 3 and cur_ints[0] == 0x0113:
+                    md = cur_ints[1] & 0xff
+                    vl = cur_ints[2]
+                    if md in (0x02, 0x70) and 0 <= vl <= 45:
+                        if md == 0x02:
+                            st['v02'] = vl
+                        else:
+                            st['v70'] = vl
+                        st['nv_synced'] = 1
+                        write_navivol_state()
                     if st['vcmd'] < 60:
                         st['vcmd'] += 1
-                        dlog('stock 0x0113 volume cmd mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]))
-                    want_query('after 0x0113 mode=0x%02x val=%d' % (cur_ints[1] & 0xff, cur_ints[2]), 0.5)
+                        dlog('stock 0x0113 volume cmd mode=0x%02x val=%d' % (md, vl))
+                    want_query('after 0x0113 mode=0x%02x val=%d' % (md, vl), 0.5)
                 elif cur_ints and cur_ints[0] not in (0x0112, 0x0211):
                     # any other audio command (source, mute, call, microphone): what the stock system does around a call
                     key = 'acmd ' + str((cur_ints[:6], cur_hex[:12]))
@@ -413,13 +511,18 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         while running[0] and p_alive():
             if proc.poll() is not None:
                 break
-            # 20ms flush window while assembling a message, 1.0s 0%-CPU idle otherwise
+            if not cur_member:
+                poll_navivol_cmd()
+            # 20ms flush window while assembling a message, 40ms while menu active, 250ms idle
             if st['q_due'] > 0.0 and (not cur_member):
                 wait_q = st['q_due'] - time.time()
                 if wait_q <= 0.0 or wait_q > 60.0:      # > 60: the clock jumped
                     st['q_due'] = 0.0
-                    query_volumes(st['q_why'])
-            r, _, _ = select.select([fd], [], [], 0.02 if cur_member else (0.2 if st['q_due'] > 0.0 else 1.0))
+                    qf = st['q_force']
+                    st['q_force'] = False
+                    query_volumes(st['q_why'], force=qf)
+            sel_w = 0.02 if cur_member else (0.04 if _mono_time() < st['fast_until'] else (0.2 if st['q_due'] > 0.0 else 0.25))
+            r, _, _ = select.select([fd], [], [], sel_w)
             if not r:
                 if cur_member and (not in_bytes):
                     flush_msg()
@@ -647,6 +750,15 @@ for _hp in (('/rw_data/aahu/', '/navi/AA_INSTALL/') if MODE == 'aa' else ('/rw_d
         PILL_HIDDEN = False
 PILL_LABEL = 'NAV' if MODE == 'aa' else 'CP'
 NAVI_VOL_PATH = '/rw_data/aahu/navi-vol' if MODE == 'aa' else '/rw_data/dhcp/cp-vol'
+# Stock Navigation Voice Guidance Volume Menu (uses exact stock MICOM 0x0113 mode=0x02 Voice + mode=0x70 Alert)
+VOL_MENU_ENABLED = True
+for _vp in (('/rw_data/aahu/', '/navi/AA_INSTALL/') if MODE == 'aa' else ('/rw_data/dhcp/', '/navi/CP_INSTALL/')):
+    if os.path.exists(_vp + 'disable-vol-menu') or os.path.exists(_vp + 'disable-vol-menu.txt'):
+        VOL_MENU_ENABLED = False
+NBTN_X, NBTN_Y, NBTN_W, NBTN_H = (1174, 8, 96, 38) if PILL_HIDDEN else (970, 10, 96, 38)
+NMENU_X, NMENU_Y, NMENU_W, NMENU_H = 910, 54, 360, 186
+NAVI_VOL_CMD_PATH = '/tmp/dh-navivol-cmd-%s' % MODE
+NAVI_VOL_STATE_PATH = '/tmp/dh-navivol-state-%s' % MODE
 # Live Right-Side Vertical Volume OSD (76x420 on right edge: completely clear of AA left dock & top bar!)
 VOL_X, VOL_Y, VOL_W, VOL_H = 1192, 150, 76, 420
 VOL_OSD_PATH = '/tmp/dh-vol-%s.osd' % MODE
@@ -670,6 +782,16 @@ state = {
     'user_active': False,
     'btn_visible': False,
     'nvol_visible': False,
+    'nbtn_visible': False,
+    'nmenu_open': False,
+    'nmenu_v02': -1,
+    'nmenu_v70': -1,
+    'nmenu_synced': False,
+    'nmenu_dirty': False,
+    'nmenu_close_at': 0.0,
+    'nmenu_s02': 0,
+    'nmenu_s70': 0,
+    'nmenu_sq': 0,
     'trigger_activate': False,
     'trigger_deactivate': False,
     'deactivate_reason': '',
@@ -689,6 +811,21 @@ state = {
 
 _navi_lock = threading.Lock()
 _vr_lock = threading.Lock()
+_nmenu_lock = threading.Lock()
+
+def _write_navivol_cmd_locked():
+    tmp = NAVI_VOL_CMD_PATH + '.tmp'
+    try:
+        f = open(tmp, 'w')
+        f.write('%d %d %d %d %d\n' % (
+            state['nmenu_s02'], state['nmenu_v02'],
+            state['nmenu_s70'], state['nmenu_v70'],
+            state['nmenu_sq']))
+        f.close()
+        os.chmod(tmp, 0x1a4)
+        os.rename(tmp, NAVI_VOL_CMD_PATH)
+    except Exception:
+        pass
 NAVI_PAUSE_FILE = '/tmp/dh-navi-paused'
 NAVI_THROTTLE_FILE = '/tmp/dh-navi-throttled'
 # Proven from BIN/APPNAVI (0x807cc70..0x807ccbe): AppNavi installs a crash handler on SIGCONT (sig 18)
@@ -2084,6 +2221,68 @@ def touch_loop():
     def in_nvol(px, py):
         return PILL_ENABLED and (not PILL_HIDDEN) and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
 
+    def in_nbtn(px, py):
+        return VOL_MENU_ENABLED and state['nbtn_visible'] and (NBTN_X <= px < (NBTN_X + NBTN_W)) and (NBTN_Y <= py < (NBTN_Y + NBTN_H))
+
+    def in_nmenu(px, py):
+        return VOL_MENU_ENABLED and state['nmenu_open'] and (NMENU_X <= px < (NMENU_X + NMENU_W)) and (NMENU_Y <= py < (NMENU_Y + NMENU_H))
+
+    def handle_nbtn_tap():
+        with _nmenu_lock:
+            opening = not state['nmenu_open']
+            state['nmenu_open'] = opening
+            if opening:
+                state['nmenu_close_at'] = _mono_time() + 8.0
+                state['nmenu_sq'] += 1
+                _write_navivol_cmd_locked()
+            state['nmenu_dirty'] = True
+        log('stock navi vol menu %s' % ('opened' if opening else 'closed'))
+
+    def handle_nmenu_tap(px, py):
+        rx = px - NMENU_X
+        ry = py - NMENU_Y
+        changed = ''
+        with _nmenu_lock:
+            if not state['nmenu_open']:
+                return
+            if rx >= 312 and ry < 42:
+                state['nmenu_open'] = False
+                state['nmenu_dirty'] = True
+                changed = 'closed via X'
+            else:
+                state['nmenu_close_at'] = _mono_time() + 8.0
+                if 42 <= ry < 110:
+                    cur = state['nmenu_v02'] if state['nmenu_v02'] >= 0 else 10
+                    if 76 <= rx < 146:
+                        nv = max(0, cur - 1)
+                        state['nmenu_v02'] = nv
+                        state['nmenu_s02'] += 1
+                        _write_navivol_cmd_locked()
+                        changed = 'VOICE(0x02) -> %d/45' % nv
+                    elif 290 <= rx < 358:
+                        nv = min(45, cur + 1)
+                        state['nmenu_v02'] = nv
+                        state['nmenu_s02'] += 1
+                        _write_navivol_cmd_locked()
+                        changed = 'VOICE(0x02) -> %d/45' % nv
+                elif 110 <= ry < 184:
+                    cur = state['nmenu_v70'] if state['nmenu_v70'] >= 0 else 10
+                    if 76 <= rx < 146:
+                        nv = max(0, cur - 1)
+                        state['nmenu_v70'] = nv
+                        state['nmenu_s70'] += 1
+                        _write_navivol_cmd_locked()
+                        changed = 'ALERT(0x70) -> %d/45' % nv
+                    elif 290 <= rx < 358:
+                        nv = min(45, cur + 1)
+                        state['nmenu_v70'] = nv
+                        state['nmenu_s70'] += 1
+                        _write_navivol_cmd_locked()
+                        changed = 'ALERT(0x70) -> %d/45' % nv
+                state['nmenu_dirty'] = True
+        if changed:
+            log('stock navi vol menu tap (%d,%d): %s' % (px, py, changed))
+
     def handle_nvol_tap(px, py):
         cur = state['aa_navi_vol']
         if px < NVOL_X + 54:
@@ -2533,18 +2732,33 @@ def touch_loop():
                         sample_logs += 1
 
                     if state['ui_shown'] and grabbed:
-                        # Single gesture owner for floating AA Navi Volume pill
+                        # Single gesture owner for Stock Navi Vol Menu / floating button / legacy pill
                         if pill_owner is not None:
                             if len(cur_active) == 1 and cur_active[0][0] == pill_slot:
                                 pt = (cur_active[0][1], cur_active[0][2])
                                 if pill_owner == 'nvol' and (not in_nvol(pt[0], pt[1])):
                                     pill_owner = 'cancelled'
                                     pill_pt = None
-                                elif pill_owner == 'nvol':
+                                elif pill_owner == 'nbtn' and (not in_nbtn(pt[0], pt[1])):
+                                    pill_owner = 'cancelled'
+                                    pill_pt = None
+                                elif pill_owner == 'nmenu' and (not in_nmenu(pt[0], pt[1])):
+                                    pill_owner = 'cancelled'
+                                    pill_pt = None
+                                elif pill_owner in ('nvol', 'nbtn', 'nmenu', 'nmenu_out'):
                                     pill_pt = pt
                             elif len(cur_active) == 0:
                                 if pill_owner == 'nvol' and pill_pt and in_nvol(pill_pt[0], pill_pt[1]):
                                     handle_nvol_tap(pill_pt[0], pill_pt[1])
+                                elif pill_owner == 'nbtn' and pill_pt and in_nbtn(pill_pt[0], pill_pt[1]):
+                                    handle_nbtn_tap()
+                                elif pill_owner == 'nmenu' and pill_pt and in_nmenu(pill_pt[0], pill_pt[1]):
+                                    handle_nmenu_tap(pill_pt[0], pill_pt[1])
+                                elif pill_owner == 'nmenu_out':
+                                    with _nmenu_lock:
+                                        if state['nmenu_open']:
+                                            state['nmenu_open'] = False
+                                            state['nmenu_dirty'] = True
                                 pill_owner = None
                                 pill_slot = None
                                 pill_pt = None
@@ -2553,15 +2767,28 @@ def touch_loop():
                                 pill_pt = None
                             continue
                         if (not prev_active) and len(cur_active) == 1:
-                            if in_nvol(cur_active[0][1], cur_active[0][2]):
+                            p0x, p0y = cur_active[0][1], cur_active[0][2]
+                            if in_nbtn(p0x, p0y):
+                                pill_owner = 'nbtn'
+                                pill_slot = cur_active[0][0]
+                                pill_pt = (p0x, p0y)
+                                pend_move = None
+                                continue
+                            if state['nmenu_open']:
+                                pill_owner = 'nmenu' if in_nmenu(p0x, p0y) else 'nmenu_out'
+                                pill_slot = cur_active[0][0]
+                                pill_pt = (p0x, p0y)
+                                pend_move = None
+                                continue
+                            if in_nvol(p0x, p0y):
                                 pill_owner = 'nvol'
                                 pill_slot = cur_active[0][0]
-                                pill_pt = (cur_active[0][1], cur_active[0][2])
+                                pill_pt = (p0x, p0y)
                                 pend_move = None
                                 continue
                         if prev_active and cur_active:
                             prev_ids_n = set(p[0] for p in prev_active)
-                            cur_active = [p for p in cur_active if (p[0] in prev_ids_n) or (not in_nvol(p[1], p[2]))]
+                            cur_active = [p for p in cur_active if (p[0] in prev_ids_n) or (not (in_nvol(p[1], p[2]) or in_nbtn(p[1], p[2]) or in_nmenu(p[1], p[2])))]
 
                         prev_map = dict((p[0], p) for p in prev_active)
                         cur_map = dict((p[0], p) for p in cur_active)
@@ -2710,8 +2937,9 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting v7.10 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s' % (
-        MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off')))
+    log('starting R1.1.2 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
+        MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
+        1 if VOL_MENU_ENABLED else 0))
 
     # Launch clean uid=500 D-Bus volume watcher BEFORE XOpenDisplay / touch_loop (zero inherited FDs!)
     # Ensure LOG_PATH is writable by uid=500 so --vol-watch diagnostics are never lost to EACCES
@@ -2721,7 +2949,7 @@ def main():
         pass
     open_bus_diag()
     vol_proc = None
-    for _tp in (VOL_OSD_PATH, FRONT_REQ_PATH, '/tmp/dh-night.state'):
+    for _tp in (VOL_OSD_PATH, FRONT_REQ_PATH, NAVI_VOL_CMD_PATH, NAVI_VOL_STATE_PATH, '/tmp/dh-night.state'):
         try:
             if os.path.exists(_tp):
                 os.unlink(_tp)
@@ -2729,6 +2957,15 @@ def main():
             pass
     def start_vol_watcher():
         try:
+            with _nmenu_lock:
+                state['nmenu_s02'] = 0
+                state['nmenu_s70'] = 0
+                state['nmenu_sq'] = 0
+            try:
+                if os.path.exists(NAVI_VOL_CMD_PATH):
+                    os.unlink(NAVI_VOL_CMD_PATH)
+            except Exception:
+                pass
             dn_r = open('/dev/null', 'r')
             dn_w = open('/dev/null', 'w')
             try:
@@ -2916,6 +3153,141 @@ def main():
         libx.XDrawString(dpy, nvol_win, nvol_gc, tx, cy + 5, txt, len(txt))
         libx.XFlush(dpy)
 
+    # 2c. Stock Navigation Voice Volume Menu Trigger Pill + Popup (exact MICOM 0x0113 mode=0x02 & mode=0x70)
+    nmenu_bg   = pack_rgb(depth, 0x12, 0x18, 0x24)
+    nmenu_hdr  = pack_rgb(depth, 0x1c, 0x26, 0x38)
+    nmenu_btn  = pack_rgb(depth, 0x27, 0x35, 0x4b)
+    nmenu_brd  = pack_rgb(depth, 0x4a, 0x64, 0x84)
+    nmenu_trk  = pack_rgb(depth, 0x2b, 0x35, 0x45)
+    nmenu_org  = pack_rgb(depth, 0xff, 0x91, 0x00)
+    nmenu_cyn  = pack_rgb(depth, 0x29, 0xb6, 0xf6)
+    nmenu_dim  = pack_rgb(depth, 0x90, 0xa4, 0xae)
+    nbtn_win = libx.XCreateSimpleWindow(dpy, root, NBTN_X, NBTN_Y, NBTN_W, NBTN_H, 1, nmenu_brd, nmenu_bg)
+    libx.XChangeWindowAttributes(dpy, nbtn_win, 1 << 9, ctypes.byref(swa))
+    libx.XSelectInput(dpy, nbtn_win, 1 << 15)  # ExposureMask
+    libx.XStoreName(dpy, nbtn_win, b'DHNaviVolBtn')
+    nbtn_gc = libx.XCreateGC(dpy, nbtn_win, 0, None)
+    nbtn_mapped = False
+    last_nbtn_raise_ts = 0.0
+
+    nmenu_win = libx.XCreateSimpleWindow(dpy, root, NMENU_X, NMENU_Y, NMENU_W, NMENU_H, 2, nmenu_org, nmenu_bg)
+    libx.XChangeWindowAttributes(dpy, nmenu_win, 1 << 9, ctypes.byref(swa))
+    libx.XSelectInput(dpy, nmenu_win, 1 << 15)  # ExposureMask
+    libx.XStoreName(dpy, nmenu_win, b'DHNaviVolMenu')
+    nmenu_gc = libx.XCreateGC(dpy, nmenu_win, 0, None)
+    nmenu_mapped = False
+    last_nmenu_raise_ts = 0.0
+    navivol_state_sig = None
+
+    def draw_nbtn():
+        with _nmenu_lock:
+            is_open = state['nmenu_open']
+            v02 = state['nmenu_v02']
+        libx.XSetForeground(dpy, nbtn_gc, nmenu_hdr if is_open else nmenu_bg)
+        libx.XFillRectangle(dpy, nbtn_win, nbtn_gc, 0, 0, NBTN_W, NBTN_H)
+        libx.XSetForeground(dpy, nbtn_gc, nmenu_org if is_open else nmenu_brd)
+        libx.XDrawRectangle(dpy, nbtn_win, nbtn_gc, 0, 0, NBTN_W - 1, NBTN_H - 1)
+        # Compact vector speaker icon on left (x=10..25, y=11..27)
+        libx.XSetForeground(dpy, nbtn_gc, nmenu_org if is_open else white)
+        libx.XFillRectangle(dpy, nbtn_win, nbtn_gc, 10, 15, 5, 8)
+        libx.XFillRectangle(dpy, nbtn_win, nbtn_gc, 15, 13, 3, 12)
+        libx.XFillRectangle(dpy, nbtn_win, nbtn_gc, 18, 11, 3, 16)
+        libx.XFillRectangle(dpy, nbtn_win, nbtn_gc, 23, 14, 2, 10)
+        lbl = ('NAV %2d' % v02).encode('ascii') if v02 >= 0 else b'NAV VOL'
+        libx.XSetForeground(dpy, nbtn_gc, white)
+        libx.XDrawString(dpy, nbtn_win, nbtn_gc, 32, 24, lbl, len(lbl))
+        libx.XFlush(dpy)
+
+    def draw_nmenu():
+        with _nmenu_lock:
+            v02 = state['nmenu_v02']
+            v70 = state['nmenu_v70']
+        libx.XSetForeground(dpy, nmenu_gc, nmenu_bg)
+        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 0, 0, NMENU_W, NMENU_H)
+        # Header band + [X] close button
+        libx.XSetForeground(dpy, nmenu_gc, nmenu_hdr)
+        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 2, 2, NMENU_W - 4, 34)
+        libx.XSetForeground(dpy, nmenu_gc, nmenu_org)
+        libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 1, 1, NMENU_W - 3, NMENU_H - 3)
+        htxt = b'STOCK NAVI VOLUME'
+        libx.XSetForeground(dpy, nmenu_gc, white)
+        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, 24, htxt, len(htxt))
+        libx.XSetForeground(dpy, nmenu_gc, nmenu_btn)
+        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 316, 6, 36, 26)
+        libx.XSetForeground(dpy, nmenu_gc, white)
+        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 331, 24, b'X', 1)
+
+        rows = (
+            (46, b'VOICE', b'0x02', v02, nmenu_org),
+            (114, b'ALERT', b'0x70', v70, nmenu_cyn),
+        )
+        for ry, name_b, tag_b, val, acc in rows:
+            # Label & stock mode tag
+            libx.XSetForeground(dpy, nmenu_gc, white)
+            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, ry + 24, name_b, len(name_b))
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_dim)
+            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, ry + 42, tag_b, len(tag_b))
+            # [-] button (x=82..140, y=ry+6..ry+54)
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_btn)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 82, ry + 6, 58, 48)
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
+            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 82, ry + 6, 57, 47)
+            libx.XSetForeground(dpy, nmenu_gc, white)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 102, ry + 28, 18, 4)
+            # [+] button (x=294..352, y=ry+6..ry+54)
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_btn)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 294, ry + 6, 58, 48)
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
+            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 294, ry + 6, 57, 47)
+            libx.XSetForeground(dpy, nmenu_gc, white)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 314, ry + 28, 18, 4)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 321, ry + 21, 4, 18)
+            # Value text & horizontal fill bar (x=150..284)
+            vtxt = ('%2d / 45' % val).encode('ascii') if val >= 0 else b'-- / 45'
+            libx.XSetForeground(dpy, nmenu_gc, white)
+            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 194, ry + 22, vtxt, len(vtxt))
+            bx, by, bw, bh = 150, ry + 34, 134, 14
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_trk)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, bx, by, bw, bh)
+            if val > 0:
+                fw = int(bw * min(val, 45) // 45)
+                if fw > 0:
+                    libx.XSetForeground(dpy, nmenu_gc, acc)
+                    libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, bx, by, fw, bh)
+            libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
+            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, bx, by, bw - 1, bh - 1)
+        libx.XFlush(dpy)
+
+    def poll_navivol_state():
+        try:
+            st_ns = os.stat(NAVI_VOL_STATE_PATH)
+            sig = (st_ns.st_ino, st_ns.st_mtime, st_ns.st_size)
+            if sig == poll_navivol_state.sig:
+                return False
+            poll_navivol_state.sig = sig
+            f = open(NAVI_VOL_STATE_PATH, 'r')
+            parts = f.read().strip().split()
+            f.close()
+            if len(parts) < 7:
+                return False
+            rv02, rv70, rsyn = int(parts[1]), int(parts[2]), int(parts[4])
+            ack02, ack70 = int(parts[5]), int(parts[6])
+        except Exception:
+            return False
+        changed = False
+        with _nmenu_lock:
+            if ack02 >= state['nmenu_s02'] and 0 <= rv02 <= 45 and state['nmenu_v02'] != rv02:
+                state['nmenu_v02'] = rv02
+                changed = True
+            if ack70 >= state['nmenu_s70'] and 0 <= rv70 <= 45 and state['nmenu_v70'] != rv70:
+                state['nmenu_v70'] = rv70
+                changed = True
+            if rsyn and (not state['nmenu_synced']):
+                state['nmenu_synced'] = True
+                changed = True
+        return changed
+    poll_navivol_state.sig = None
+
     # 3. 1x1 override_redirect proxy host window (unique class per mode so stock AppMediaPlayer never fights AppCamera!)
     host_win = libx.XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, black, black)
     libx.XChangeWindowAttributes(dpy, host_win, 1 << 9, ctypes.byref(swa))
@@ -2934,7 +3306,7 @@ def main():
     libx.XChangeWindowAttributes(dpy, marker_win, 1 << 9, ctypes.byref(swa))
     libx.XStoreName(dpy, marker_win, b'DHStackMarker')
 
-    our_wins = set([btn_win, vol_win, nvol_win, host_win, init_win, marker_win])
+    our_wins = set([btn_win, vol_win, nvol_win, nbtn_win, nmenu_win, host_win, init_win, marker_win])
 
     def query_tree():
         r = c_ulong(0); p = c_ulong(0)
@@ -3107,7 +3479,7 @@ def main():
         if on and PILL_ENABLED and (not PILL_HIDDEN):
             now_n = time.time()
             state['nvol_visible'] = True
-            if (not nvol_mapped) or (top_view_win != nvol_win and top_view_win != vol_win and (now_n - last_nvol_raise_ts >= 0.5)):
+            if (not nvol_mapped) or (top_view_win not in (nvol_win, vol_win, nbtn_win, nmenu_win) and (now_n - last_nvol_raise_ts >= 0.5)):
                 libx.XMapRaised(dpy, nvol_win)
                 draw_nvol()
                 return True, now_n
@@ -3117,6 +3489,36 @@ def main():
                 libx.XUnmapWindow(dpy, nvol_win)
             state['nvol_visible'] = False
             return False, last_nvol_raise_ts
+
+    def set_nbtn(on, top_view_win):
+        if on and VOL_MENU_ENABLED:
+            now_nb = time.time()
+            state['nbtn_visible'] = True
+            if (not nbtn_mapped) or (top_view_win not in (nbtn_win, nmenu_win, vol_win) and (now_nb - last_nbtn_raise_ts >= 0.5)):
+                libx.XMapRaised(dpy, nbtn_win)
+                draw_nbtn()
+                return True, now_nb
+            return True, last_nbtn_raise_ts
+        else:
+            if nbtn_mapped:
+                libx.XUnmapWindow(dpy, nbtn_win)
+            state['nbtn_visible'] = False
+            return False, last_nbtn_raise_ts
+
+    def set_nmenu(on, top_view_win):
+        if on and VOL_MENU_ENABLED:
+            now_nm = time.time()
+            if (not nmenu_mapped) or (top_view_win not in (nmenu_win, vol_win) and (now_nm - last_nmenu_raise_ts >= 0.5)):
+                libx.XMapRaised(dpy, nmenu_win)
+                draw_nmenu()
+                return True, now_nm
+            return True, last_nmenu_raise_ts
+        else:
+            if nmenu_mapped:
+                libx.XUnmapWindow(dpy, nmenu_win)
+            with _nmenu_lock:
+                state['nmenu_open'] = False
+            return False, last_nmenu_raise_ts
 
     def place_marker(top_stock_win):
         if top_stock_win:
@@ -3138,8 +3540,14 @@ def main():
         state['user_active'] = False
         state['send_vr_key'] = False
         state['aa_navi_dirty'] = False
+        with _nmenu_lock:
+            state['nmenu_open'] = False
+            state['nmenu_dirty'] = False
         hide_vol()
         state['nvol_visible'] = False
+        state['nbtn_visible'] = False
+        if nbtn_mapped: libx.XUnmapWindow(dpy, nbtn_win)
+        if nmenu_mapped: libx.XUnmapWindow(dpy, nmenu_win)
         if host_mapped: libx.XUnmapWindow(dpy, host_win)
         if marker_mapped: libx.XUnmapWindow(dpy, marker_win)
         init_res = set_init(False)
@@ -3174,6 +3582,10 @@ def main():
                     draw_vol()
                 elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                     draw_nvol()
+                elif ev.window == nbtn_win and ev.type == 12 and nbtn_mapped:
+                    draw_nbtn()
+                elif ev.window == nmenu_win and ev.type == 12 and nmenu_mapped:
+                    draw_nmenu()
                 elif ev.window == root and ev.type == 2:
                     note_dis_keypress(ev)
 
@@ -3242,11 +3654,13 @@ def main():
             if not connected:
                 set_dis_xgrab(False)
                 _usb_tuned.clear()
-                if user_active or state['ui_shown'] or btn_mapped or nvol_mapped or host_mapped or init_mapped or vol_state['mapped']:
+                if user_active or state['ui_shown'] or btn_mapped or nvol_mapped or nbtn_mapped or nmenu_mapped or host_mapped or init_mapped or vol_state['mapped']:
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('USB disconnected')
                     vid_lost_since = 0.0
                     btn_mapped, last_btn_raise_ts = set_btn(False, 0)
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, 0)
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, 0)
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, 0)
                     state['trigger_activate'] = False
                     state['trigger_deactivate'] = False
                     stock_dismissed = False
@@ -3298,7 +3712,7 @@ def main():
                         seen_marker = True
                     continue
                 if w in our_wins:
-                    if (w == btn_win and btn_mapped) or (w == vol_win and vol_state['mapped']) or (w == nvol_win and nvol_mapped):
+                    if (w == btn_win and btn_mapped) or (w == vol_win and vol_state['mapped']) or (w == nvol_win and nvol_mapped) or (w == nbtn_win and nbtn_mapped) or (w == nmenu_win and nmenu_mapped):
                         top_view_win = w
                     continue
                 attr = XWinAttr()
@@ -3407,12 +3821,14 @@ def main():
                     camera_resume_pending = True
                     auto_activate_pending = False
                     log('AppCamera active on %s connect: armed 0.6s post-reverse auto-resume' % MODE)
-                if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
+                if user_active or state['ui_shown'] or host_mapped or init_mapped or btn_mapped or nvol_mapped or nbtn_mapped or nmenu_mapped or vol_state['mapped'] or (real_video and real_video_viewable):
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('AppCamera active', resume_now=False)
                     vid_lost_since = 0.0
                     vr_intercept_active = False
                     btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                     state['trigger_activate'] = False
                     state['trigger_deactivate'] = False
                     libx.XSync(dpy, 0)
@@ -3455,6 +3871,8 @@ def main():
                     vid_lost_since = 0.0
                     vr_intercept_active = False
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                     aa_manual_exit = True
                 if stock_media_up:
                     stock_dismissed = True
@@ -3603,6 +4021,8 @@ def main():
                     vid_lost_since = 0.0
                     vr_intercept_active = False
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                     last_stock_switch_ts = last_deactivate_ts
                     if home_up:
                         aa_manual_exit = True
@@ -3610,6 +4030,8 @@ def main():
                     user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
                         'CarPlay Exit icon (C_HOSTUI=3)' if cp_exit_manual else 'CarPlay phone disconnected')
                     vid_lost_since = 0.0
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                     aa_manual_exit = cp_exit_manual
                 elif video_was_live and (not real_video_viewable):
                     # Real AA Exit unmaps video (real_video != 0); decoder restart/fallback destroys window (real_video == 0).
@@ -3620,6 +4042,8 @@ def main():
                             'video unmapped (AA Exit pressed)')
                         vr_intercept_active = False
                         nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                        nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                        nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                         aa_manual_exit = True
                     else:
                         now_vl = time.time()
@@ -3632,6 +4056,8 @@ def main():
                             resume_appnavi('video lost grace')
                             hide_vol()
                             nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                            nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                            nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                             libx.XFlush(dpy)
                             log('video window disappeared -> holding host for 3.0s decoder-recovery grace')
                         elif now_vl - vid_lost_since >= 3.0:
@@ -3640,6 +4066,8 @@ def main():
                                 '%s session dropped' % MODE.upper())
                             vr_intercept_active = False
                             nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                            nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                            nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                             if MODE in ('aa', 'cp'):
                                 session_lost = True
                                 if MODE == 'aa' or (not aa_manual_exit):
@@ -3667,6 +4095,8 @@ def main():
                             set_dis_xgrab(False)
                             resume_appnavi('CP media video lost grace')
                             hide_vol()
+                            nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                            nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                             libx.XFlush(dpy)
                             log('CP media video disappeared -> holding host for 3.0s decoder-recovery grace')
                         elif now_vl - vid_lost_since >= 3.0:
@@ -3722,25 +4152,44 @@ def main():
                         vid_lost_since = 0.0
                         user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for video')
                         nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                        nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                        nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
             else:
                 set_ui_shown(False)
                 video_was_live = False
                 vid_lost_since = 0.0
                 hide_vol()
                 nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                 if host_mapped: libx.XUnmapWindow(dpy, host_win); host_mapped = False
                 if marker_mapped: libx.XUnmapWindow(dpy, marker_win); marker_mapped = False
                 init_mapped = set_init(False)
                 init_pulse_resume_at = 0.0
                 btn_mapped, last_btn_raise_ts = set_btn(True, top_view_win)
 
-            # Floating AA Navi Volume Pill + opt-in AppNavi pause + Live Right-Side Volume OSD
+            # Floating AA Navi Volume Pill + Stock Navi Volume Menu + opt-in AppNavi pause + Live Volume OSD
             if state['ui_shown']:
                 set_dis_xgrab(True)
                 now_v = time.time()
                 if not camera_up:
                     pause_appnavi()
                 nvol_mapped, last_nvol_raise_ts = set_nvol(True, top_view_win)
+                nv_state_chg = poll_navivol_state() if VOL_MENU_ENABLED else False
+                with _nmenu_lock:
+                    if state['nmenu_open'] and _mono_time() >= state['nmenu_close_at']:
+                        state['nmenu_open'] = False
+                        state['nmenu_dirty'] = True
+                    want_nmenu = state['nmenu_open']
+                    nm_dirty = state['nmenu_dirty']
+                    state['nmenu_dirty'] = False
+                nbtn_mapped, last_nbtn_raise_ts = set_nbtn(True, top_view_win)
+                nmenu_mapped, last_nmenu_raise_ts = set_nmenu(want_nmenu, top_view_win)
+                if nm_dirty or nv_state_chg:
+                    if nbtn_mapped:
+                        draw_nbtn()
+                    if nmenu_mapped:
+                        draw_nmenu()
                 if state['aa_navi_dirty']:
                     state['aa_navi_dirty'] = False
                     if nvol_mapped:
@@ -3786,6 +4235,10 @@ def main():
                 state['aa_navi_dirty'] = False
                 if nvol_mapped:
                     nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                if nbtn_mapped:
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                if nmenu_mapped or state['nmenu_open']:
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                 if vol_state['mapped']:
                     hide_vol()
 
@@ -3793,7 +4246,7 @@ def main():
             # 0.35s quiet idle interval while video is steady cuts dh-ui + Xorg CPU from ~20% down to <3%!).
             libx.XFlush(dpy)
             scan_had_xev = False
-            if vol_state['mapped'] or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0 or auto_activate_pending or camera_resume_pending or (user_active and not state['ui_shown']):
+            if vol_state['mapped'] or nmenu_mapped or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0 or auto_activate_pending or camera_resume_pending or (user_active and not state['ui_shown']):
                 wait_s = 0.08
             elif state['ui_shown']:
                 wait_s = 0.35
@@ -3803,7 +4256,7 @@ def main():
                 end_w = time.time() + wait_s
                 while state['running']:
                     check_front_request()
-                    if state['aa_navi_dirty'] or state['trigger_deactivate'] or state['trigger_activate']:
+                    if state['aa_navi_dirty'] or state['nmenu_dirty'] or state['trigger_deactivate'] or state['trigger_activate']:
                         scan_had_xev = True
                         break
                     rem = end_w - time.time()
@@ -3836,6 +4289,10 @@ def main():
                             draw_vol()
                         elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                             draw_nvol()
+                        elif ev.window == nbtn_win and ev.type == 12 and nbtn_mapped:
+                            draw_nbtn()
+                        elif ev.window == nmenu_win and ev.type == 12 and nmenu_mapped:
+                            draw_nmenu()
                         elif ev.window == root and ev.type == 2:
                             note_dis_keypress(ev)
                         elif ev.window == root and 16 <= ev.type <= 26:
@@ -3880,6 +4337,8 @@ def main():
             libx.XUnmapWindow(dpy, btn_win)
             libx.XUnmapWindow(dpy, vol_win)
             libx.XUnmapWindow(dpy, nvol_win)
+            libx.XUnmapWindow(dpy, nbtn_win)
+            libx.XUnmapWindow(dpy, nmenu_win)
             libx.XUnmapWindow(dpy, host_win)
             libx.XUnmapWindow(dpy, init_win)
             libx.XUnmapWindow(dpy, marker_win)

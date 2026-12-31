@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.1.1`)
+# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.1.2`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -43,7 +43,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.1.1.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.1.2.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -76,7 +76,7 @@
 * **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료. iOS 16 이하 지원 — iOS 17/18은 Apple USB Valeria 프로토콜 차단으로 CarLinkit 무선 CarPlay 사용을 권장합니다)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
 * **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. *(CarPlay도 연결 시 Android Auto와 동일하게 자동 화면 전환)*
-* **안내음 크기 & 순정 겹침 방지**: 안내음 크기는 순정 내비 설정의 **음성안내** · **알림소리** 음량으로 조절합니다(화면 볼륨 바는 기본 숨김). AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지고 순정 내비(`AppNavi`) CPU 우선순위만 `nice +10`으로 낮춰 **720p 무드롭 영상과 스마트 크루즈(SCC) 도로 정보를 동시에 유지**하며, 순정 화면·후방카메라로 나가면 즉시 원복됩니다.
+* **안내음 크기 조절 & 순정 겹침 방지**: AA·CarPlay 화면 우측 상단의 **`[NAV VOL]`** 버튼을 누르면 **순정 내비 음성안내(`0x02`) · 알림/믹스(`0x70`) 음량 조절 메뉴(`0~45`)**가 열려 순정 `AppNavi`와 동일한 경로(`0x0113`)로 즉시 음량을 조절할 수 있습니다 *(끄려면 `disable-vol-menu` 파일 추가)*. AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지고 순정 내비(`AppNavi`) CPU 우선순위만 `nice +10`으로 낮춰 **720p 무드롭 영상과 스마트 크루즈(SCC) 도로 정보를 동시에 유지**하며, 순정 화면·후방카메라로 나가면 즉시 원복됩니다.
 
 <details>
 <summary>⚙️ 고급 설정 / 개별 기능 끄기 (필요할 때만 사용)</summary>
@@ -90,7 +90,8 @@
 | CarPlay HUD 길 안내 끄기 | `dhcp.conf`에 `DHCP_HUD=0` *(2023+ 동글 펌웨어 지원, 2022.04 구형은 미지원)* |
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
-| 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-cluster-media` |
+| 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 켜기 (선택) | 기본 꺼짐 *(순정 BT↔iPod HUD 아이콘 반복 방지)* — 필요 시 SD `AA_INSTALL` 또는 `CP_INSTALL`에 빈 파일 `enable-cluster-media` 추가 |
+| 우측 상단 순정 내비 음성 볼륨 조절 메뉴(`NAV VOL`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-vol-menu` |
 | 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, `libdh-mixwin.so`로 `+0+0` 정규화 + 후방카메라 가드 내장, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
 | CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=180` *(기본값 `180`)* / AA: `AAHU_DPI=180` *(80~320, 기본값 `180`)* |
@@ -128,7 +129,7 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-25 R1.1.0 (v8.2)` / `dhcp 2026-12-25 R1.1.0 (v8.2)` / `imirror 2026-12-23 v1.5`
+* **최신 버전**: `aahu 2026-12-31 R1.1.2 (v8.4)` / `dhcp 2026-12-31 R1.1.2 (v8.4)` / `imirror 2026-12-23 v1.5`
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
@@ -163,6 +164,10 @@
 | 동글 없는 iPhone USB 미러링 (`imirror`) | USB 직결 + Valeria 720p 미러링 | ⚠️ iOS 16 이하 *(iOS 17/18 Apple USB 차단)* |
 
 ### 버전별 상세
+
+* **HUD 아이콘 버그 수정 & 순정 내비 음성 볼륨 메뉴 (`R1.1.2`)**:
+  * **HUD 전방 블루투스 ↔ iPod 아이콘 주기적 반복 오류 완전 해결 (`aa-hud.py`)**: `R1.1.0`에서 기본 활성화되었던 계기판 iPod 미디어(`CAN 0x0114 HU_OpState=0x61`)가 순정 블루투스/라디오의 `0x0114`와 30초 주기로 경합하며 HUD 전방에 블루투스·iPod 아이콘이 번갈아 깜빡이던 문제를 수정. 계기판 iPod 미디어 송신을 **기본 꺼짐(opt-in `enable-cluster-media`)**으로 전환하고, opt-in 시에도 순정 `0x0114`가 활성(`!= 0x00`)인 동안 세션 종료까지 영구 양보하도록 보강 *(HUD 길안내 TBT `0x0115`/`0x0123`/`0x0506`/`0x049B`는 100% 그대로 유지)*.
+  * **순정 내비 음성 안내 조절 메뉴 추가 (`dh-ui.py`)**: 순정 `BIN/AppNavi` + `librpmclient.so` 역어셈블로 확정된 **정확한 순정 MICOM 경로(`ProcessAudioControlMessage 0x0113` · `mode=0x02` 음성안내 / `mode=0x70` 알림·믹스, `0~45` 범위, `0x0211` 실시간 읽기 동기화)**를 그대로 사용하는 우측 상단 **`[NAV VOL]`** 버튼 + 팝업 조절 메뉴 추가 *(8초 자동 닫힘, 바깥 터치 시 오입력 없이 닫힘, `AppCamera` 후진 진입 시 즉시 언맵, `disable-vol-menu`로 숨김 가능)*.
 
 * **기능 확장 릴리즈 (`R1.1.0` · 2018 G80 순정 이식 [`emrdole-kr`](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa) 참고 · Codex `gpt-6-astra xhigh` · Claude `opus` 2회 교차검증 완료)**:
   * **순정 Intel EMGD HW H.264 가속(`MixVideoDecoderH264 ! MixVideoSink`) 프로브 수정 및 opt-in 지원 (`run-aahu.sh`, `aa-video.sh`, `cp-video.sh`, `run-dhcp.sh`, `aahu.c`, `dhcp.c`, `dh-ui.py`)**: 기존 `mixvideoplugin` 오타 프로브를 `MixVideoDecoderH264`/`MixVideoSink` 개별 조회로 바로잡고, SD `AA_INSTALL`·`CP_INSTALL`의 `enable-mixvideo` 파일(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`)로 순정 VPU 하드웨어 가속을 시험할 수 있게 추가. 비의도 종료·크래시·3초 정지 시 해당 부팅 동안 자동 블랙리스트(`/tmp/{aa,cp}-mixvideo-failed`) 후 `dh-h264dec`로 즉시 폴백(정상 숨김/후방카메라 종료는 오차단 없음).

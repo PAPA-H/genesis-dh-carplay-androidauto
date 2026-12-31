@@ -32,7 +32,10 @@ signal.signal(signal.SIGINT, _on_term)
 
 LOG_PATH = os.environ.get('AAHU_HUD_LOG', '/rw_data/aahu/hud.log')
 ENABLE_HUD_TX = (os.environ.get('AAHU_HUD_TX', '1') == '1')
-ENABLE_CLUSTER_MEDIA = (os.environ.get('AAHU_CLUSTER_MEDIA', '1') == '1')
+# Cluster iPod media (CAN 0x0114 HU_OpState=0x61 + 0x048F) is OPT-IN ONLY:
+# On stock 2014 DH UI, stock Bluetooth/FM/AUX already owns CAN 0x0114; injecting 0x61 causes the HUD
+# to repeatedly alternate between the Bluetooth and iPod source icons. Enable only via enable-cluster-media.
+ENABLE_CLUSTER_MEDIA = (os.environ.get('AAHU_CLUSTER_MEDIA', '0') == '1')
 
 # PERMANENT SAFETY DENYLIST (ADASIS v2 / NSCC Smart Cruise Control) - NEVER SEND!
 FORBIDDEN_CAN_IDS = set([0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x0197, 0x01CA])
@@ -345,13 +348,23 @@ def hud_disabled():
     return os.path.exists('/rw_data/aahu/disable-hud') or os.path.exists('/navi/AA_INSTALL/disable-hud')
 
 def cluster_media_disabled():
-    if hud_disabled() or (not ENABLE_CLUSTER_MEDIA):
+    if hud_disabled():
         return True
     if os.environ.get('AAHU_HUD_MODE') == 'cp':
-        return (os.path.exists('/rw_data/dhcp/disable-cluster-media') or
-                os.path.exists('/navi/CP_INSTALL/disable-cluster-media'))
-    return (os.path.exists('/rw_data/aahu/disable-cluster-media') or
-            os.path.exists('/navi/AA_INSTALL/disable-cluster-media'))
+        if (os.path.exists('/rw_data/dhcp/disable-cluster-media') or
+                os.path.exists('/navi/CP_INSTALL/disable-cluster-media')):
+            return True
+        if ENABLE_CLUSTER_MEDIA:
+            return False
+        return not (os.path.exists('/rw_data/dhcp/enable-cluster-media') or
+                    os.path.exists('/navi/CP_INSTALL/enable-cluster-media'))
+    if (os.path.exists('/rw_data/aahu/disable-cluster-media') or
+            os.path.exists('/navi/AA_INSTALL/disable-cluster-media')):
+        return True
+    if ENABLE_CLUSTER_MEDIA:
+        return False
+    return not (os.path.exists('/rw_data/aahu/enable-cluster-media') or
+                os.path.exists('/navi/AA_INSTALL/enable-cluster-media'))
 
 def log(msg):
     try:
@@ -597,17 +610,18 @@ class HudTransmitter(object):
                     self.stock_0114_ts = now
                     if prev_b0 != b0:
                         log('stock 0x0114 observed b0=0x%02x raw=%s' % (b0, binascii.hexlify(data)))
-                    # Zero-flicker guard: ANY active stock 0x0114 (before playback, during playback,
-                    # OR while already yielded) extends the 30s yield and clears cached 0x48F so title
-                    # cleanly re-sends once stock stops transmitting!
-                    if self.media_tx_active or (now < self.media_yield_until):
-                        if now >= self.media_yield_until:
-                            log('stock 0x0114 active (b0=0x%02x): yielding cluster media for 30s' % b0)
-                        self.media_yield_until = now + 30.0
+                    # Zero-flicker guard: any non-idle stock 0x0114 source (BT/FM/AM/USB/AUX) owns the HUD
+                    # media banner for the session until stock returns to idle (0x00), preventing 30s BT<->iPod loops!
+                    if b0 != 0x00:
+                        if self.media_tx_active or (self.media_yield_until <= 0.0):
+                            log('stock 0x0114 active (b0=0x%02x): yielding cluster media until stock idle' % b0)
+                        self.media_yield_until = 1e18
                         self.media_tx_active = False
                         self.last_can_bytes.pop(0x0114, None)
                         self.last_cantp_bytes.pop(('048f', 1), None)
                         self.last_48f_frame = ''
+                    else:
+                        self.media_yield_until = 0.0
                 continue
             if cid == 0x0115 and dlc >= 1:
                 b0 = ord(data[0])
@@ -919,10 +933,10 @@ class HudTransmitter(object):
                 pass
 
     def _stock_media_blocks_takeover(self, now):
-        # Never overwrite an active non-iPod stock 0x0114 source (Radio/DMB/USB/CD/etc.) seen within 30s
+        # Never overwrite an active non-iPod stock 0x0114 source (BT/Radio/DMB/USB/CD/AUX)
         if now < self.media_yield_until:
             return True
-        if self.stock_0114_b0 >= 0 and (0.0 <= now - self.stock_0114_ts < 30.0):
+        if self.stock_0114_b0 > 0:
             return True
         return False
 
