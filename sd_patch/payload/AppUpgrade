@@ -228,6 +228,7 @@ if [ -n "$LOGSD" ]; then
       [ -f "/rw_data/$bd/bus-diag.log" ] && cp -f "/rw_data/$bd/bus-diag.log" "$SDROOT/DH_LOGS/bus-diag-$bd.log" 2>/dev/null
     done
     [ -f /rw_data/dhwc/dhwc.log ] && cp -f /rw_data/dhwc/dhwc.log "$SDROOT/DH_LOGS/dhwc.log" 2>/dev/null
+    [ -f /rw_data/dhwc/mfi-probe.log ] && cp -f /rw_data/dhwc/mfi-probe.log "$SDROOT/DH_LOGS/mfi-probe-rw.log" 2>/dev/null
     [ -f /rw_data/dh-arbiter.log ] && cp -f /rw_data/dh-arbiter.log "$SDROOT/DH_LOGS/dh-arbiter.log" 2>/dev/null
   fi
   DLOG="$SDROOT/diag-logs.txt"
@@ -354,9 +355,14 @@ if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_uism" 
   sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
 fi
 
-if [ -f "$SDROOT/collect-stock-ipod.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_ipod" ]; then
-  log "collecting stock iPod MFi library & running pre-plug I2C probe"
-  sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-ipod failed (rc=$?)"
+if [ -f "$SDROOT/collect-stock-ipod.sh" ]; then
+  if [ ! -f "$SDROOT/DH_STOCK/done_ipod" ]; then
+    log "collecting stock iPod MFi library & running pre-plug I2C probe (15s watchdog)"
+    sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-ipod failed (rc=$?)"
+  else
+    log "snapshotting AppMediaPlayer fd/maps (post-plug diagnostic)"
+    sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" --snap-amp >/dev/null 2>&1 || true
+  fi
 fi
 
 # Close SD logging & restore original RO mount BEFORE launching background supervisors

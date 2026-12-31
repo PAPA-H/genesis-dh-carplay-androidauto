@@ -105,8 +105,8 @@ cleanup() {
 trap 'cleanup; exit 143' INT TERM
 trap 'cleanup' EXIT
 
-# Launch dh-ui.py in dedicated 'wc' mode (touch, DIS jog, Back 0.65s Siri, [NAV VOL] menu, AppCamera <=40ms)
-if [ -x /usr/bin/python ] && [ -f "$D/dh-ui.py" ]; then
+# Launch dh-ui.py in dedicated 'wc' mode (skip overlay/touch grab when WC_AUTH_ONLY=1)
+if [ "${WC_AUTH_ONLY:-0}" != "1" ] && [ -x /usr/bin/python ] && [ -f "$D/dh-ui.py" ]; then
   /usr/bin/python "$D/dh-ui.py" wc $$ "$FIFO" "$TOUCH_DEV" 1280 720 "$D/dh-ui.log" "$LOG" "${WC_BT_AUDIO:-0}" </dev/null >/dev/null 2>&1 &
   UIPID=$!
 fi

@@ -54,15 +54,19 @@ static int i2c_read_reg_ex(int fd, uint8_t reg, uint8_t *out, size_t n, char *ou
     char stg = 'w';
     int last_e = 0;
     for (int tries = 0; tries < 6; tries++) {
-        if (write(fd, &reg, 1) == 1) {
+        errno = 0;
+        ssize_t wr = write(fd, &reg, 1);
+        if (wr == 1) {
             usleep(1000);
-            if (read(fd, out, n) == (ssize_t)n)
+            errno = 0;
+            ssize_t rr = read(fd, out, n);
+            if (rr == (ssize_t)n)
                 return 0;
             stg = 'r';
-            last_e = errno;
+            last_e = (rr < 0 && errno) ? errno : EIO;
         } else {
             stg = 'w';
-            last_e = errno;
+            last_e = (wr < 0 && errno) ? errno : EIO;
         }
         usleep(5000);
     }
@@ -175,30 +179,40 @@ static int probe_one_bus(wc_mfi_t *m, const char *bus_name, char *detail, size_t
 
 void wc_mfi_probe_i2c(wc_mfi_t *m)
 {
-    /* Deterministic safe bus order for 2015 Genesis DH:
-     * i2c-1 (UcsDaemon bus, best candidate) -> i2c-0 -> i2c-8 -> i2c-9 (AppCamera bus LAST!) */
+    /* Try cached pre-plug discovery first (avoids rescanning all buses during live iPhone plug-in!) */
+    char detail[512] = "";
+    FILE *cf = fopen("/rw_data/dhwc/mfi-i2c.cache", "r");
+    if (cf) {
+        char cbus[32] = "";
+        unsigned caddr = 0;
+        if (fscanf(cf, "%31s 0x%x", cbus, &caddr) == 2 && strncmp(cbus, "i2c-", 4) == 0 && (caddr == 0x10 || caddr == 0x11)) {
+            probe_one_bus(m, cbus, detail, sizeof detail);
+            if (m->i2c_found) {
+                wc_log("MFi I2C probe: verified cached bus %s@0x%02x without full scan", m->i2c_dev, m->i2c_addr);
+                fclose(cf);
+                return;
+            }
+        }
+        fclose(cf);
+    }
+
+    /* Deterministic safe bus order strictly limited to known 2015 DH adapters:
+     * i2c-1 (UcsDaemon bus) -> i2c-0 -> i2c-8 -> i2c-9 (AppCamera bus LAST!) */
     static const char *ordered[4] = { "i2c-1", "i2c-0", "i2c-8", "i2c-9" };
     int buses = 0;
-    char detail[512] = "";
     for (int i = 0; i < 4 && !m->i2c_found; i++) {
         buses += probe_one_bus(m, ordered[i], detail, sizeof detail);
     }
-    if (!m->i2c_found) {
-        DIR *d = opendir("/dev");
-        if (d) {
-            struct dirent *de;
-            while ((de = readdir(d)) != NULL && !m->i2c_found) {
-                if (strncmp(de->d_name, "i2c-", 4) != 0) continue;
-                int seen = 0;
-                for (int i = 0; i < 4; i++) {
-                    if (strcmp(de->d_name, ordered[i]) == 0) { seen = 1; break; }
-                }
-                if (!seen) buses += probe_one_bus(m, de->d_name, detail, sizeof detail);
-            }
-            closedir(d);
+    if (m->i2c_found) {
+        const char *bn = strrchr(m->i2c_dev, '/');
+        FILE *wf = fopen("/rw_data/dhwc/mfi-i2c.cache", "w");
+        if (wf && bn) {
+            fprintf(wf, "%s 0x%02x\n", bn + 1, m->i2c_addr);
+            fclose(wf);
+        } else if (wf) {
+            fclose(wf);
         }
-    }
-    if (!m->i2c_found) {
+    } else {
         wc_log("MFi I2C probe: scanned %d /dev/i2c-* bus(es) in safe order (1,0,8,9) -> none (%s)", buses, detail);
         log_stock_ipod_inventory();
     }
@@ -317,40 +331,66 @@ int wc_mfi_get_cert(wc_mfi_t *m, uint8_t *out, size_t cap, size_t *out_len)
 int wc_mfi_sign_challenge(wc_mfi_t *m, const uint8_t *challenge, size_t clen,
                           uint8_t *sig_out, size_t sig_cap, size_t *sig_len)
 {
-    if (!m || !challenge || !sig_out || !sig_len || (clen != 20 && clen != 32)) return -1;
+    if (!m || !challenge || !sig_out || !sig_len) return -1;
+    if (clen != 20 && clen != 32) {
+        wc_log("MFi sign FAILED: unsupported challenge length=%u", (unsigned)clen);
+        return -1;
+    }
     if (m->i2c_found) {
         int rc = -1;
         int fd = open(m->i2c_dev, O_RDWR);
-        if (fd < 0) return -1;
-        if (ioctl(fd, I2C_SLAVE_IOCTL, m->i2c_addr) == 0) {
-            uint8_t len_be[2];
-            wr_be16(len_be, (uint16_t)clen);
-            uint8_t start_cmd = 0x01;
-            uint8_t st = 0xFF, err_reg = 0xFF;
-            if (i2c_write_reg(fd, 0x20, len_be, 2) == 0 &&
-                i2c_write_reg(fd, 0x21, challenge, clen) == 0 &&
-                i2c_write_reg(fd, 0x10, &start_cmd, 1) == 0) {
-                for (int w = 0; w < 50; w++) {
-                    usleep(10000);
-                    if (i2c_read_reg(fd, 0x10, &st, 1) == 0 && (st & 0x70) == 0x10) {
+        if (fd < 0) {
+            wc_log("MFi I2C sign FAILED: open(%s) errno=%d", m->i2c_dev, errno);
+            return -1;
+        }
+        if (ioctl(fd, I2C_SLAVE_IOCTL, m->i2c_addr) != 0) {
+            wc_log("MFi I2C sign FAILED: ioctl(I2C_SLAVE 0x%02x) errno=%d", m->i2c_addr, errno);
+            close(fd);
+            return -1;
+        }
+        uint8_t len_be[2];
+        wr_be16(len_be, (uint16_t)clen);
+        uint8_t start_cmd = 0x01;
+        uint8_t st = 0, err_reg = 0;
+        int st_ok = 0, er_ok = 0;
+        const char *fail_step = "poll_timeout";
+        if (i2c_write_reg(fd, 0x20, len_be, 2) != 0) {
+            fail_step = "write_0x20_len";
+        } else if (i2c_write_reg(fd, 0x21, challenge, clen) != 0) {
+            fail_step = "write_0x21_chal";
+        } else if (i2c_write_reg(fd, 0x10, &start_cmd, 1) != 0) {
+            fail_step = "write_0x10_start";
+        } else {
+            /* Poll up to 1.5s (150 x 10ms) for slower CP2.0B/2.0C RSA signing */
+            for (int w = 0; w < 150; w++) {
+                usleep(10000);
+                if (i2c_read_reg(fd, 0x10, &st, 1) == 0) {
+                    st_ok = 1;
+                    if ((st & 0x70) == 0x10) {
                         uint8_t slb[2];
-                        if (i2c_read_reg(fd, 0x11, slb, 2) == 0) {
+                        if (i2c_read_reg(fd, 0x11, slb, 2) != 0) {
+                            fail_step = "read_0x11_siglen";
+                        } else {
                             size_t sl = rd_be16(slb);
-                            if (sl > 0 && sl <= sig_cap && sl <= 256 &&
-                                i2c_read_reg(fd, 0x12, sig_out, sl) == 0) {
+                            if (sl == 0 || sl > sig_cap || sl > 256) {
+                                fail_step = "bad_siglen";
+                            } else if (i2c_read_reg(fd, 0x12, sig_out, sl) != 0) {
+                                fail_step = "read_0x12_sig";
+                            } else {
                                 *sig_len = sl;
                                 rc = 0;
                             }
                         }
                         break;
                     }
+                    if (st & 0x80) { fail_step = "chip_err_bit"; break; }
                 }
             }
-            if (rc != 0) {
-                i2c_read_reg(fd, 0x05, &err_reg, 1);
-                wc_log("MFi I2C sign FAILED: clen=%u status_reg(0x10)=0x%02x err_reg(0x05)=0x%02x",
-                       (unsigned)clen, st, err_reg);
-            }
+        }
+        if (rc != 0) {
+            er_ok = (i2c_read_reg(fd, 0x05, &err_reg, 1) == 0);
+            wc_log("MFi I2C sign FAILED: step=%s clen=%u st_ok=%d status_reg(0x10)=0x%02x er_ok=%d err_reg(0x05)=0x%02x",
+                   fail_step, (unsigned)clen, st_ok, st, er_ok, err_reg);
         }
         close(fd);
         return rc;

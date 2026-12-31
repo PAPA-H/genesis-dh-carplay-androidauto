@@ -273,14 +273,21 @@ static void live_hud_emit(void *ctx, const char *line)
 static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_idr)
 {
     (void)ctx;
-    if (!video_cmd || !g_video_shown) return;
-    if (g_wait_idr) {
-        if (!is_idr) return;
+    if (!video_cmd) return;
+    pthread_mutex_lock(&g_vid.lock);
+    int shown = g_video_shown;
+    int need_idr = g_wait_idr;
+    if (shown && need_idr && is_idr) {
         g_wait_idr = 0;
+        need_idr = 0;
     }
+    pthread_mutex_unlock(&g_vid.lock);
+    if (!shown || need_idr) return;
     if (pipe_write_nb(&g_vid, video_cmd, annexb, len, 15, 1) != 0) {
         /* Any partial/dropped frame forces wait for next clean IDR keyframe */
+        pthread_mutex_lock(&g_vid.lock);
         g_wait_idr = 1;
+        pthread_mutex_unlock(&g_vid.lock);
     }
 }
 
@@ -296,9 +303,16 @@ static int x_ignore_err(void *d, void *e) { (void)d; (void)e; return 0; }
 static void *xwin_thread(void *arg)
 {
     (void)arg;
-    if (no_xwin || !video_cmd) { g_video_shown = 1; return NULL; }
+    if (no_xwin || !video_cmd) {
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
+        return NULL;
+    }
     void *lib = dlopen("libX11.so.6", RTLD_LAZY);
-    if (!lib) { wc_log("xwin: libX11 unavailable; keeping video_shown=1"); g_video_shown = 1; return NULL; }
+    if (!lib) {
+        wc_log("xwin: libX11 unavailable; keeping video_shown=1");
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
+        return NULL;
+    }
     typedef unsigned long XID;
     /* Exact 23-field i386 XWindowAttributes ABI (92 bytes, including XID colormap!) */
     typedef struct {
@@ -317,19 +331,21 @@ static void *xwin_thread(void *arg)
     int (*xfree)(void *) = dlsym(lib, "XFree");
     int (*xclose)(void *) = dlsym(lib, "XCloseDisplay");
     if (!xopen || !xroot || !xtree || !xattr || !xcls || !xfree) {
-        g_video_shown = 1;
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
         return NULL;
     }
     if (xseterr) xseterr(x_ignore_err);
     void *dpy = xopen(NULL);
     if (!dpy) {
         wc_log("xwin: XOpenDisplay failed (headless/bench); keeping video_shown=1");
-        g_video_shown = 1;
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
         return NULL;
     }
     /* On DH car X11, start hidden until DHSwitchHostWC is mapped & AppCamera is absent! */
+    pthread_mutex_lock(&g_vid.lock);
     g_video_shown = 0;
     g_wait_idr = 1;
+    pthread_mutex_unlock(&g_vid.lock);
     XID root = xroot(dpy);
     wc_log("xwin: watching AppCamera + DHSwitchHostWC (40ms safety cadence)");
     while (g_running) {
@@ -1046,6 +1062,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
 
     if (probe_once || diag_probe || auth_only_opt) {
         /* Safe auth/protocol probe: run lockdownd + com.apple.carkit.service + iAP2 Auth & Ident (NO unencrypted AirPlay audio!), then hand back wIndex=0! */
+        int lrc = -1, link_up = 0, auth_ok = 0, ident_ok = 0, ident_lvl = 0;
         if (claimed_mux && cfg.mux_in && cfg.mux_out) {
             live_sess_t psess;
             memset(&psess, 0, sizeof psess);
@@ -1056,7 +1073,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             wc_mux_init(&psess.mux, live_mux_usb_wr, live_mux_usb_rd, &psess, &psess.abort);
             wc_iap2_init(&psess.iap2, mfi, live_iap2_tx, &psess, live_hud_emit, NULL);
             int cport = 0, cssl = 0;
-            int lrc = wc_lockdown_start_carkit(&psess.mux, lockdown_dir, serial, &cport, &cssl);
+            lrc = wc_lockdown_start_carkit(&psess.mux, lockdown_dir, serial, &cport, &cssl);
             wc_log("auth-probe lockdownd StartService(carkit) rc=%d port=%d ssl=%d", lrc, cport, cssl);
             if (lrc == 0 && cport > 0 && wc_mux_tcp_connect(&psess.mux, (uint16_t)cport) == 0) {
                 if (!cssl || wc_mux_tls_upgrade(&psess.mux, lockdown_dir) == 0) {
@@ -1068,28 +1085,50 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     }
                     wc_iap2_send_syn(&psess.iap2);
                     wc_buf_t rxbuf = { NULL, 0, 0 };
-                    uint64_t end_ms = wc_mono_ms() + 15000;
+                    uint64_t t_start = wc_mono_ms();
+                    uint64_t end_ms = t_start + 15000;
+                    uint64_t post_ident_end = 0;
+                    int syn_retried = 0;
                     while (g_running && wc_mono_ms() < end_ms) {
+                        uint64_t now = wc_mono_ms();
+                        if (!psess.iap2.link_up && !syn_retried && (now - t_start >= 3000)) {
+                            wc_log("auth-probe retrying iAP2 SYN (no SYN+ACK after 3s)");
+                            wc_iap2_send_syn(&psess.iap2);
+                            syn_retried = 1;
+                        }
                         int r = wc_mux_stream_read(&psess.mux, tmp, sizeof tmp, 250);
                         if (r < 0) { wc_log("auth-probe iAP2 stream closed (r=%d)", r); break; }
                         if (r > 0 && wc_iap2_feed_stream(&psess.iap2, &rxbuf, tmp, (size_t)r) != 0) {
                             wc_log("auth-probe iAP2 finished/stopped (auth_ok=%d ident_ok=%d)", psess.iap2.auth_ok, psess.iap2.ident_ok);
                             break;
                         }
-                        if (psess.iap2.ident_ok) {
-                            /* Keep reading 2s more to capture any post-ident messages (e.g., 0x4300 CarPlay), then exit cleanly */
-                            static int post_ticks = 0;
-                            if (++post_ticks >= 8) break;
+                        if (psess.iap2.auth_ok && psess.iap2.ident_ok) {
+                            if (post_ident_end == 0) post_ident_end = wc_mono_ms() + 2000;
+                            if (wc_mono_ms() >= post_ident_end) break;
                         }
                     }
                     wc_buf_free(&rxbuf);
+                    link_up = psess.iap2.link_up;
+                    auth_ok = psess.iap2.auth_ok;
+                    ident_ok = psess.iap2.ident_ok;
+                    ident_lvl = psess.iap2.ident_level;
                     wc_log("auth-probe SUMMARY: link_up=%d auth_ok=%d ident_ok=%d level=%d",
-                           psess.iap2.link_up, psess.iap2.auth_ok, psess.iap2.ident_ok, psess.iap2.ident_level);
+                           link_up, auth_ok, ident_ok, ident_lvl);
                 }
             }
             wc_mux_close(&psess.mux);
         }
-        wc_set_status("PROBE_OK cfg=%d ntb=%u mfi=%d", cfg.cfg_val, ntb_out_max, wc_mfi_is_ready(mfi));
+        live_hud_emit(NULL, "reset\n");
+        if (auth_ok && ident_ok) {
+            wc_set_status("PROBE_OK cfg=%d ntb=%u mfi=%d level=%d", cfg.cfg_val, ntb_out_max, wc_mfi_is_ready(mfi), ident_lvl);
+        } else {
+            wc_set_status("PROBE_FAIL mux=%d lrc=%d link=%d auth=%d ident=%d mfi=%d",
+                          claimed_mux, lrc, link_up, auth_ok, ident_ok, wc_mfi_is_ready(mfi));
+        }
+        if (auth_only_opt) {
+            /* Remove udev iPod suppression BEFORE handing back wIndex=0 so stock iPod recovers cleanly! */
+            unlink("/dev/.udev/rules.d/10-dh-wc-noipod.rules");
+        }
     } else if (wc_mfi_is_ready(mfi) && claimed_ctrl && claimed_data && alt_ok) {
         /* Live Userspace CDC-NCM + IPv6 + mDNS + AirPlay + usbmux/iAP2 HUD Session */
         live_sess_t *sess = calloc(1, sizeof *sess);

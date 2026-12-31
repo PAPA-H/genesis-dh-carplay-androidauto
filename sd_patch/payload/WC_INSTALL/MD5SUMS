@@ -1,7 +1,7 @@
 cfc86c6cd1d5b6d3597786bc21cc0464  install.sh
-177761be17625e018854d5234239ad8f  dhwc
+0fb85d2848dc05f5ec54794b68ca4ebb  dhwc
 c0d97c5f3cea24d9b85852e3b54a0e2f  dh-arbiter.py
-219e27be471a257e1e4af9ac3b0b49cb  run-dhwc.sh
+4f7103f5d366232bb36659e59f5d6b54  run-dhwc.sh
 7993d3f7a42ab8731ddb64250d8dac93  start-wc.sh
 b3d8cb652aa64f547c4d7c2092e29959  aa-hud.py
 78daf1cdd32e546251131bf4ffc169c6  dh-ui.py

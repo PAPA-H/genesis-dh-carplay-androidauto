@@ -479,8 +479,8 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
     uint16_t mid  = rd_be16(msg + 4);
     if (mlen < 6 || mlen > len) return -1;
 
-    /* Log EVERY incoming iAP2 Control message ID + short hex preview (never silently drop unknown IDs!) */
-    if (mid != 0x5201 && mid != 0x5202 && mid != 0x5001) {
+    /* Log EVERY incoming iAP2 Control message ID + short hex preview (zero silent drops!) */
+    {
         char hx[120] = "";
         for (size_t i = 6; i < mlen && i < 30; i++) {
             char b[4]; snprintf(b, sizeof b, "%02x ", msg[i]);
