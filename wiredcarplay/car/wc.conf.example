@@ -9,8 +9,10 @@
 #   They are imported once to /rw_data/dhwc/mfi/ (0700/0600) and excluded from log exports.
 #   (Delete accessory.pk8 from the SD card after first boot import.)
 #
-# Set WC_PROBE_I2C=1 only when testing onboard DH MFi I2C hardware chip detection (parked).
+# Onboard 2015 Genesis DH Apple MFi 2.0C chip (/dev/i2c-0@0x11) is enabled by default.
+# Set WC_BT_AUDIO=1 to route iPhone music/calls directly via stock Genesis Bluetooth.
 WC_DPI=180
 WC_HUD=1
 WC_CLUSTER_MEDIA=1
-WC_PROBE_I2C=0
+WC_BT_AUDIO=1
+WC_PROBE_I2C=1

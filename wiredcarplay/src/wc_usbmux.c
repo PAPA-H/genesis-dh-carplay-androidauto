@@ -749,6 +749,10 @@ int wc_lockdown_start_carkit(wc_mux_t *m, const char *lockdown_dir, const char *
                     wc_log("lockdownd StartSession OK (cached trust, ssl=%d)", need_ssl);
                 } else {
                     wc_log("lockdownd StartSession rejected (%s), re-pairing", err_s);
+                    if (strcmp(err_s, "InvalidHostID") == 0 ||
+                        strcmp(err_s, "InvalidPairRecord") == 0) {
+                        unlink(pair_path);
+                    }
                 }
                 free(resp); resp = NULL;
             }
@@ -879,9 +883,51 @@ int wc_lockdown_start_carkit(wc_mux_t *m, const char *lockdown_dir, const char *
 
     if (need_ssl) {
         if (wc_mux_tls_upgrade(m, lockdown_dir) != 0) {
-            wc_log("lockdownd EnableSessionSSL TLS upgrade failed (used_cached=%d)", used_cached);
-            if (used_cached) unlink(pair_path);
-            return -1;
+            wc_log("lockdownd EnableSessionSSL TLS upgrade failed (used_cached=%d); preserving pair record", used_cached);
+            /* Do NOT unlink pair_path on transient EOF (-0x7280): iOS closes TLS while locked!
+             * Retry once on a fresh TCP connection to lockdownd(62078) if cached trust was used. */
+            if (used_cached && !mux_aborted(m)) {
+                mux_sleep_ms(m, 600);
+                if (wc_mux_tcp_connect(m, 62078) == 0 &&
+                    lockdown_rpc(m, qtype, &resp) == 0) {
+                    free(resp); resp = NULL;
+                    size_t plen2 = 0;
+                    char *saved2 = read_file_all(pair_path, &plen2);
+                    int retry_ok = 0;
+                    if (saved2) {
+                        char hid2[64], sbuid2[64];
+                        if (xml_extract_tag(saved2, "HostID", "string", hid2, sizeof hid2) == 0 &&
+                            xml_extract_tag(saved2, "SystemBUID", "string", sbuid2, sizeof sbuid2) == 0) {
+                            char req2[1024];
+                            snprintf(req2, sizeof req2,
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                "<plist version=\"1.0\"><dict>"
+                                "<key>Label</key><string>dh-wired-cp</string>"
+                                "<key>ProtocolVersion</key><string>2</string>"
+                                "<key>Request</key><string>StartSession</string>"
+                                "<key>HostID</key><string>%s</string>"
+                                "<key>SystemBUID</key><string>%s</string>"
+                                "</dict></plist>\n", hid2, sbuid2);
+                            if (lockdown_rpc(m, req2, &resp) == 0) {
+                                char e2[64] = { 0 };
+                                if (xml_extract_tag(resp, "Error", "string", e2, sizeof e2) != 0) {
+                                    if (!xml_has_bool_true(resp, "EnableSessionSSL") ||
+                                        wc_mux_tls_upgrade(m, lockdown_dir) == 0) {
+                                        retry_ok = 1;
+                                    }
+                                }
+                                free(resp); resp = NULL;
+                            }
+                        }
+                        free(saved2);
+                    }
+                    if (!retry_ok) return -1;
+                } else {
+                    return -1;
+                }
+            } else {
+                return -1;
+            }
         }
     }
 

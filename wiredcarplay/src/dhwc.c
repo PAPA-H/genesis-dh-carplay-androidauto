@@ -40,8 +40,9 @@
 extern char **environ;
 
 volatile int g_running = 1;
-static volatile int g_video_shown = 1;
+static volatile int g_video_shown = 0; /* FAIL CLOSED until xwin_thread verifies !AppCamera && DHSwitchHostWC! */
 static volatile int g_wait_idr = 1;
+static volatile int g_need_kf = 0;
 static volatile int g_night_mode = 0;
 
 static const char *status_path = "/tmp/dhwc-status.txt";
@@ -49,6 +50,7 @@ static const char *mfi_dir = "/rw_data/dhwc/mfi";
 static const char *lockdown_dir = "/rw_data/dhwc/lockdown";
 static const char *video_cmd = NULL;
 static const char *audio_cmd = NULL;
+static const char *mic_cmd = NULL;
 static const char *hud_cmd = NULL;
 static const char *ctrl_fifo = NULL;
 static int disp_w = 1280, disp_h = 720, disp_fps = 20, disp_dpi = 180;
@@ -56,6 +58,7 @@ static int probe_once = 0;
 static int probe_i2c_opt = 0;
 static int probe_i2c_only = 0;
 static int auth_only_opt = 0;
+static int bt_audio_opt = 0;
 static int no_xwin = 0;
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -283,11 +286,13 @@ static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_i
     }
     pthread_mutex_unlock(&g_vid.lock);
     if (!shown || need_idr) return;
-    if (pipe_write_nb(&g_vid, video_cmd, annexb, len, 15, 1) != 0) {
-        /* Any partial/dropped frame forces wait for next clean IDR keyframe */
+    /* Give IDR keyframes 150ms (allows cp-video.sh initial spawn + large IDR), P-frames 25ms */
+    if (pipe_write_nb(&g_vid, video_cmd, annexb, len, is_idr ? 150 : 25, 1) != 0) {
+        /* Any partial/dropped frame forces wait for next clean IDR keyframe + requests forceKeyFrame! */
         pthread_mutex_lock(&g_vid.lock);
         g_wait_idr = 1;
         pthread_mutex_unlock(&g_vid.lock);
+        g_need_kf = 1;
     }
 }
 
@@ -303,14 +308,16 @@ static int x_ignore_err(void *d, void *e) { (void)d; (void)e; return 0; }
 static void *xwin_thread(void *arg)
 {
     (void)arg;
-    if (no_xwin || !video_cmd) {
+    if (no_xwin) {
         pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
         return NULL;
     }
+    if (!video_cmd) return NULL;
     void *lib = dlopen("libX11.so.6", RTLD_LAZY);
     if (!lib) {
-        wc_log("xwin: libX11 unavailable; keeping video_shown=1");
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
+        /* FAIL CLOSED for automotive camera safety! */
+        wc_log("xwin: libX11 unavailable -> FAIL CLOSED (video disabled)");
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 0; pthread_mutex_unlock(&g_vid.lock);
         return NULL;
     }
     typedef unsigned long XID;
@@ -331,14 +338,15 @@ static void *xwin_thread(void *arg)
     int (*xfree)(void *) = dlsym(lib, "XFree");
     int (*xclose)(void *) = dlsym(lib, "XCloseDisplay");
     if (!xopen || !xroot || !xtree || !xattr || !xcls || !xfree) {
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
+        wc_log("xwin: missing X11 symbols -> FAIL CLOSED (video disabled)");
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 0; pthread_mutex_unlock(&g_vid.lock);
         return NULL;
     }
     if (xseterr) xseterr(x_ignore_err);
     void *dpy = xopen(NULL);
     if (!dpy) {
-        wc_log("xwin: XOpenDisplay failed (headless/bench); keeping video_shown=1");
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
+        wc_log("xwin: XOpenDisplay failed -> FAIL CLOSED (video disabled; pass --no-xwin on headless bench)");
+        pthread_mutex_lock(&g_vid.lock); g_video_shown = 0; pthread_mutex_unlock(&g_vid.lock);
         return NULL;
     }
     /* On DH car X11, start hidden until DHSwitchHostWC is mapped & AppCamera is absent! */
@@ -381,7 +389,8 @@ static void *xwin_thread(void *arg)
             g_wait_idr = 1;
             g_video_shown = 1;
             pthread_mutex_unlock(&g_vid.lock);
-            wc_log("xwin: DHSwitchHostWC active -> video enabled (waiting for IDR)");
+            g_need_kf = 1; /* Request immediate IDR keyframe on return from AppCamera/HOME! */
+            wc_log("xwin: DHSwitchHostWC active -> video enabled (requesting IDR)");
         } else {
             pthread_mutex_unlock(&g_vid.lock);
         }
@@ -504,6 +513,7 @@ static struct {
     int (*set_interface_alt_setting)(libusb_device_handle *, int, int);
     int (*control_transfer)(libusb_device_handle *, uint8_t, uint8_t, uint16_t, uint16_t, uint8_t *, uint16_t, unsigned);
     int (*bulk_transfer)(libusb_device_handle *, uint8_t, uint8_t *, int, int *, unsigned);
+    int (*interrupt_transfer)(libusb_device_handle *, uint8_t, uint8_t *, int, int *, unsigned);
     int (*get_string_descriptor_ascii)(libusb_device_handle *, uint8_t, uint8_t *, int);
     libusb_device *(*get_device)(libusb_device_handle *);
 } U;
@@ -522,7 +532,7 @@ static int usb_load(void)
     SYM(open); SYM(close); SYM(get_configuration); SYM(set_configuration);
     SYM(kernel_driver_active); SYM(detach_kernel_driver); SYM(attach_kernel_driver);
     SYM(claim_interface); SYM(release_interface); SYM(set_interface_alt_setting);
-    SYM(control_transfer); SYM(bulk_transfer); SYM(get_string_descriptor_ascii); SYM(get_device);
+    SYM(control_transfer); SYM(bulk_transfer); SYM(interrupt_transfer); SYM(get_string_descriptor_ascii); SYM(get_device);
 #undef SYM
     if (U.init(&uctx) != 0) { wc_log("libusb_init failed"); return -1; }
     return 0;
@@ -550,6 +560,7 @@ typedef struct {
     int mux_if;
     uint8_t mux_in, mux_out;
     int ncm_ctrl_if;
+    uint8_t ncm_int_ep;
     int ncm_data_if, ncm_data_alt;
     uint8_t ncm_in, ncm_out;
     int has_valeria;
@@ -599,7 +610,15 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
                     }
                 } else if (id->bInterfaceClass == 0x02 && id->bInterfaceSubClass == 0x0d) {
                     /* Real iPhone cfg5 exposes 2 CDC-NCM pairs (if=2/3 with Interrupt EP + if=4/5): keep FIRST pair! */
-                    if (cand.ncm_ctrl_if < 0) cand.ncm_ctrl_if = id->bInterfaceNumber;
+                    if (cand.ncm_ctrl_if < 0) {
+                        cand.ncm_ctrl_if = id->bInterfaceNumber;
+                        for (int ei = 0; ei < id->bNumEndpoints; ei++) {
+                            const struct libusb_endpoint_descriptor *ep = &id->endpoint[ei];
+                            if ((ep->bmAttributes & 3) == 3 && (ep->bEndpointAddress & 0x80)) {
+                                cand.ncm_int_ep = ep->bEndpointAddress;
+                            }
+                        }
+                    }
                 } else if (id->bInterfaceClass == 0x0a && id->bInterfaceSubClass == 0x00 && id->bInterfaceProtocol == 0x01) {
                     uint8_t ein = 0, eout = 0;
                     for (int ei = 0; ei < id->bNumEndpoints; ei++) {
@@ -742,7 +761,7 @@ static void handback_apple_usb(libusb_device_handle *h, const char *serial, int 
     if (owned) U.close(h);
 }
 
-/* ---------- Live Wired CarPlay Session Context (NCM + AirPlay + usbmux/iAP2 + FIFO) ---------- */
+/* ---------- Live Wired CarPlay Session Context (NCM + AirPlay + usbmux/iAP2 + Mic + FIFO) ---------- */
 typedef struct {
     libusb_device_handle *h;
     cp_usb_cfg_t cfg;
@@ -753,6 +772,10 @@ typedef struct {
     wc_iap2_t iap2;
     wc_mux_t mux;
     int rtsp_conn_id;
+    int event_conn_id;
+    int ctrl_conn_id;
+    uint16_t ctrl_peer_port;
+    volatile int mic_want;
     volatile int active;
     volatile int abort;
 } live_sess_t;
@@ -773,9 +796,44 @@ static int live_ap_tx(void *ctx, const uint8_t *data, size_t len)
     return wc_ncm_tcp_send(&s->ncm, s->rtsp_conn_id, data, len);
 }
 
+static int live_ap_event_tx(void *ctx, const uint8_t *data, size_t len)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    int cid = (s->event_conn_id >= 0) ? s->event_conn_id : s->rtsp_conn_id;
+    if (cid < 0) return -1;
+    return wc_ncm_tcp_send(&s->ncm, cid, data, len);
+}
+
+static void live_ncm_ctrl_srv_cb(void *ctx, uint16_t peer_ctrl_port)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    if (s->ctrl_conn_id >= 0 || peer_ctrl_port == 0) return;
+    s->ctrl_peer_port = peer_ctrl_port;
+    s->ctrl_conn_id = wc_ncm_tcp_connect(&s->ncm, peer_ctrl_port);
+}
+
+static void live_mic_ctl(void *ctx, int enable, int sample_rate)
+{
+    (void)sample_rate;
+    live_sess_t *s = (live_sess_t *)ctx;
+    s->mic_want = enable ? 1 : 0;
+}
+
 static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open)
 {
     live_sess_t *s = (live_sess_t *)ctx;
+    if (s->ctrl_conn_id == conn_id) {
+        if (is_open) {
+            const char *creq =
+                "GET /ctrl-int/1/connect?deviceid=02:44:48:20:15:01&port=7000 HTTP/1.1\r\n"
+                "Host: carplay.local\r\nContent-Length: 0\r\n\r\n";
+            wc_log("CarPlay ctrl outbound connected (port=%u) -> sending /ctrl-int/1/connect", dport);
+            wc_ncm_tcp_send(&s->ncm, conn_id, (const uint8_t *)creq, strlen(creq));
+        } else {
+            s->ctrl_conn_id = -1;
+        }
+        return;
+    }
     if (dport == 7000) {
         if (is_open) {
             s->rtsp_conn_id = conn_id;
@@ -784,35 +842,116 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
             s->rtsp_conn_id = -1;
             s->ap.rx_buf.n = 0;
             s->ap.streaming = 0;
+            s->mic_want = 0;
+        }
+    } else if (dport == s->ap.event_port) {
+        if (is_open) {
+            s->event_conn_id = conn_id;
+            s->ap.event_rx_buf.n = 0;
+            wc_log("AirPlay Event Channel (:7001) connected (cid=%d)", conn_id);
+        } else if (s->event_conn_id == conn_id) {
+            s->event_conn_id = -1;
+            s->ap.event_rx_buf.n = 0;
         }
     } else if (dport == s->ap.video_port) {
         s->ap.vid_rx_buf.n = 0;
         pthread_mutex_lock(&g_vid.lock);
         g_wait_idr = 1;
         pthread_mutex_unlock(&g_vid.lock);
+        g_need_kf = 1;
     }
 }
 
 static void live_ncm_tcp_rx(void *ctx, int conn_id, uint16_t dport, const uint8_t *data, size_t len)
 {
     live_sess_t *s = (live_sess_t *)ctx;
+    if (s->ctrl_conn_id == conn_id) {
+        wc_log("CarPlay ctrl response (%uB): %.*s", (unsigned)len, (int)(len < 80 ? len : 80), (const char *)data);
+        return;
+    }
     if (dport == 7000) {
         s->rtsp_conn_id = conn_id;
         wc_airplay_on_rtsp_data(&s->ap, data, len);
     } else if (dport == s->ap.video_port) {
         wc_airplay_on_video_data(&s->ap, data, len);
     } else if (dport == s->ap.event_port) {
-        /* CarPlay Event Channel (:7001): log incoming event notifications cleanly */
-        wc_log("AirPlay event(:%u) received %u bytes", dport, (unsigned)len);
+        s->event_conn_id = conn_id;
+        wc_airplay_on_event_data(&s->ap, data, len);
     }
+}
+
+/* Wired Microphone Uplink Worker: spawns cp-mic.sh (16kHz S16_LE mono) ONLY while CarPlay requests mic! */
+static void *mic_uplink_thread(void *arg)
+{
+    live_sess_t *s = (live_sess_t *)arg;
+    while (g_running && !s->abort) {
+        if (!s->mic_want || !mic_cmd || !mic_cmd[0]) {
+            usleep(100000);
+            continue;
+        }
+        int pfd[2];
+        if (pipe(pfd) != 0) { usleep(250000); continue; }
+        pid_t pid = fork();
+        if (pid == 0) {
+            setpgid(0, 0);
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            close(pfd[0]);
+            dup2(pfd[1], 1);
+            if (pfd[1] > 1) close(pfd[1]);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); if (dn > 2) close(dn); }
+            char *av[4] = { "/bin/sh", "-c", (char *)mic_cmd, NULL };
+            execve("/bin/sh", av, environ);
+            _exit(127);
+        }
+        close(pfd[1]);
+        if (pid < 0) { close(pfd[0]); usleep(250000); continue; }
+
+        int fl = fcntl(pfd[0], F_GETFL, 0);
+        if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+        wc_log("wired mic started (pid=%d cmd=%s)", (int)pid, mic_cmd);
+
+        uint8_t buf[640]; /* 20ms @ 16kHz 16-bit mono = 320 samples = 640 bytes */
+        size_t got = 0;
+        while (g_running && !s->abort && s->mic_want) {
+            struct pollfd pf = { pfd[0], POLLIN, 0 };
+            int pr = poll(&pf, 1, 100);
+            if (pr < 0) { if (errno == EINTR) continue; break; }
+            if (pr == 0) continue;
+            if (pf.revents & (POLLHUP | POLLERR)) break;
+            ssize_t r = read(pfd[0], buf + got, sizeof(buf) - got);
+            if (r <= 0) { if (r < 0 && (errno == EAGAIN || errno == EINTR)) continue; break; }
+            got += (size_t)r;
+            if (got == sizeof(buf)) {
+                pthread_mutex_lock(&g_sess_lock);
+                if (s->active && s->ap.mic_active) {
+                    wc_airplay_send_mic_pcm(&s->ap, buf, got);
+                }
+                pthread_mutex_unlock(&g_sess_lock);
+                got = 0;
+            }
+        }
+        close(pfd[0]);
+        reap_pgrp(pid);
+        wc_log("wired mic stopped (pid=%d)", (int)pid);
+        if (s->mic_want) usleep(500000);
+    }
+    return NULL;
+}
+
+static int live_ap_udp_tx(void *ctx, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    return wc_ncm_udp_send_peer(&s->ncm, sport, dport, data, len);
 }
 
 static void live_ncm_udp_rx(void *ctx, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len)
 {
-    (void)sport;
     live_sess_t *s = (live_sess_t *)ctx;
-    if (dport == s->ap.audio_port && len > 12) {
-        live_audio_cb(NULL, data + 12, len - 12);
+    if (dport == s->ap.audio_port) {
+        wc_airplay_on_audio_udp(&s->ap, sport, data, len);
+    } else if (dport == s->ap.timing_port) {
+        wc_airplay_on_timing_udp(&s->ap, sport, data, len);
     }
 }
 
@@ -840,64 +979,69 @@ static int live_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
     return wc_mux_stream_write(&s->mux, pkt, len);
 }
 
-/* Dedicated usbmux -> lockdownd(TLS) -> com.apple.carkit.service -> iAP2(MFi+Ident+HUD) thread */
+/* Dedicated usbmux -> lockdownd(TLS) -> com.apple.carkit.service -> iAP2(MFi+Ident+HUD) thread with retry backoff */
 static void *iap2_control_thread(void *arg)
 {
     live_sess_t *s = (live_sess_t *)arg;
-    wc_mux_init(&s->mux, live_mux_usb_wr, live_mux_usb_rd, s, &s->abort);
-    wc_iap2_init(&s->iap2, s->mfi, live_iap2_tx, s, live_hud_emit, NULL);
-
-    int carkit_port = 0, carkit_ssl = 0;
-    if (wc_lockdown_start_carkit(&s->mux, lockdown_dir, s->serial, &carkit_port, &carkit_ssl) != 0) {
-        wc_log("iAP2 control path: lockdownd StartService(carkit) unavailable (continuing NCM/AirPlay)");
-        wc_mux_close(&s->mux);
-        return NULL;
-    }
-    if (wc_mux_tcp_connect(&s->mux, (uint16_t)carkit_port) != 0) {
-        wc_log("iAP2 control path: connect to carkit port %d failed", carkit_port);
-        wc_mux_close(&s->mux);
-        return NULL;
-    }
-    if (carkit_ssl && wc_mux_tls_upgrade(&s->mux, lockdown_dir) != 0) {
-        wc_log("iAP2 control path: carkit TLS upgrade failed");
-        wc_mux_close(&s->mux);
-        return NULL;
-    }
-    wc_log("iAP2 control path connected to com.apple.carkit.service:%d (ssl=%d); sending iAP2 Detect (FF 55 02 00 EE 10)",
-           carkit_port, carkit_ssl);
-    /* Verified live on real iPhone: com.apple.carkit.service requires 6-byte iAP2 Detect before Link SYN! */
-    static const uint8_t iap2_detect[6] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
-    uint8_t det_rx[64];
-    if (wc_mux_stream_write(&s->mux, iap2_detect, sizeof iap2_detect) == 0) {
-        int dr = wc_mux_stream_read(&s->mux, det_rx, sizeof det_rx, 2000);
-        wc_log("iAP2 Detect reply: %d bytes (magic=%02x %02x)", dr, dr > 0 ? det_rx[0] : 0, dr > 1 ? det_rx[1] : 0);
-    }
-    wc_iap2_send_syn(&s->iap2);
-
-    wc_buf_t rxbuf = { NULL, 0, 0 };
-    uint8_t tmp[4096];
-    uint64_t last_syn = wc_mono_ms();
+    int attempt = 0;
     while (g_running && !s->abort) {
-        int r = wc_mux_stream_read(&s->mux, tmp, sizeof tmp, 250);
-        if (r < 0) {
-            wc_log("iAP2 control stream closed (r=%d)", r);
-            break;
+        attempt++;
+        wc_mux_init(&s->mux, live_mux_usb_wr, live_mux_usb_rd, s, &s->abort);
+        wc_iap2_init(&s->iap2, s->mfi, live_iap2_tx, s, live_hud_emit, NULL);
+
+        int carkit_port = 0, carkit_ssl = 0;
+        if (wc_lockdown_start_carkit(&s->mux, lockdown_dir, s->serial, &carkit_port, &carkit_ssl) != 0) {
+            wc_log("iAP2 control attempt %d: lockdownd StartService(carkit) failed -> retrying in 3s", attempt);
+            wc_mux_close(&s->mux);
+            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            continue;
         }
-        if (r > 0) {
-            if (wc_iap2_feed_stream(&s->iap2, &rxbuf, tmp, (size_t)r) != 0) {
-                wc_log("iAP2 control stream protocol/auth error -> stopping iAP2 loop");
-                break;
+        if (wc_mux_tcp_connect(&s->mux, (uint16_t)carkit_port) != 0) {
+            wc_log("iAP2 control attempt %d: connect carkit:%d failed -> retrying in 3s", attempt, carkit_port);
+            wc_mux_close(&s->mux);
+            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            continue;
+        }
+        if (carkit_ssl && wc_mux_tls_upgrade(&s->mux, lockdown_dir) != 0) {
+            wc_log("iAP2 control attempt %d: carkit TLS failed -> retrying in 3s", attempt);
+            wc_mux_close(&s->mux);
+            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            continue;
+        }
+        wc_log("iAP2 control connected to com.apple.carkit.service:%d (ssl=%d); sending iAP2 Detect",
+               carkit_port, carkit_ssl);
+        static const uint8_t iap2_detect[6] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
+        uint8_t det_rx[64];
+        if (wc_mux_stream_write(&s->mux, iap2_detect, sizeof iap2_detect) == 0) {
+            int dr = wc_mux_stream_read(&s->mux, det_rx, sizeof det_rx, 2000);
+            wc_log("iAP2 Detect reply: %d bytes (magic=%02x %02x)", dr, dr > 0 ? det_rx[0] : 0, dr > 1 ? det_rx[1] : 0);
+        }
+        wc_iap2_send_syn(&s->iap2);
+
+        wc_buf_t rxbuf = { NULL, 0, 0 };
+        uint8_t tmp[4096];
+        uint64_t last_syn = wc_mono_ms();
+        while (g_running && !s->abort) {
+            int r = wc_mux_stream_read(&s->mux, tmp, sizeof tmp, 250);
+            if (r < 0) { wc_log("iAP2 control stream closed (r=%d)", r); break; }
+            if (r > 0) {
+                if (wc_iap2_feed_stream(&s->iap2, &rxbuf, tmp, (size_t)r) != 0) {
+                    wc_log("iAP2 control stream protocol/auth error -> reconnecting");
+                    break;
+                }
+            } else if (!s->iap2.link_up && (wc_mono_ms() - last_syn >= 1500)) {
+                wc_iap2_send_syn(&s->iap2);
+                last_syn = wc_mono_ms();
             }
-        } else if (!s->iap2.link_up && (wc_mono_ms() - last_syn >= 1500)) {
-            wc_iap2_send_syn(&s->iap2);
-            last_syn = wc_mono_ms();
+        }
+        live_hud_emit(NULL, "status 0\n");
+        live_hud_emit(NULL, "reset\n");
+        wc_buf_free(&rxbuf);
+        wc_mux_close(&s->mux);
+        if (g_running && !s->abort) {
+            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
         }
     }
-    /* Clear any stale HUD turn arrow immediately when iAP2 control session ends */
-    live_hud_emit(NULL, "status 0\n");
-    live_hud_emit(NULL, "reset\n");
-    wc_buf_free(&rxbuf);
-    wc_mux_close(&s->mux);
     return NULL;
 }
 
@@ -996,12 +1140,19 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         U.close(h);
         h = NULL;
 
-        /* Even if rs < 0 (phone started re-enumerating before status stage!), poll and ALWAYS hand back */
+        /* Explicit rejection (st != 0) OR USB STALL (rc == -9, iOS USB Restricted Mode when locked) */
         if (rs >= 1 && st != 0) {
             wc_log("CarPlay switch wIndex=4 explicitly rejected (st=0x%02x); stopping safely", st);
             restore_stock_udev_if_auth_only();
             wc_set_status("PROBE_DONE wIndex=4 rejected st=0x%02x", st);
             return 1;
+        }
+        if (rs == -9) {
+            wc_log("iPhone returned USB STALL (rc=-9) on wIndex=4: iOS USB Restricted Mode -> unlock screen (auto-retry in 5s)");
+            restore_stock_udev_if_auth_only();
+            wc_set_status("UNLOCK_PHONE");
+            for (int w = 0; w < 50 && g_running; w++) usleep(100000);
+            return 0; /* Auto-retry once user unlocks iPhone without needing unplug! */
         }
         switched_w4 = 1;
 
@@ -1071,12 +1222,27 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             wr_le32(sz4, MAX_USB_BULK);
             int sr = U.control_transfer(h, 0x21, 0x86, 0, (uint16_t)cfg.ncm_ctrl_if, sz4, 4, 1000);
             wc_log("CDC-NCM SET_NTB_INPUT_SIZE(16384) rc=%d", sr);
+            /* Send SET_ETHERNET_PACKET_FILTER (all multicast + directed + broadcast) per CDC-ECM/NCM spec */
+            int pf = U.control_transfer(h, 0x21, 0x43, 0x000F, (uint16_t)cfg.ncm_ctrl_if, NULL, 0, 1000);
+            wc_log("CDC-NCM SET_ETHERNET_PACKET_FILTER(0x0F) rc=%d int_ep=0x%02x", pf, cfg.ncm_int_ep);
         } else {
             wc_log("CDC-NCM GET_NTB_PARAMETERS rc=%d", nr);
         }
     }
 
-    int claimed_mux = (cfg.mux_if >= 0) ? (U.claim_interface(h, cfg.mux_if) == 0) : 0;
+    int claimed_mux = 0;
+    if (cfg.mux_if >= 0) {
+        for (int tries = 0; tries < 5 && !claimed_mux && g_running; tries++) {
+            if (U.kernel_driver_active(h, cfg.mux_if) == 1) {
+                U.detach_kernel_driver(h, cfg.mux_if);
+            }
+            if (U.claim_interface(h, cfg.mux_if) == 0) {
+                claimed_mux = 1;
+                break;
+            }
+            usleep(200000);
+        }
+    }
     wc_log("usbmux if=%d claimed=%d (in=0x%02x out=0x%02x)", cfg.mux_if, claimed_mux, cfg.mux_in, cfg.mux_out);
 
     int claimed_data = (U.claim_interface(h, cfg.ncm_data_if) == 0);
@@ -1162,13 +1328,24 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             snprintf(sess->serial, sizeof sess->serial, "%s", serial);
             sess->mfi = mfi;
             sess->rtsp_conn_id = -1;
+            sess->event_conn_id = -1;
+            sess->ctrl_conn_id = -1;
             static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x20, 0x15, 0x01 };
             wc_ncm_init(&sess->ncm, hu_mac, ntb_out_max,
                         live_ncm_usb_tx, sess, live_ncm_tcp_rx, sess, live_ncm_udp_rx, sess);
             sess->ncm.tcp_evt = live_ncm_tcp_evt;
             sess->ncm.tcp_evt_ctx = sess;
+            sess->ncm.ctrl_srv_cb = live_ncm_ctrl_srv_cb;
+            sess->ncm.ctrl_srv_ctx = sess;
             wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
                             live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, NULL);
+            sess->ap.event_tx_fn = live_ap_event_tx;
+            sess->ap.event_tx_ctx = sess;
+            sess->ap.udp_tx_fn = live_ap_udp_tx;
+            sess->ap.udp_tx_ctx = sess;
+            sess->ap.mic_ctl_fn = live_mic_ctl;
+            sess->ap.mic_ctl_ctx = sess;
+            sess->ap.bt_audio_only = bt_audio_opt;
             sess->ap.night_mode = g_night_mode;
             sess->active = 1;
             sess->abort = 0;
@@ -1177,26 +1354,44 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             g_sess = sess;
             pthread_mutex_unlock(&g_sess_lock);
 
-            pthread_t iap2_th;
-            int iap2_started = 0;
+            pthread_t iap2_th, mic_th;
+            int iap2_started = 0, mic_started = 0;
             if (claimed_mux && cfg.mux_in && cfg.mux_out) {
                 if (pthread_create(&iap2_th, NULL, iap2_control_thread, sess) == 0)
                     iap2_started = 1;
             }
+            if (mic_cmd && mic_cmd[0]) {
+                if (pthread_create(&mic_th, NULL, mic_uplink_thread, sess) == 0)
+                    mic_started = 1;
+            }
 
-            wc_log("NCM+iAP2 session started: userspace CDC-NCM/IPv6 + mDNS(:5353) + AirPlay(:7000) + usbmux/iAP2(%d)", iap2_started);
-            wc_set_status("NCM_READY cfg=%d iap2=%d", cfg.cfg_val, iap2_started);
+            wc_log("NCM+iAP2 session started: CDC-NCM/IPv6 (int=0x%02x) + mDNS(:5353) + AirPlay(:7000) + iAP2(%d) + mic(%d) bt_audio=%d",
+                   cfg.ncm_int_ep, iap2_started, mic_started, bt_audio_opt);
+            wc_set_status("NCM_READY cfg=%d iap2=%d mic=%d", cfg.cfg_val, iap2_started, mic_started);
 
             pthread_mutex_lock(&g_sess_lock);
             wc_ncm_send_mdns_announce(&sess->ncm, 7000);
             pthread_mutex_unlock(&g_sess_lock);
 
             uint64_t last_mdns = wc_mono_ms();
+            uint64_t last_timing = last_mdns;
+            uint64_t ncm_start_ms = last_mdns;
+            int warned_no_ntb = 0;
             uint8_t rxbuf[MAX_USB_BULK];
+            uint8_t intbuf[64];
             int errs = 0;
             while (g_running && errs < 20) {
+                /* Drain CDC-NCM Interrupt EP notifications (prevents iPhone Bulk-OUT stall!) */
+                if (cfg.ncm_int_ep) {
+                    int ix = 0;
+                    int ir = U.interrupt_transfer(h, cfg.ncm_int_ep, intbuf, (int)sizeof intbuf, &ix, 5);
+                    if (ir == 0 && ix >= 8) {
+                        wc_log("CDC-NCM INT notify (%dB): type=0x%02x notif=0x%02x val=%02x%02x",
+                               ix, intbuf[0], intbuf[1], intbuf[2], intbuf[3]);
+                    }
+                }
                 int xfer = 0;
-                int br = U.bulk_transfer(h, cfg.ncm_in, rxbuf, (int)sizeof rxbuf, &xfer, 250);
+                int br = U.bulk_transfer(h, cfg.ncm_in, rxbuf, (int)sizeof rxbuf, &xfer, 120);
                 if ((br == 0 || br == -7) && xfer > 0) {
                     errs = 0;
                     pthread_mutex_lock(&g_sess_lock);
@@ -1207,15 +1402,34 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     usleep(50000);
                 }
                 uint64_t now = wc_mono_ms();
+                if (g_need_kf) {
+                    g_need_kf = 0;
+                    pthread_mutex_lock(&g_sess_lock);
+                    if (sess->ap.streaming) wc_airplay_send_force_keyframe(&sess->ap);
+                    pthread_mutex_unlock(&g_sess_lock);
+                }
                 if (!sess->ap.streaming && (now - last_mdns >= 2000)) {
                     pthread_mutex_lock(&g_sess_lock);
                     wc_ncm_send_mdns_announce(&sess->ncm, 7000);
                     pthread_mutex_unlock(&g_sess_lock);
                     last_mdns = now;
                 }
+                if (sess->ap.peer_timing_port != 0 && (now - last_timing >= 3000)) {
+                    pthread_mutex_lock(&g_sess_lock);
+                    wc_airplay_send_timing_req(&sess->ap);
+                    pthread_mutex_unlock(&g_sess_lock);
+                    last_timing = now;
+                }
+                if (!warned_no_ntb && sess->ncm.rx_ntb_cnt == 0 && (now - ncm_start_ms >= 8000)) {
+                    warned_no_ntb = 1;
+                    wc_log("WARN: zero NTB16 frames received on NCM pair (ctrl=%d data=%d) after 8s",
+                           cfg.ncm_ctrl_if, cfg.ncm_data_if);
+                }
             }
 
             sess->abort = 1;
+            sess->mic_want = 0;
+            if (mic_started) pthread_join(mic_th, NULL);
             if (iap2_started) pthread_join(iap2_th, NULL);
 
             pthread_mutex_lock(&g_sess_lock);
@@ -1293,8 +1507,11 @@ int main(int argc, char **argv)
             probe_i2c_only = 1;
         } else if (strcmp(argv[i], "--auth-only") == 0) {
             auth_only_opt = 1;
+        } else if (strcmp(argv[i], "--bt-audio") == 0) {
+            bt_audio_opt = 1;
         } else if (strcmp(argv[i], "--no-xwin") == 0) {
             no_xwin = 1;
+            g_video_shown = 1;
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             status_path = argv[++i];
         } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
@@ -1305,6 +1522,8 @@ int main(int argc, char **argv)
             video_cmd = argv[++i];
         } else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc) {
             audio_cmd = argv[++i];
+        } else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc) {
+            mic_cmd = argv[++i];
         } else if (strcmp(argv[i], "-H") == 0 && i + 1 < argc) {
             hud_cmd = argv[++i];
         } else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) {
@@ -1319,7 +1538,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.3.1 Hardened Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.0 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

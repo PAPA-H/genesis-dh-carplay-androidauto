@@ -11,9 +11,11 @@ typedef int  (*wc_ncm_usb_tx_fn)(void *ctx, const uint8_t *ntb, size_t len);
 typedef void (*wc_ncm_tcp_rx_fn)(void *ctx, int conn_id, uint16_t dport, const uint8_t *data, size_t len);
 typedef void (*wc_ncm_tcp_evt_fn)(void *ctx, int conn_id, uint16_t dport, int is_open);
 typedef void (*wc_ncm_udp_rx_fn)(void *ctx, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len);
+typedef void (*wc_ncm_ctrl_srv_fn)(void *ctx, uint16_t peer_ctrl_port);
 
 typedef struct {
     int used;
+    int outbound;
     uint8_t peer_ip6[16];
     uint8_t peer_mac[6];
     uint16_t peer_port;
@@ -31,7 +33,12 @@ typedef struct {
     int peer_known;
 
     uint16_t ntb_seq;
+    uint16_t next_ephem_port;
     uint32_t max_ntb_out;   /* clamped <= 16384B for Linux 2.6.37 usbfs */
+    uint32_t rx_ntb_cnt;
+    uint32_t ooo_tcp_cnt;
+    uint32_t mdns_rx_logs;
+    int non_ip6_logged;
 
     wc_tcp_conn_t conns[WC_NCM_MAX_TCP];
 
@@ -43,6 +50,8 @@ typedef struct {
     void *tcp_evt_ctx;
     wc_ncm_udp_rx_fn udp_rx;
     void *udp_ctx;
+    wc_ncm_ctrl_srv_fn ctrl_srv_cb;
+    void *ctrl_srv_ctx;
 } wc_ncm_t;
 
 void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
@@ -56,10 +65,16 @@ int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len);
 /* Feed one raw USB Bulk IN NTB16 buffer; unpacks datagrams & drives IPv6/NDP/mDNS/TCP/UDP. */
 int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len);
 
+/* Initiate outbound userspace TCP connection to discovered peer IPv6:peer_port; returns conn_id or -1. */
+int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port);
+
 /* Send payload on an established userspace TCP connection. */
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len);
 
-/* Send unsolicited mDNS IPv6 announcement for _airplay._tcp.local (port 7000) on NCM link. */
+/* Send UDP datagram to discovered peer IPv6 (used for CarPlay timing/NTP :7013 & mic RTP). */
+int wc_ncm_udp_send_peer(wc_ncm_t *n, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len);
+
+/* Announce _airplay._tcp.local (CarPlay features) AND query _carplay-ctrl._tcp.local on NCM link. */
 int wc_ncm_send_mdns_announce(wc_ncm_t *n, uint16_t airplay_port);
 
 /* Built-in offline NTB16 + IPv6 NDP + mDNS + TCP handshake/data self-test. */

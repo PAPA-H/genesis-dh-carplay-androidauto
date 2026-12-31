@@ -2967,7 +2967,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.3.1 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
+    log('starting R1.4.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         1 if VOL_MENU_ENABLED else 0))
 

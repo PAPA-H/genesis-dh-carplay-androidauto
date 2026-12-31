@@ -3,16 +3,22 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <pthread.h>
 #include "mbedtls/pk.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
 
 typedef struct {
+    pthread_mutex_t lock;
+    int lock_inited;
+
     int i2c_found;
     char i2c_dev[64];
     int i2c_addr;
     uint8_t dev_ver, fw_ver, proto_maj, proto_min;
     uint32_t dev_id;
+    uint8_t i2c_cert_cache[2048];
+    size_t i2c_cert_len;
 
     int sw_ready;
     uint8_t *cert_der;

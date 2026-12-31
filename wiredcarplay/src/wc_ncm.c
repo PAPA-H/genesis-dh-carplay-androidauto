@@ -56,6 +56,7 @@ void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
     memset(n, 0, sizeof *n);
     memcpy(n->local_mac, mac, 6);
     mac_to_eui64_ll(mac, n->local_ip6);
+    n->next_ephem_port = 49152;
     n->max_ntb_out = (max_ntb_out >= 2048 && max_ntb_out <= MAX_USB_BULK) ? max_ntb_out : MAX_USB_BULK;
     n->usb_tx = usb_tx; n->usb_ctx = usb_ctx;
     n->tcp_rx = tcp_rx; n->tcp_ctx = tcp_ctx;
@@ -132,6 +133,34 @@ static int send_tcp_seg(wc_ncm_t *n, wc_tcp_conn_t *c, uint8_t flags, const uint
     return rc;
 }
 
+int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port)
+{
+    if (!n || !n->peer_known || peer_port == 0) return -1;
+    int cid = -1;
+    for (int i = 0; i < WC_NCM_MAX_TCP; i++) {
+        if (!n->conns[i].used) { cid = i; break; }
+    }
+    if (cid < 0) return -1;
+    wc_tcp_conn_t *c = &n->conns[cid];
+    memset(c, 0, sizeof *c);
+    c->used = 1;
+    c->outbound = 1;
+    memcpy(c->peer_ip6, n->peer_ip6, 16);
+    memcpy(c->peer_mac, n->peer_mac, 6);
+    c->peer_port = peer_port;
+    c->local_port = n->next_ephem_port++;
+    if (n->next_ephem_port < 49152 || n->next_ephem_port > 65000) n->next_ephem_port = 49152;
+    c->tx_seq = 0x20000U + (uint32_t)(cid * 1000);
+    c->rx_ack = 0;
+    c->established = 0;
+    if (send_tcp_seg(n, c, TCP_SYN, NULL, 0) != 0) {
+        c->used = 0;
+        return -1;
+    }
+    wc_log("NCM TCP outbound SYN sent: cid=%d local_port=%u -> peer_port=%u", cid, c->local_port, peer_port);
+    return cid;
+}
+
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len)
 {
     if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return -1;
@@ -164,7 +193,22 @@ static size_t dns_put_name(uint8_t *dst, size_t cap, const char *dot_name)
     return o;
 }
 
-int wc_ncm_send_mdns_announce(wc_ncm_t *n, uint16_t airplay_port)
+int wc_ncm_udp_send_peer(wc_ncm_t *n, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len)
+{
+    if (!n || !n->peer_known || len > 1400) return -1;
+    uint8_t udp[1420];
+    size_t ulen = 8 + len;
+    wr_be16(udp + 0, sport);
+    wr_be16(udp + 2, dport);
+    wr_be16(udp + 4, (uint16_t)ulen);
+    wr_be16(udp + 6, 0);
+    if (len && data) memcpy(udp + 8, data, len);
+    uint16_t ck = ip6_checksum(n->local_ip6, n->peer_ip6, IP6_NH_UDP, udp, ulen);
+    wr_be16(udp + 6, ck ? ck : 0xFFFF);
+    return send_ip6_pkt(n, n->peer_mac, n->peer_ip6, IP6_NH_UDP, udp, ulen);
+}
+
+static int send_mdns_svc(wc_ncm_t *n, const char *svc_type, const char *inst_name, uint16_t port)
 {
     /* Multicast mDNS IPv6 ff02::fb -> MAC 33:33:00:00:00:fb, UDP 5353->5353 */
     static const uint8_t mdns_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0xFB };
@@ -176,31 +220,38 @@ int wc_ncm_send_mdns_announce(wc_ncm_t *n, uint16_t airplay_port)
     wr_be16(dns + 6, 4); /* ANCOUNT=4: PTR, SRV, TXT, AAAA */
     size_t o = 12;
 
-    /* 1. PTR _airplay._tcp.local -> GenesisDH._airplay._tcp.local */
-    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "_airplay._tcp.local");
+    /* 1. PTR svc_type -> inst_name */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, svc_type);
     wr_be16(dns + o, 12); wr_be16(dns + o + 2, 1); wr_be32(dns + o + 4, 120); o += 8;
     uint8_t rdbuf[256];
-    size_t rdl = dns_put_name(rdbuf, sizeof rdbuf, "GenesisDH._airplay._tcp.local");
+    size_t rdl = dns_put_name(rdbuf, sizeof rdbuf, inst_name);
     wr_be16(dns + o, (uint16_t)rdl); o += 2;
     memcpy(dns + o, rdbuf, rdl); o += rdl;
 
-    /* 2. SRV GenesisDH._airplay._tcp.local -> GenesisDH.local:airplay_port */
-    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "GenesisDH._airplay._tcp.local");
+    /* 2. SRV inst_name -> GenesisDH.local:port */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, inst_name);
     wr_be16(dns + o, 33); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
     size_t tgtl = dns_put_name(rdbuf + 6, sizeof(rdbuf) - 6, "GenesisDH.local");
-    wr_be16(rdbuf + 0, 0); wr_be16(rdbuf + 2, 0); wr_be16(rdbuf + 4, airplay_port);
+    wr_be16(rdbuf + 0, 0); wr_be16(rdbuf + 2, 0); wr_be16(rdbuf + 4, port);
     wr_be16(dns + o, (uint16_t)(6 + tgtl)); o += 2;
     memcpy(dns + o, rdbuf, 6 + tgtl); o += 6 + tgtl;
 
-    /* 3. TXT GenesisDH._airplay._tcp.local (RFC 6763 CarPlay service capability keys) */
-    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "GenesisDH._airplay._tcp.local");
+    /* 3. TXT inst_name (RFC 6763 CarPlay service capability keys: MFi-SAP CarPlay bit32+bit37!) */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, inst_name);
     wr_be16(dns + o, 16); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
     char devid[32];
     snprintf(devid, sizeof devid, "deviceid=%02X:%02X:%02X:%02X:%02X:%02X",
              n->local_mac[0], n->local_mac[1], n->local_mac[2], n->local_mac[3], n->local_mac[4], n->local_mac[5]);
-    const char *txts[4] = { devid, "features=0x4A7FFFF7,0xE", "model=DH92,1", "srcvers=366.0" };
+    const char *txts[6] = {
+        devid,
+        "features=0x44004280,0x23",
+        "flags=0x4",
+        "model=DH92,1",
+        "srcvers=366.0",
+        "vv=2"
+    };
     size_t to = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         size_t l = strlen(txts[i]);
         rdbuf[to++] = (uint8_t)l;
         memcpy(rdbuf + to, txts[i], l);
@@ -225,21 +276,56 @@ int wc_ncm_send_mdns_announce(wc_ncm_t *n, uint16_t airplay_port)
     return send_ip6_pkt(n, mdns_mac, mdns_ip6, IP6_NH_UDP, udp, ulen);
 }
 
+static int send_mdns_query(wc_ncm_t *n, const char *qname, uint16_t qtype)
+{
+    static const uint8_t mdns_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0xFB };
+    static const uint8_t mdns_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0xFB };
+    uint8_t udp[256];
+    uint8_t *dns = udp + 8;
+    memset(dns, 0, 12);
+    wr_be16(dns + 4, 1); /* QDCOUNT=1 */
+    size_t o = 12;
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, qname);
+    wr_be16(dns + o, qtype);
+    wr_be16(dns + o + 2, 1); /* IN */
+    o += 4;
+    size_t ulen = 8 + o;
+    wr_be16(udp + 0, 5353); wr_be16(udp + 2, 5353);
+    wr_be16(udp + 4, (uint16_t)ulen); wr_be16(udp + 6, 0);
+    uint16_t ck = ip6_checksum(n->local_ip6, mdns_ip6, IP6_NH_UDP, udp, ulen);
+    wr_be16(udp + 6, ck ? ck : 0xFFFF);
+    return send_ip6_pkt(n, mdns_mac, mdns_ip6, IP6_NH_UDP, udp, ulen);
+}
+
+int wc_ncm_send_mdns_announce(wc_ncm_t *n, uint16_t airplay_port)
+{
+    /* Advertise _airplay._tcp.local (receiver) + query phone's _carplay-ctrl._tcp.local! */
+    int r1 = send_mdns_svc(n, "_airplay._tcp.local", "GenesisDH._airplay._tcp.local", airplay_port);
+    int r2 = send_mdns_query(n, "_carplay-ctrl._tcp.local", 12); /* PTR */
+    return (r1 == 0 && r2 == 0) ? 0 : -1;
+}
+
 static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_ip6[16],
                           const uint8_t *icmp, size_t ilen)
 {
     if (ilen < 8) return;
     uint8_t type = icmp[0];
     if (type == 133 && ilen >= 8) { /* Router Solicitation -> minimal Router Advertisement (134) */
+        static const uint8_t unspec[16] = { 0 };
+        static const uint8_t all_nodes_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x01 };
+        static const uint8_t all_nodes_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
+        int is_unspec = (memcmp(src_ip6, unspec, 16) == 0);
+        const uint8_t *dst_ip6 = is_unspec ? all_nodes_ip6 : src_ip6;
+        const uint8_t *dst_mac = is_unspec ? all_nodes_mac : src_mac;
         uint8_t ra[24];
         memset(ra, 0, sizeof ra);
         ra[0] = 134; ra[1] = 0;
         ra[4] = 64;  /* Cur Hop Limit */
         ra[16] = 1; ra[17] = 1; /* Source Link-Layer Address option */
         memcpy(ra + 18, n->local_mac, 6);
-        uint16_t ck = ip6_checksum(n->local_ip6, src_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
+        uint16_t ck = ip6_checksum(n->local_ip6, dst_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
         wr_be16(ra + 2, ck);
-        send_ip6_pkt(n, src_mac, src_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
+        send_ip6_pkt(n, dst_mac, dst_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
     } else if (type == 135 && ilen >= 24) { /* Neighbor Solicitation -> Neighbor Advertisement (136) */
         static const uint8_t unspec[16] = { 0 };
         static const uint8_t all_nodes_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x01 };
@@ -313,15 +399,33 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
     wc_tcp_conn_t *c = &n->conns[cid];
     if (flags & TCP_RST) {
         c->used = 0;
-        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, dport, 0);
+        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->outbound ? c->peer_port : dport, 0);
+        return;
+    }
+    if (c->outbound && !c->established && (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) {
+        c->rx_ack = seq + 1;
+        c->established = 1;
+        send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+        wc_log("NCM TCP outbound established: cid=%d peer_port=%u", cid, c->peer_port);
+        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->peer_port, 1);
         return;
     }
     if (dlen > 0) {
         if (seq == c->rx_ack) {
             c->rx_ack += (uint32_t)dlen;
             send_tcp_seg(n, c, TCP_ACK, NULL, 0);
-            if (n->tcp_rx) n->tcp_rx(n->tcp_ctx, cid, dport, data, dlen);
+            if (n->tcp_rx) n->tcp_rx(n->tcp_ctx, cid, c->outbound ? c->peer_port : dport, data, dlen);
+        } else if ((int32_t)(c->rx_ack - seq) > 0 && (uint32_t)(c->rx_ack - seq) < (uint32_t)dlen) {
+            /* Trim overlapping TCP retransmission prefix cleanly */
+            uint32_t skip = c->rx_ack - seq;
+            size_t rem = dlen - skip;
+            c->rx_ack += (uint32_t)rem;
+            send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+            if (n->tcp_rx) n->tcp_rx(n->tcp_ctx, cid, c->outbound ? c->peer_port : dport, data + skip, rem);
         } else {
+            if (++n->ooo_tcp_cnt <= 5) {
+                wc_log("NCM TCP OOO dport=%u got_seq=%u want_ack=%u dlen=%u", dport, seq, c->rx_ack, (unsigned)dlen);
+            }
             send_tcp_seg(n, c, TCP_ACK, NULL, 0);
         }
     }
@@ -329,14 +433,22 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
         c->rx_ack++;
         send_tcp_seg(n, c, TCP_FIN | TCP_ACK, NULL, 0);
         c->used = 0;
-        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, dport, 0);
+        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->outbound ? c->peer_port : dport, 0);
     }
 }
 
 static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
 {
+    if (len < 14) return;
+    uint16_t et = rd_be16(eth + 12);
+    if (et != ETH_P_IPV6) {
+        if (!n->non_ip6_logged) {
+            wc_log("NCM RX non-IPv6 ethertype=0x%04x len=%u", et, (unsigned)len);
+            n->non_ip6_logged = 1;
+        }
+        return;
+    }
     if (len < 14 + 40) return;
-    if (rd_be16(eth + 12) != ETH_P_IPV6) return;
     const uint8_t *src_mac = eth + 6;
     const uint8_t *ip = eth + 14;
     if ((ip[0] >> 4) != 6) return;
@@ -362,9 +474,54 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
         uint16_t dp = rd_be16(payload + 2);
         uint16_t ul = rd_be16(payload + 4);
         if (ul >= 8 && ul <= plen) {
-            if (dp == 5353 && ul >= 20 && (payload[10] & 0x80) == 0) {
-                /* Incoming mDNS query -> immediately announce _airplay._tcp.local:7000 */
-                wc_ncm_send_mdns_announce(n, 7000);
+            if (dp == 5353 && ul >= 20) {
+                const uint8_t *dns = payload + 8;
+                size_t dlen = ul - 8;
+                int is_resp = (dns[2] & 0x80) != 0;
+                if (!is_resp) {
+                    /* Incoming mDNS query -> immediately announce _airplay._tcp.local:7000 */
+                    if (++n->mdns_rx_logs <= 6) wc_log("NCM mDNS query RX (%uB)", (unsigned)dlen);
+                    wc_ncm_send_mdns_announce(n, 7000);
+                } else {
+                    /* Parse mDNS response for peer's _carplay-ctrl._tcp SRV port! */
+                    uint16_t qd = rd_be16(dns + 4), an = rd_be16(dns + 6), ns = rd_be16(dns + 8), ar = rd_be16(dns + 10);
+                    if (++n->mdns_rx_logs <= 6) {
+                        wc_log("NCM mDNS response RX (%uB qd=%u an=%u ns=%u ar=%u)", (unsigned)dlen, qd, an, ns, ar);
+                    }
+                    int has_cp_ctrl = (memmem(dns, dlen, "_carplay-ctrl", 13) != NULL);
+                    size_t o = 12;
+                    for (uint16_t i = 0; i < qd && o < dlen; i++) {
+                        int comp = 0;
+                        while (o < dlen && dns[o] != 0) {
+                            if ((dns[o] & 0xC0) == 0xC0) { o += 2; comp = 1; break; }
+                            o += 1 + dns[o];
+                        }
+                        if (!comp && o < dlen && dns[o] == 0) o++;
+                        o += 4;
+                    }
+                    uint16_t total_rr = (uint16_t)(an + ns + ar);
+                    for (uint16_t i = 0; i < total_rr && o < dlen; i++) {
+                        int comp = 0;
+                        while (o < dlen && dns[o] != 0) {
+                            if ((dns[o] & 0xC0) == 0xC0) { o += 2; comp = 1; break; }
+                            o += 1 + dns[o];
+                        }
+                        if (!comp && o < dlen && dns[o] == 0) o++;
+                        if (o + 10 > dlen) break;
+                        uint16_t rtype = rd_be16(dns + o);
+                        uint16_t rdlen = rd_be16(dns + o + 8);
+                        o += 10;
+                        if (o + rdlen > dlen) break;
+                        if (rtype == 33 && rdlen >= 6 && has_cp_ctrl) { /* SRV */
+                            uint16_t srv_port = rd_be16(dns + o + 4);
+                            wc_log("NCM mDNS discovered phone _carplay-ctrl._tcp port=%u", srv_port);
+                            if (srv_port > 0 && n->ctrl_srv_cb) {
+                                n->ctrl_srv_cb(n->ctrl_srv_ctx, srv_port);
+                            }
+                        }
+                        o += rdlen;
+                    }
+                }
             }
             if (n->udp_rx) {
                 n->udp_rx(n->udp_ctx, sp, dp, payload + 8, ul - 8);
@@ -382,6 +539,10 @@ int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len)
     uint16_t ndp_off = rd_le16(ntb + 10);
     if (block_len > len || ndp_off < 12) return -1;
 
+    n->rx_ntb_cnt++;
+    if (n->rx_ntb_cnt == 1) {
+        wc_log("NCM RX first NTB16 len=%u block_len=%u", (unsigned)len, (unsigned)block_len);
+    }
     int frames = 0;
     for (int hops = 0; ndp_off != 0 && hops < 16; hops++) {
         if ((size_t)ndp_off + 12 > block_len) break;
@@ -444,8 +605,8 @@ int wc_ncm_selftest(void)
     wc_ncm_t n;
     wc_ncm_init(&n, hu_mac, 16384, mock_ncm_tx, &mk, mock_tcp_rx, &mk, NULL, NULL);
 
-    /* 1. mDNS announce packs valid NTB16 <= 16384B */
-    if (wc_ncm_send_mdns_announce(&n, 7000) != 0 || mk.tx_count != 1 || rd_le32(mk.last_ntb) != NTH16_SIG)
+    /* 1. mDNS announce packs valid NTB16 <= 16384B for both _airplay._tcp & _carplay-ctrl._tcp */
+    if (wc_ncm_send_mdns_announce(&n, 7000) != 0 || mk.tx_count != 2 || rd_le32(mk.last_ntb) != NTH16_SIG)
         return -1;
 
     /* 2. Build a phone -> HU TCP SYN wrapped in NTB16 and feed wc_ncm_on_ntb */

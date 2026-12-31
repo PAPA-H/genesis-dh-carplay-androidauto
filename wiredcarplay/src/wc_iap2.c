@@ -172,7 +172,7 @@ static int send_ident_info(wc_iap2_t *st, int level)
     const char *model = "DIS 2.0";
     const char *mfr   = "Hyundai";
     const char *ser   = "DH2015CARPLAY01";
-    const char *fw    = "1.3.1";
+    const char *fw    = "1.4.0";
     const char *hw    = "DH92";
     const char *lang  = "ko";
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0000, name,  strlen(name) + 1);
@@ -183,15 +183,15 @@ static int send_ident_info(wc_iap2_t *st, int level)
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0005, hw,    strlen(hw) + 1);
 
     if (level == 0) {
-        /* Full: RouteGuidance (0x5200, 0x5203) + NowPlaying (0x5000, 0x5002) */
-        uint8_t sent_ids[8] = { 0x52, 0x00, 0x52, 0x03, 0x50, 0x00, 0x50, 0x02 };
-        uint8_t recv_ids[6] = { 0x52, 0x01, 0x52, 0x02, 0x50, 0x01 };
+        /* Full: RouteGuidance (0x5200,0x5203) + NowPlaying (0x5000,0x5002) + CarPlayStart (0x4301/0x4300) */
+        uint8_t sent_ids[10] = { 0x52, 0x00, 0x52, 0x03, 0x50, 0x00, 0x50, 0x02, 0x43, 0x01 };
+        uint8_t recv_ids[8]  = { 0x52, 0x01, 0x52, 0x02, 0x50, 0x01, 0x43, 0x00 };
         o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0006, sent_ids, sizeof sent_ids);
         o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0007, recv_ids, sizeof recv_ids);
     } else if (level == 1) {
-        /* HUD + CarPlay only (no NowPlaying) */
-        uint8_t sent_ids[4] = { 0x52, 0x00, 0x52, 0x03 };
-        uint8_t recv_ids[4] = { 0x52, 0x01, 0x52, 0x02 };
+        /* Proven Trip-2 fallback: RouteGuidance + NowPlaying (without 0x4300/0x4301) */
+        uint8_t sent_ids[8] = { 0x52, 0x00, 0x52, 0x03, 0x50, 0x00, 0x50, 0x02 };
+        uint8_t recv_ids[6] = { 0x52, 0x01, 0x52, 0x02, 0x50, 0x01 };
         o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0006, sent_ids, sizeof sent_ids);
         o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0007, recv_ids, sizeof recv_ids);
     } else {
@@ -566,6 +566,12 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
         return -1;
     }
 
+    /* --- 2b. CarPlay Availability (0x4300 -> respond 0x4301 StartCarPlay) --- */
+    if (mid == 0x4300) {
+        wc_log("iAP2 CarPlayAvailability (0x4300) received -> sending 0x4301");
+        return send_ctrl_msg(st, 0x4301, NULL, 0);
+    }
+
     /* --- 3. RouteGuidance HUD/TBT (0x5201 & 0x5202 -> aa-hud.py contract) --- */
     if (mid == 0x5202) {
         int idx = -1, mtype = -1;
@@ -590,7 +596,8 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
             st->mans[idx].cp_type = mtype;
             snprintf(st->mans[idx].road_hex, sizeof st->mans[idx].road_hex, "%s", road);
             snprintf(st->mans[idx].cue_hex, sizeof st->mans[idx].cue_hex, "%s", cue);
-            if (idx == st->cur_man_idx && st->rg_state == 1) {
+            /* Fix ordering: emit even if 0x5201 arrived before 0x5202 (rg_state still 0/3)! */
+            if (idx == st->cur_man_idx) {
                 emit_tbt_if_ready(st, NULL);
             }
         }
@@ -616,7 +623,7 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
             else if (pid == 0x0006 && pvlen == 4) st->dest_sec = (long)rd_be32(pv);
             else if (pid == 0x0006 && pvlen == 8) st->dest_sec = (long)rd_be32(pv + 4);
             else if (pid == 0x0007 && pvlen == 4) st->dest_m = (long)rd_be32(pv);
-            else if ((pid == 0x000A || pid == 0x000B) && pvlen == 4) next_m = (long)rd_be32(pv);
+            else if (pid == 0x000A && pvlen == 4) next_m = (long)rd_be32(pv);
             else if ((pid == 0x000D || pid == 0x000F) && pvlen >= 2) cur_idx = (int)rd_be16(pv);
             o += plen;
         }
@@ -755,7 +762,7 @@ int wc_iap2_selftest_hud(wc_hud_emit_fn emit, void *ctx)
     o += put_tlv(pkt + o, sizeof(pkt) - o, 0x0005, eta1, strlen(eta1) + 1);
     o += put_tlv(pkt + o, sizeof(pkt) - o, 0x0006, tdest, 4);
     o += put_tlv(pkt + o, sizeof(pkt) - o, 0x0007, ddest, 4);
-    o += put_tlv(pkt + o, sizeof(pkt) - o, 0x000B, dnext, 4);
+    o += put_tlv(pkt + o, sizeof(pkt) - o, 0x000A, dnext, 4);
     o += put_tlv(pkt + o, sizeof(pkt) - o, 0x000F, idx0, 2);
     pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5201);
     wc_iap2_on_ctrl_msg(&st, pkt, o);
