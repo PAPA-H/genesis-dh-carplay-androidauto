@@ -87,6 +87,7 @@ static int i2c_write_reg(int fd, uint8_t reg, const uint8_t *data, size_t n)
     buf[0] = reg;
     if (n) memcpy(buf + 1, data, n);
     for (int tries = 0; tries < 6; tries++) {
+        errno = 0;
         if (write(fd, buf, 1 + n) == (ssize_t)(1 + n))
             return 0;
         usleep(5000);
@@ -179,18 +180,24 @@ static int probe_one_bus(wc_mfi_t *m, const char *bus_name, char *detail, size_t
 
 void wc_mfi_probe_i2c(wc_mfi_t *m)
 {
-    /* Try cached pre-plug discovery first (avoids rescanning all buses during live iPhone plug-in!) */
+    static const char *ordered[4] = { "i2c-1", "i2c-0", "i2c-8", "i2c-9" };
     char detail[512] = "";
     FILE *cf = fopen("/rw_data/dhwc/mfi-i2c.cache", "r");
     if (cf) {
         char cbus[32] = "";
         unsigned caddr = 0;
-        if (fscanf(cf, "%31s 0x%x", cbus, &caddr) == 2 && strncmp(cbus, "i2c-", 4) == 0 && (caddr == 0x10 || caddr == 0x11)) {
-            probe_one_bus(m, cbus, detail, sizeof detail);
-            if (m->i2c_found) {
-                wc_log("MFi I2C probe: verified cached bus %s@0x%02x without full scan", m->i2c_dev, m->i2c_addr);
-                fclose(cf);
-                return;
+        if (fscanf(cf, "%31s 0x%x", cbus, &caddr) == 2 && (caddr == 0x10 || caddr == 0x11)) {
+            int allowed = 0;
+            for (int i = 0; i < 4; i++) {
+                if (strcmp(cbus, ordered[i]) == 0) { allowed = 1; break; }
+            }
+            if (allowed) {
+                probe_one_bus(m, cbus, detail, sizeof detail);
+                if (m->i2c_found) {
+                    wc_log("MFi I2C probe: verified cached bus %s@0x%02x without full scan", m->i2c_dev, m->i2c_addr);
+                    fclose(cf);
+                    return;
+                }
             }
         }
         fclose(cf);
@@ -198,7 +205,6 @@ void wc_mfi_probe_i2c(wc_mfi_t *m)
 
     /* Deterministic safe bus order strictly limited to known 2015 DH adapters:
      * i2c-1 (UcsDaemon bus) -> i2c-0 -> i2c-8 -> i2c-9 (AppCamera bus LAST!) */
-    static const char *ordered[4] = { "i2c-1", "i2c-0", "i2c-8", "i2c-9" };
     int buses = 0;
     for (int i = 0; i < 4 && !m->i2c_found; i++) {
         buses += probe_one_bus(m, ordered[i], detail, sizeof detail);

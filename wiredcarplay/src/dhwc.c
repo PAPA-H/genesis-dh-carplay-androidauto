@@ -368,20 +368,22 @@ static void *xwin_thread(void *arg)
             xfree(kids);
         }
         int want = (!cam_up) && host_up;
-        if (!want && g_video_shown) {
+        pthread_mutex_lock(&g_vid.lock);
+        int cur_shown = g_video_shown;
+        if (!want && cur_shown) {
             /* Set g_video_shown=0 under g_vid.lock BEFORE reaping so live_video_cb cannot respawn! */
-            pthread_mutex_lock(&g_vid.lock);
             g_video_shown = 0;
             g_wait_idr = 1;
             pthread_mutex_unlock(&g_vid.lock);
             pipe_close(&g_vid);
             wc_log("xwin: video hidden (%s) -> decoder stopped immediately", cam_up ? "AppCamera" : "host unmapped");
-        } else if (want && !g_video_shown) {
-            pthread_mutex_lock(&g_vid.lock);
+        } else if (want && !cur_shown) {
             g_wait_idr = 1;
             g_video_shown = 1;
             pthread_mutex_unlock(&g_vid.lock);
             wc_log("xwin: DHSwitchHostWC active -> video enabled (waiting for IDR)");
+        } else {
+            pthread_mutex_unlock(&g_vid.lock);
         }
         usleep(40000);
     }
@@ -691,8 +693,29 @@ static int apple_usb_present(void)
     return found;
 }
 
+static void restore_stock_udev_if_auth_only(void)
+{
+    if (!auth_only_opt) return;
+    if (unlink("/dev/.udev/rules.d/10-dh-wc-noipod.rules") == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            char *av[4] = { "/sbin/udevadm", "control", "--reload-rules", NULL };
+            execve(av[0], av, environ);
+            av[0] = "/usr/bin/udevadm";
+            execve(av[0], av, environ);
+            _exit(127);
+        } else if (pid > 0) {
+            int st = 0;
+            waitpid(pid, &st, 0);
+        }
+    }
+}
+
 static void handback_apple_usb(libusb_device_handle *h, const char *serial, int orig_cfg, const int *detached_ifs, int n_detached)
 {
+    restore_stock_udev_if_auth_only();
     int owned = 0;
     if (!h) {
         h = open_apple_usb(serial, NULL, 0, NULL);
@@ -764,7 +787,9 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
         }
     } else if (dport == s->ap.video_port) {
         s->ap.vid_rx_buf.n = 0;
+        pthread_mutex_lock(&g_vid.lock);
         g_wait_idr = 1;
+        pthread_mutex_unlock(&g_vid.lock);
     }
 }
 
@@ -974,6 +999,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         /* Even if rs < 0 (phone started re-enumerating before status stage!), poll and ALWAYS hand back */
         if (rs >= 1 && st != 0) {
             wc_log("CarPlay switch wIndex=4 explicitly rejected (st=0x%02x); stopping safely", st);
+            restore_stock_udev_if_auth_only();
             wc_set_status("PROBE_DONE wIndex=4 rejected st=0x%02x", st);
             return 1;
         }
@@ -996,6 +1022,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
 
     if (!h || !already_cp) {
         wc_log("No non-Valeria CarPlay config (usbmux + CDC-NCM) found after wIndex=4 (running=%d)", g_running);
+        restore_stock_udev_if_auth_only();
         if (switched_w4 || h) handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
         if (h) U.close(h);
         wc_set_status("PROBE_DONE no CarPlay config matched");
@@ -1062,7 +1089,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
 
     if (probe_once || diag_probe || auth_only_opt) {
         /* Safe auth/protocol probe: run lockdownd + com.apple.carkit.service + iAP2 Auth & Ident (NO unencrypted AirPlay audio!), then hand back wIndex=0! */
-        int lrc = -1, link_up = 0, auth_ok = 0, ident_ok = 0, ident_lvl = 0;
+        int lrc = -1, link_up = 0, auth_ok = 0, ident_ok = 0, ident_lvl = 0, stream_err = 0, post_done = 0;
         if (claimed_mux && cfg.mux_in && cfg.mux_out) {
             live_sess_t psess;
             memset(&psess, 0, sizeof psess);
@@ -1097,14 +1124,15 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                             syn_retried = 1;
                         }
                         int r = wc_mux_stream_read(&psess.mux, tmp, sizeof tmp, 250);
-                        if (r < 0) { wc_log("auth-probe iAP2 stream closed (r=%d)", r); break; }
+                        if (r < 0) { wc_log("auth-probe iAP2 stream closed (r=%d)", r); stream_err = 1; break; }
                         if (r > 0 && wc_iap2_feed_stream(&psess.iap2, &rxbuf, tmp, (size_t)r) != 0) {
                             wc_log("auth-probe iAP2 finished/stopped (auth_ok=%d ident_ok=%d)", psess.iap2.auth_ok, psess.iap2.ident_ok);
+                            stream_err = 1;
                             break;
                         }
                         if (psess.iap2.auth_ok && psess.iap2.ident_ok) {
                             if (post_ident_end == 0) post_ident_end = wc_mono_ms() + 2000;
-                            if (wc_mono_ms() >= post_ident_end) break;
+                            if (wc_mono_ms() >= post_ident_end) { post_done = 1; break; }
                         }
                     }
                     wc_buf_free(&rxbuf);
@@ -1112,22 +1140,18 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     auth_ok = psess.iap2.auth_ok;
                     ident_ok = psess.iap2.ident_ok;
                     ident_lvl = psess.iap2.ident_level;
-                    wc_log("auth-probe SUMMARY: link_up=%d auth_ok=%d ident_ok=%d level=%d",
-                           link_up, auth_ok, ident_ok, ident_lvl);
+                    wc_log("auth-probe SUMMARY: link_up=%d auth_ok=%d ident_ok=%d level=%d post_done=%d stream_err=%d",
+                           link_up, auth_ok, ident_ok, ident_lvl, post_done, stream_err);
                 }
             }
             wc_mux_close(&psess.mux);
         }
         live_hud_emit(NULL, "reset\n");
-        if (auth_ok && ident_ok) {
+        if (auth_ok && ident_ok && post_done && !stream_err) {
             wc_set_status("PROBE_OK cfg=%d ntb=%u mfi=%d level=%d", cfg.cfg_val, ntb_out_max, wc_mfi_is_ready(mfi), ident_lvl);
         } else {
-            wc_set_status("PROBE_FAIL mux=%d lrc=%d link=%d auth=%d ident=%d mfi=%d",
-                          claimed_mux, lrc, link_up, auth_ok, ident_ok, wc_mfi_is_ready(mfi));
-        }
-        if (auth_only_opt) {
-            /* Remove udev iPod suppression BEFORE handing back wIndex=0 so stock iPod recovers cleanly! */
-            unlink("/dev/.udev/rules.d/10-dh-wc-noipod.rules");
+            wc_set_status("PROBE_FAIL mux=%d lrc=%d link=%d auth=%d ident=%d post=%d err=%d mfi=%d",
+                          claimed_mux, lrc, link_up, auth_ok, ident_ok, post_done, stream_err, wc_mfi_is_ready(mfi));
         }
     } else if (wc_mfi_is_ready(mfi) && claimed_ctrl && claimed_data && alt_ok) {
         /* Live Userspace CDC-NCM + IPv6 + mDNS + AirPlay + usbmux/iAP2 HUD Session */
