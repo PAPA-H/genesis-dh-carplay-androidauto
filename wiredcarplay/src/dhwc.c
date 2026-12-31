@@ -1,26 +1,23 @@
 /*
- * dhwc - Wired Native Apple CarPlay Engine & Diagnostic Bring-Up Daemon for 2015 Genesis DH
+ * dhwc - Full End-to-End Wired Native Apple CarPlay Engine for 2015 Genesis DH
  *        (Intel Atom E6xx i686, MeeGo 1.2, Linux 2.6.37, glibc 2.15, <= 16384B single-URB usbfs).
  *
- * Jointly designed via Gemini + Claude Opus + Codex (gpt-6-astra xhigh):
- * - Runs ONLY under dh-arbiter.py (single active session, zero collision with AA or CCPA dongle).
- * - Pure C99, glibc <= 2.13, dlopen("libusb-1.0.so.0"), mbedTLS 2.28.8 static.
- * - Phase 1 verified capabilities:
- *   1. Passive host kernel/hardware inventory (cdc_ncm, ipheth, usbnet, tun, IPv6, /dev/i2c-*).
- *   2. Safe read-only Apple MFi I2C probe at documented addresses 0x10 / 0x11 ONLY (zero bus sweep).
- *   3. Software MFi credential loader (/rw_data/dhwc/mfi/accessory.p7b + accessory.pk8, 0700/0600,
- *      validated via mbedTLS, NEVER included in repo or log exports).
- *   4. USB Host CarPlay bring-up: saves original config, queries 0xC0/0x45, sends documented
- *      0xC0/0x52 wValue=0 wIndex=4 wLength=1 (NEVER 0x51 OTG role switch, NEVER wIndex=2 Valeria),
- *      re-scans ALL configs dynamically for (ff/fe/02 usbmux + 02/0d/00 CDC-NCM Ctrl + 0a/00/01
- *      CDC-NCM Data) while explicitly REJECTING any config containing ff/2a/ff (Valeria!),
- *      selects NCM data altsetting, reads GET_NTB_PARAMETERS, and cleanly hands back (wIndex=0)
- *      or restores original config on exit.
- *   5. Complete iAP2 link-layer (0xFF 0x5A) + Control Session 0x5200..0x5202 RouteGuidance
- *      translator -> aa-hud.py line contract (reset / status 1|3|0 / mturn / mdist), reusing
- *      cp_to_aa_man[54] with built-in --test-iap2-hud offline replay verification!
+ * Modular C99 architecture (audited by Claude Opus + Codex gpt-6-astra xhigh):
+ *  - wc_mfi.c     : Unified MFi signer (opt-in I2C CP2.0C/3.0 + SW accessory.p7b/accessory.pk8)
+ *  - wc_iap2.c    : iAP2 Link (0xFF 0x5A) + Auth + CarPlay Ident + live 0x5200..0x5202 -> aa-hud.py
+ *  - wc_ncm.c     : Zero-kernel-dep userspace CDC-NCM (NTB16 <= 16KB) + IPv6/NDP/mDNS/TCP/UDP
+ *  - wc_airplay.c : CarPlay AirPlay RTSP :7000 + ChaCha20-Poly1305 + segmented AVCC->Annex-B+AUD
+ *  - wc_usbmux.c  : usbmux v2 + lockdownd(62078) Pair/StartSession/TLS + StartService(carkit)
+ *  - dhwc.c       : USB Host 0xC0/0x52 wIndex=4 + X11 AppCamera/DHSwitchHostWC guard + nonblocking sinks + handback
  */
 #define _GNU_SOURCE
+#include "wc_common.h"
+#include "wc_mfi.h"
+#include "wc_iap2.h"
+#include "wc_ncm.h"
+#include "wc_airplay.h"
+#include "wc_usbmux.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -34,59 +31,68 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
 
-#include "mbedtls/pk.h"
-#include "mbedtls/md.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
-#include "mbedtls/error.h"
+extern char **environ;
 
-#define APPLE_VID       0x05ac
-#define APPLE_PID_MIN   0x1290
-#define APPLE_PID_MAX   0x12af
-#define MAX_USB_BULK    16384
-#define I2C_SLAVE_IOCTL 0x0703
+volatile int g_running = 1;
+static volatile int g_video_shown = 1;
+static volatile int g_wait_idr = 1;
+static volatile int g_night_mode = 0;
 
-static volatile int running = 1;
 static const char *status_path = "/tmp/dhwc-status.txt";
 static const char *mfi_dir = "/rw_data/dhwc/mfi";
+static const char *lockdown_dir = "/rw_data/dhwc/lockdown";
+static const char *video_cmd = NULL;
+static const char *audio_cmd = NULL;
 static const char *hud_cmd = NULL;
-static int hud_fd = -1;
-static pid_t hud_pid = -1;
+static const char *ctrl_fifo = NULL;
+static int disp_w = 1280, disp_h = 720, disp_fps = 20, disp_dpi = 180;
 static int probe_once = 0;
 static int probe_i2c_opt = 0;
+static int no_xwin = 0;
 
-static void on_sig(int s) { (void)s; running = 0; }
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void lg(const char *fmt, ...)
+static void on_sig(int s) { (void)s; g_running = 0; }
+
+/* ---------- Shared wc_common.h utilities ---------- */
+void wc_log(const char *fmt, ...)
 {
     struct timeval tv; gettimeofday(&tv, NULL);
-    fprintf(stderr, "[dhwc %ld.%03ld] ", (long)tv.tv_sec % 10000, (long)(tv.tv_usec / 1000));
-    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
-    fputc('\n', stderr);
+    char line[1024];
+    int n = snprintf(line, sizeof line, "[dhwc %ld.%03ld] ", (long)tv.tv_sec % 10000, (long)(tv.tv_usec / 1000));
+    if (n < 0) n = 0;
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_log_lock);
+    fprintf(stderr, "%s\n", line);
     fflush(stderr);
+    pthread_mutex_unlock(&g_log_lock);
 }
 
-static void set_status(const char *fmt, ...)
+void wc_set_status(const char *fmt, ...)
 {
     if (!status_path || !status_path[0]) return;
-    char msg[256], tmp[280];
+    char msg[256], tmp[320];
     va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
-    snprintf(tmp, sizeof tmp, "%s.tmp", status_path);
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", status_path, (long)getpid());
+    pthread_mutex_lock(&g_log_lock);
     FILE *f = fopen(tmp, "w");
     if (f) {
         fprintf(f, "%s\n", msg);
         fclose(f);
         rename(tmp, status_path);
     }
+    pthread_mutex_unlock(&g_log_lock);
 }
 
-static void mask_serial(const char *s, char *out, size_t sz)
+void wc_mask_serial(const char *s, char *out, size_t sz)
 {
     size_t n = s ? strlen(s) : 0;
     if (n == 0) { snprintf(out, sz, "none"); return; }
@@ -94,116 +100,258 @@ static void mask_serial(const char *s, char *out, size_t sz)
     snprintf(out, sz, "%.4s...%s", s, s + n - 4);
 }
 
-static uint16_t rd_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
-static uint32_t rd_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+uint64_t wc_mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+    struct timeval tv; gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
 }
-static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
-static uint32_t rd_le32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 
-/* ---------- MFi Signer Interface (I2C Coprocessor + Software Credential Pair) ---------- */
+int wc_buf_put(wc_buf_t *b, const void *d, size_t n)
+{
+    if (!n) return 0;
+    if (n > (size_t)(16 * 1024 * 1024) || b->n + n < b->n || b->n + n > (size_t)(16 * 1024 * 1024))
+        return -1;
+    if (b->n + n > b->cap) {
+        size_t c = b->cap ? b->cap : 512;
+        while (c < b->n + n) c *= 2;
+        uint8_t *np = realloc(b->p, c);
+        if (!np) return -1;
+        b->p = np; b->cap = c;
+    }
+    memcpy(b->p + b->n, d, n);
+    b->n += n;
+    return 0;
+}
+
+void wc_buf_drop(wc_buf_t *b, size_t n)
+{
+    if (n >= b->n) b->n = 0;
+    else { memmove(b->p, b->p + n, b->n - n); b->n -= n; }
+}
+
+void wc_buf_free(wc_buf_t *b)
+{
+    free(b->p);
+    b->p = NULL;
+    b->n = b->cap = 0;
+}
+
+/* ---------- Non-Blocking Process-Group Child Sink Helpers (Video / Audio / HUD) ---------- */
 typedef struct {
-    int i2c_found;
-    char i2c_dev[64];
-    int i2c_addr;
-    uint8_t dev_ver, fw_ver, proto_maj, proto_min;
-    uint32_t dev_id;
-    int sw_ready;
-    size_t cert_len;
-    mbedtls_pk_context pk;
-    int pk_inited;
-} mfi_ctx_t;
+    int fd;
+    pid_t pid;
+    uint64_t next_spawn_ms;
+    pthread_mutex_t lock;
+} wc_pipe_t;
 
-static void mfi_free(mfi_ctx_t *m)
+static wc_pipe_t g_vid = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_aud = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_hud = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
+
+static void reap_pgrp(pid_t p)
 {
-    if (m->pk_inited) {
-        mbedtls_pk_free(&m->pk);
-        m->pk_inited = 0;
+    if (p <= 0) return;
+    kill(-p, SIGTERM);
+    kill(p, SIGTERM);
+    for (int i = 0; i < 15; i++) {
+        if (waitpid(p, NULL, WNOHANG) == p) return;
+        usleep(20000);
     }
+    kill(-p, SIGKILL);
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
 }
 
-/* Opt-in targeted probe of documented Apple MFi coprocessor addresses 0x10 and 0x11 ONLY
- * (with 2x 5ms NACK wake retry for sleeping CP2.0C/3.0 chips). Disabled unless --probe-i2c. */
-static void probe_i2c_mfi(mfi_ctx_t *m)
+static void pipe_close(wc_pipe_t *wp)
 {
-    const int addrs[2] = { 0x10, 0x11 };
-    DIR *d = opendir("/dev");
-    if (!d) { lg("i2c probe: /dev unreadable"); return; }
-    struct dirent *de;
-    int buses = 0;
-    while ((de = readdir(d)) != NULL) {
-        if (strncmp(de->d_name, "i2c-", 4) != 0) continue;
-        buses++;
-        char path[64];
-        snprintf(path, sizeof path, "/dev/%s", de->d_name);
-        int fd = open(path, O_RDWR);
-        if (fd < 0) continue;
-        for (int i = 0; i < 2; i++) {
-            if (ioctl(fd, I2C_SLAVE_IOCTL, addrs[i]) < 0) continue;
-            uint8_t reg = 0x00;
-            uint8_t info[8];
-            int ok = 0;
-            for (int tries = 0; tries < 3; tries++) {
-                memset(info, 0, sizeof info);
-                if (write(fd, &reg, 1) == 1 && read(fd, info, 8) == 8) {
-                    ok = 1;
-                    break;
-                }
-                usleep(5000);
+    pthread_mutex_lock(&wp->lock);
+    if (wp->fd >= 0) { close(wp->fd); wp->fd = -1; }
+    pid_t p = wp->pid;
+    wp->pid = -1;
+    pthread_mutex_unlock(&wp->lock);
+    reap_pgrp(p);
+}
+
+static int pipe_ensure_locked(wc_pipe_t *wp, const char *cmd)
+{
+    if (!cmd || !cmd[0]) return -1;
+    if (wp->fd >= 0) return 0;
+    uint64_t now = wc_mono_ms();
+    if (wp->next_spawn_ms && now < wp->next_spawn_ms) return -1;
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    /* Prepare execve argv BEFORE fork (glibc <2.24 async-signal-safety; NEVER call execl after fork!) */
+    char *sh_argv[4];
+    sh_argv[0] = (char *)"sh";
+    sh_argv[1] = (char *)"-c";
+    sh_argv[2] = (char *)cmd;
+    sh_argv[3] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        wp->next_spawn_ms = now + 5000;
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        signal(SIGPIPE, SIG_DFL);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(pfd[0], 0);
+        for (int fd = 3; fd < 64; fd++) close(fd);
+        execve("/bin/sh", sh_argv, environ);
+        _exit(127);
+    }
+    close(pfd[0]);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFL, O_NONBLOCK);
+    wp->fd = pfd[1];
+    wp->pid = pid;
+    return 0;
+}
+
+/* Bounded non-blocking write: NEVER stalls USB/TCP/touch or leaves zombie children on EPIPE */
+static void pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, size_t len, unsigned max_wait_ms)
+{
+    if (!cmd || !cmd[0] || !len || !g_running) return;
+    pid_t dead_pid = -1;
+    pthread_mutex_lock(&wp->lock);
+    if (pipe_ensure_locked(wp, cmd) != 0) {
+        pthread_mutex_unlock(&wp->lock);
+        return;
+    }
+    size_t off = 0;
+    uint64_t end_ms = wc_mono_ms() + max_wait_ms;
+    while (off < len && g_running && wp->fd >= 0) {
+        ssize_t w = write(wp->fd, data + off, len - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t now = wc_mono_ms();
+            if (now >= end_ms) break; /* Drop remainder cleanly on sink backpressure */
+            struct pollfd pfd = { wp->fd, POLLOUT, 0 };
+            int rem = (int)(end_ms - now);
+            if (rem > 20) rem = 20;
+            if (poll(&pfd, 1, rem) <= 0) break;
+            if (pfd.revents & (POLLERR | POLLHUP)) {
+                close(wp->fd); wp->fd = -1;
+                dead_pid = wp->pid; wp->pid = -1;
+                wp->next_spawn_ms = wc_mono_ms() + 5000;
+                break;
             }
-            if (ok) {
-                if ((info[2] == 2 || info[2] == 3) && info[0] != 0x00 && info[0] != 0xFF) {
-                    m->i2c_found = 1;
-                    snprintf(m->i2c_dev, sizeof m->i2c_dev, "%s", path);
-                    m->i2c_addr = addrs[i];
-                    m->dev_ver = info[0];
-                    m->fw_ver = info[1];
-                    m->proto_maj = info[2];
-                    m->proto_min = info[3];
-                    m->dev_id = rd_be32(info + 4);
-                    lg("MFi I2C HIT: %s addr=0x%02x dev_ver=0x%02x fw=0x%02x proto=%u.%u dev_id=0x%08x",
-                       m->i2c_dev, m->i2c_addr, m->dev_ver, m->fw_ver, m->proto_maj, m->proto_min, m->dev_id);
-                    break;
-                }
-            }
+            continue;
         }
-        close(fd);
-        if (m->i2c_found) break;
+        /* Fatal write error (EPIPE, etc.) -> retire & reap child with 5s respawn cooldown */
+        close(wp->fd); wp->fd = -1;
+        dead_pid = wp->pid; wp->pid = -1;
+        wp->next_spawn_ms = wc_mono_ms() + 5000;
+        break;
     }
-    closedir(d);
-    if (!m->i2c_found)
-        lg("MFi I2C probe: scanned %d /dev/i2c-* bus(es) at 0x10/0x11 -> none detected", buses);
+    pthread_mutex_unlock(&wp->lock);
+    if (dead_pid > 0) reap_pgrp(dead_pid);
 }
 
-static void probe_sw_mfi(mfi_ctx_t *m)
+static void live_hud_emit(void *ctx, const char *line)
 {
-    char cert_p[256], key_p[256];
-    snprintf(cert_p, sizeof cert_p, "%s/accessory.p7b", mfi_dir);
-    snprintf(key_p, sizeof key_p, "%s/accessory.pk8", mfi_dir);
-    struct stat sc, sk;
-    if (stat(cert_p, &sc) != 0 || stat(key_p, &sk) != 0) {
-        lg("MFi SW credentials: not provisioned (expected %s + %s)", cert_p, key_p);
-        return;
+    (void)ctx;
+    if (hud_cmd && line) pipe_write_nb(&g_hud, hud_cmd, (const uint8_t *)line, strlen(line), 25);
+}
+
+static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_idr)
+{
+    (void)ctx;
+    if (!video_cmd || !g_video_shown) return;
+    if (g_wait_idr) {
+        if (!is_idr) return;
+        g_wait_idr = 0;
     }
-    if (sc.st_size <= 0 || sc.st_size > 65536 || sk.st_size <= 0 || sk.st_size > 16384) {
-        lg("MFi SW credentials: invalid file size (cert=%ld key=%ld)", (long)sc.st_size, (long)sk.st_size);
-        return;
+    pipe_write_nb(&g_vid, video_cmd, annexb, len, 15);
+}
+
+static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
+{
+    (void)ctx;
+    if (audio_cmd) pipe_write_nb(&g_aud, audio_cmd, pcm, len, 15);
+}
+
+/* ---------- X11 Visibility & AppCamera Safety Monitor (kills decoder immediately on reverse/HOME!) ---------- */
+static int x_ignore_err(void *d, void *e) { (void)d; (void)e; return 0; }
+
+static void *xwin_thread(void *arg)
+{
+    (void)arg;
+    if (no_xwin || !video_cmd) { g_video_shown = 1; return NULL; }
+    void *lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!lib) { wc_log("xwin: libX11 unavailable; keeping video_shown=1"); g_video_shown = 1; return NULL; }
+    typedef unsigned long XID;
+    /* Exact 23-field i386 XWindowAttributes ABI (92 bytes, including XID colormap!) */
+    typedef struct {
+        int x, y, width, height, bw, depth; void *vis; XID root;
+        int cls, bg, wg, bs; unsigned long bp, bpx;
+        int su; XID colormap; int mi, map_state;
+        long aem, yem, dnpm; int ovr; void *scr;
+    } XWA;
+    typedef struct { char *res_name, *res_class; } XCH;
+    void *(*xopen)(const char *) = dlsym(lib, "XOpenDisplay");
+    void *(*xseterr)(int (*)(void *, void *)) = dlsym(lib, "XSetErrorHandler");
+    XID (*xroot)(void *) = dlsym(lib, "XDefaultRootWindow");
+    int (*xtree)(void *, XID, XID *, XID *, XID **, unsigned *) = dlsym(lib, "XQueryTree");
+    int (*xattr)(void *, XID, XWA *) = dlsym(lib, "XGetWindowAttributes");
+    int (*xcls)(void *, XID, XCH *) = dlsym(lib, "XGetClassHint");
+    int (*xfree)(void *) = dlsym(lib, "XFree");
+    int (*xclose)(void *) = dlsym(lib, "XCloseDisplay");
+    if (!xopen || !xroot || !xtree || !xattr || !xcls || !xfree) {
+        g_video_shown = 1;
+        return NULL;
     }
-    mbedtls_pk_init(&m->pk);
-    m->pk_inited = 1;
-    int rc = mbedtls_pk_parse_keyfile(&m->pk, key_p, NULL);
-    if (rc != 0) {
-        lg("MFi SW credentials: private key parse failed (mbedtls rc=-0x%04x)", (unsigned)(-rc));
-        mfi_free(m);
-        return;
+    if (xseterr) xseterr(x_ignore_err);
+    void *dpy = xopen(NULL);
+    if (!dpy) {
+        wc_log("xwin: XOpenDisplay failed (headless/bench); keeping video_shown=1");
+        g_video_shown = 1;
+        return NULL;
     }
-    m->cert_len = (size_t)sc.st_size;
-    m->sw_ready = 1;
-    lg("MFi SW credentials: VALID key loaded (type=%s bits=%u cert=%u bytes)",
-       mbedtls_pk_get_name(&m->pk), (unsigned)mbedtls_pk_get_bitlen(&m->pk), (unsigned)m->cert_len);
+    /* On DH car X11, start hidden until DHSwitchHostWC is mapped & AppCamera is absent! */
+    g_video_shown = 0;
+    g_wait_idr = 1;
+    XID root = xroot(dpy);
+    wc_log("xwin: watching AppCamera + DHSwitchHostWC (40ms safety cadence)");
+    while (g_running) {
+        XID rr, rp, *kids = NULL; unsigned nk = 0;
+        int cam_up = 0, host_up = 0;
+        if (xtree(dpy, root, &rr, &rp, &kids, &nk) && kids) {
+            for (unsigned i = 0; i < nk; i++) {
+                XWA wa;
+                if (!xattr(dpy, kids[i], &wa) || wa.map_state != 2) continue;
+                XCH ch = { NULL, NULL };
+                if (xcls(dpy, kids[i], &ch)) {
+                    if ((ch.res_class && strcmp(ch.res_class, "AppCamera") == 0) ||
+                        (ch.res_name && strcmp(ch.res_name, "AppCamera") == 0)) cam_up = 1;
+                    if ((ch.res_class && strcmp(ch.res_class, "DHSwitchHostWC") == 0) ||
+                        (ch.res_name && strcmp(ch.res_name, "DHSwitchHostWC") == 0)) host_up = 1;
+                    if (ch.res_name) xfree(ch.res_name);
+                    if (ch.res_class) xfree(ch.res_class);
+                }
+            }
+            xfree(kids);
+        }
+        int want = (!cam_up) && host_up;
+        if (!want && g_video_shown) {
+            g_video_shown = 0;
+            g_wait_idr = 1;
+            pipe_close(&g_vid);
+            wc_log("xwin: video hidden (%s) -> decoder stopped immediately", cam_up ? "AppCamera" : "host unmapped");
+        } else if (want && !g_video_shown) {
+            g_wait_idr = 1;
+            g_video_shown = 1;
+            wc_log("xwin: DHSwitchHostWC active -> video enabled (waiting for IDR)");
+        }
+        usleep(40000);
+    }
+    if (xclose) xclose(dpy);
+    return NULL;
 }
 
 /* ---------- Passive Kernel & Network Capability Inventory ---------- */
@@ -214,7 +362,7 @@ static void probe_host_capabilities(void)
     if (f) {
         if (fgets(buf, sizeof buf, f)) {
             char *nl = strpbrk(buf, "\r\n"); if (nl) *nl = 0;
-            lg("kernel: %s", buf);
+            wc_log("kernel: %s", buf);
         }
         fclose(f);
     }
@@ -242,214 +390,27 @@ static void probe_host_capabilities(void)
         }
         closedir(nd);
     }
-    lg("host caps: tun=%d ipv6=%d config.gz=%d mods(cdc_ncm=%d ipheth=%d usbnet=%d) net=[%s]",
-       has_tun, has_ipv6, has_cfg, has_ncm, has_ipheth, has_usbnet, nets);
-}
-
-/* ---------- iAP2 Link-Layer (0xFF 0x5A) + RouteGuidance (0x5200..0x5202) -> aa-hud.py ---------- */
-/* Reuses exact cp_to_aa_man[54] mapping from dhcp.c:2504 (Korea right-hand traffic) */
-#define MAN_NONE 255
-static const uint8_t cp_to_aa_man[54] = {
-    MAN_NONE, 7, 8, 36, 11, 36, 45, 46, 24, 29,
-    39, 36, 39,  3,  4, 37, 37, 37, 11, 34,
-     7,  8, 23, 24, 41, 42, 11, 39,
-    34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
-     9, 10,  5,  6, MAN_NONE, 25, 26
-};
-
-#define IAP2_MAX_MANEUVERS 32
-typedef struct {
-    int valid;
-    int cp_type;           /* iAP2 ManeuverType (0..53) */
-    char road_hex[256];    /* UTF-8 hex or "-" */
-    char cue_hex[256];     /* UTF-8 hex or "-" */
-} iap2_man_entry_t;
-
-typedef struct {
-    int state;             /* -1=unknown, 0=off, 1=active, 3=rerouting */
-    int cur_man_idx;       /* current maneuver index from 0x5201 */
-    long dist_m;           /* remaining distance to maneuver (meters) */
-    long dest_m;           /* remaining distance to destination (meters, -1 unknown) */
-    long dest_sec;         /* remaining time to destination (seconds, -1 unknown) */
-    char dest_hex[256];    /* destination UTF-8 hex or "-" */
-    char eta_hex[256];     /* ETA string UTF-8 hex or "-" */
-    int emitted_turn;      /* 1 once mturn sent for active route */
-    iap2_man_entry_t mans[IAP2_MAX_MANEUVERS];
-} iap2_hud_t;
-
-static void hex_encode_utf8(const uint8_t *in, size_t n, char *out, size_t out_sz)
-{
-    static const char hx[] = "0123456789abcdef";
-    /* Trim trailing NULs from iAP2 UTF-8 TLV strings */
-    while (n > 0 && in[n - 1] == 0) n--;
-    if (n == 0 || out_sz < 4) { snprintf(out, out_sz, "-"); return; }
-    size_t max_in = (out_sz - 1) / 2;
-    if (n > max_in) n = max_in;
-    for (size_t i = 0; i < n; i++) {
-        out[i * 2]     = hx[(in[i] >> 4) & 0xF];
-        out[i * 2 + 1] = hx[in[i] & 0xF];
+    char i2cs[256] = "";
+    DIR *id = opendir("/sys/bus/i2c/devices");
+    if (id) {
+        struct dirent *de;
+        while ((de = readdir(id)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char np[128], nm[48] = "";
+            snprintf(np, sizeof np, "/sys/bus/i2c/devices/%s/name", de->d_name);
+            FILE *nf = fopen(np, "r");
+            if (nf) {
+                if (fgets(nm, sizeof nm, nf)) { char *nl = strpbrk(nm, "\r\n"); if (nl) *nl = 0; }
+                fclose(nf);
+            }
+            char item[80];
+            snprintf(item, sizeof item, "%s%s(%s)", i2cs[0] ? "," : "", de->d_name, nm[0] ? nm : "?");
+            strncat(i2cs, item, sizeof(i2cs) - strlen(i2cs) - 1);
+        }
+        closedir(id);
     }
-    out[n * 2] = 0;
-}
-
-static void iap2_hud_init(iap2_hud_t *h)
-{
-    memset(h, 0, sizeof *h);
-    h->state = -1;
-    h->cur_man_idx = -1;
-    h->dist_m = -1;
-    h->dest_m = -1;
-    h->dest_sec = -1;
-    strcpy(h->dest_hex, "-");
-    strcpy(h->eta_hex, "-");
-    for (int i = 0; i < IAP2_MAX_MANEUVERS; i++) {
-        strcpy(h->mans[i].road_hex, "-");
-        strcpy(h->mans[i].cue_hex, "-");
-    }
-}
-
-typedef void (*hud_emit_fn)(void *ctx, const char *line);
-
-static uint8_t iap2_cksum(const uint8_t *buf, size_t len)
-{
-    unsigned sum = 0;
-    for (size_t i = 0; i < len; i++) sum += buf[i];
-    return (uint8_t)((0 - sum) & 0xFF);
-}
-
-/* Build iAP2 0x5200 StartRouteGuidanceUpdates control session payload */
-static size_t iap2_build_start_rgi(uint8_t *out, size_t cap)
-{
-    if (cap < 6) return 0;
-    out[0] = 0x40; out[1] = 0x40;
-    wr_be16(out + 2, 6);
-    wr_be16(out + 4, 0x5200);
-    return 6;
-}
-
-/* Parse iAP2 Control Session Message (0x40 0x40 len16 msg_id16 [tlv...]) and emit aa-hud.py lines.
- * Strict Opus + Codex contract:
- *  - Join 0x5201 active maneuver index to cached 0x5202 entry before sending mturn/mdist.
- *  - Always send mturn BEFORE mdist.
- *  - Map unknown maneuver type safely to status 3 (never guess an arrow). */
-static void iap2_process_ctrl_msg(iap2_hud_t *h, const uint8_t *msg, size_t len, hud_emit_fn emit, void *ectx)
-{
-    if (len < 6 || msg[0] != 0x40 || msg[1] != 0x40) return;
-    uint16_t mlen = rd_be16(msg + 2);
-    uint16_t mid  = rd_be16(msg + 4);
-    if (mlen < 6 || mlen > len) return;
-
-    char line[1024];
-    if (mid == 0x5202) {
-        /* RouteGuidanceManeuverUpdate:
-         * TLV 0x0001 = Index (uint16), TLV 0x0002 = Description (UTF-8),
-         * TLV 0x0003 = ManeuverType (uint8), TLV 0x0004 = AfterManeuverRoadName (UTF-8) */
-        int idx = -1, mtype = -1;
-        char road[256] = "-";
-        char cue[256] = "-";
-        size_t o = 6;
-        while (o + 4 <= mlen) {
-            uint16_t plen = rd_be16(msg + o);
-            uint16_t pid  = rd_be16(msg + o + 2);
-            if (plen < 4 || o + plen > mlen) break;
-            const uint8_t *pv = msg + o + 4;
-            size_t pvlen = plen - 4;
-            if (pid == 0x0001 && pvlen == 2) idx = (int)rd_be16(pv);
-            else if (pid == 0x0001 && pvlen == 1) idx = (int)pv[0];
-            else if (pid == 0x0002 && pvlen > 0) hex_encode_utf8(pv, pvlen, cue, sizeof cue);
-            else if (pid == 0x0003 && pvlen == 1) mtype = (int)pv[0];
-            else if (pid == 0x0004 && pvlen > 0) hex_encode_utf8(pv, pvlen, road, sizeof road);
-            o += plen;
-        }
-        if (idx >= 0 && idx < IAP2_MAX_MANEUVERS) {
-            h->mans[idx].valid = 1;
-            h->mans[idx].cp_type = mtype;
-            snprintf(h->mans[idx].road_hex, sizeof h->mans[idx].road_hex, "%s", road);
-            snprintf(h->mans[idx].cue_hex, sizeof h->mans[idx].cue_hex, "%s", cue);
-        }
-        return;
-    }
-
-    if (mid == 0x5201) {
-        /* RouteGuidanceUpdate:
-         * TLV 0x0001 = RouteGuidanceState (0=NotSet, 1=Set/Active, 2=Arrived, 3=Loading, 4=Locating, 5=Rerouting, 6=Proceeding)
-         * TLV 0x0002 = ManeuverState (0=Continue, 1=Initial, 2=Prepare, 3=Execute)
-         * TLV 0x0003 = CurrentRoadName (UTF-8)
-         * TLV 0x0004 = DestinationName (UTF-8)
-         * TLV 0x0005 = EstimatedTimeOfArrival (uint64/string)
-         * TLV 0x0006 = TimeRemainingUntilArrival (uint32 sec)
-         * TLV 0x0007 = DistanceRemaining (uint32 meters)
-         * TLV 0x000B = DistanceRemainingToNextManeuver (uint32 meters)
-         * TLV 0x000F = RouteGuidanceManeuverCurrentList (uint16 index) */
-        int rg_state = -1;
-        int cur_idx = -1;
-        long next_m = -1;
-        char cur_road[256] = "-";
-        size_t o = 6;
-        while (o + 4 <= mlen) {
-            uint16_t plen = rd_be16(msg + o);
-            uint16_t pid  = rd_be16(msg + o + 2);
-            if (plen < 4 || o + plen > mlen) break;
-            const uint8_t *pv = msg + o + 4;
-            size_t pvlen = plen - 4;
-            if (pid == 0x0001 && pvlen >= 1) rg_state = (int)pv[0];
-            else if (pid == 0x0003 && pvlen > 0) hex_encode_utf8(pv, pvlen, cur_road, sizeof cur_road);
-            else if (pid == 0x0004 && pvlen > 0) hex_encode_utf8(pv, pvlen, h->dest_hex, sizeof h->dest_hex);
-            else if (pid == 0x0005 && pvlen > 0) hex_encode_utf8(pv, pvlen, h->eta_hex, sizeof h->eta_hex);
-            else if (pid == 0x0006 && pvlen == 4) h->dest_sec = (long)rd_be32(pv);
-            else if (pid == 0x0007 && pvlen == 4) h->dest_m = (long)rd_be32(pv);
-            else if (pid == 0x000B && pvlen == 4) next_m = (long)rd_be32(pv);
-            else if (pid == 0x000F && pvlen >= 2) cur_idx = (int)rd_be16(pv);
-            o += plen;
-        }
-
-        if (rg_state == 0 || rg_state == 2) {
-            if (h->state != 0) {
-                emit(ectx, "status 0\n");
-                emit(ectx, "reset\n");
-            }
-            iap2_hud_init(h);
-            h->state = 0;
-            return;
-        }
-        if (rg_state == 3 || rg_state == 4 || rg_state == 5) {
-            if (h->state != 3) {
-                emit(ectx, "status 3\n");
-                h->state = 3;
-            }
-            return;
-        }
-
-        if (cur_idx >= 0) h->cur_man_idx = cur_idx;
-        if (next_m >= 0) h->dist_m = next_m;
-
-        /* Join active maneuver index to cached 0x5202 entry before emitting */
-        if (h->cur_man_idx >= 0 && h->cur_man_idx < IAP2_MAX_MANEUVERS && h->mans[h->cur_man_idx].valid) {
-            iap2_man_entry_t *me = &h->mans[h->cur_man_idx];
-            int aa_type = (me->cp_type >= 0 && me->cp_type < 54) ? (int)cp_to_aa_man[me->cp_type] : MAN_NONE;
-            if (aa_type == MAN_NONE) {
-                /* Unknown direction: emit status 3 (never guess an arrow!) */
-                if (h->state != 3) {
-                    emit(ectx, "status 3\n");
-                    h->state = 3;
-                }
-                return;
-            }
-            if (h->state != 1) {
-                emit(ectx, "status 1\n");
-                h->state = 1;
-            }
-            const char *road = (strcmp(me->road_hex, "-") != 0) ? me->road_hex : cur_road;
-            snprintf(line, sizeof line, "mturn %d 0 0 %s %s %s\n", aa_type, road, me->cue_hex, h->dest_hex);
-            emit(ectx, line);
-            h->emitted_turn = 1;
-            if (h->dist_m >= 0) {
-                snprintf(line, sizeof line, "mdist %ld 0 %ld %ld 0 - %s\n",
-                         h->dist_m, h->dest_m, h->dest_sec, h->eta_hex);
-                emit(ectx, line);
-            }
-        }
-    }
+    wc_log("host caps: tun=%d ipv6=%d config.gz=%d mods(cdc_ncm=%d ipheth=%d usbnet=%d) net=[%s] i2c=[%s]",
+           has_tun, has_ipv6, has_cfg, has_ncm, has_ipheth, has_usbnet, nets, i2cs);
 }
 
 /* ---------- libusb-1.0 dynamic loader (<= 16384B single-URB) ---------- */
@@ -492,6 +453,7 @@ static struct {
     void (*free_device_list)(libusb_device **, int);
     int (*get_device_descriptor)(libusb_device *, struct libusb_device_descriptor *);
     int (*get_config_descriptor)(libusb_device *, uint8_t, struct libusb_config_descriptor **);
+    int (*get_active_config_descriptor)(libusb_device *, struct libusb_config_descriptor **);
     void (*free_config_descriptor)(struct libusb_config_descriptor *);
     int (*open)(libusb_device *, libusb_device_handle **);
     void (*close)(libusb_device_handle *);
@@ -516,16 +478,33 @@ static int usb_load(void)
     if (U.so && uctx) return 0;
     const char *names[] = { "libusb-1.0.so.0", "libusb-1.0.so", "/usr/lib/libusb-1.0.so.0", NULL };
     for (int i = 0; names[i] && !U.so; i++) U.so = dlopen(names[i], RTLD_NOW);
-    if (!U.so) { lg("dlopen libusb-1.0 failed: %s", dlerror()); return -1; }
-#define SYM(f) if (!(*(void **)&U.f = dlsym(U.so, "libusb_" #f))) { lg("missing libusb_%s", #f); return -1; }
+    if (!U.so) { wc_log("dlopen libusb-1.0 failed: %s", dlerror()); return -1; }
+#define SYM(f) if (!(*(void **)&U.f = dlsym(U.so, "libusb_" #f))) { wc_log("missing libusb_%s", #f); return -1; }
     SYM(init); SYM(get_device_list); SYM(free_device_list); SYM(get_device_descriptor);
-    SYM(get_config_descriptor); SYM(free_config_descriptor); SYM(open); SYM(close);
-    SYM(get_configuration); SYM(set_configuration); SYM(kernel_driver_active);
-    SYM(detach_kernel_driver); SYM(attach_kernel_driver); SYM(claim_interface); SYM(release_interface);
-    SYM(set_interface_alt_setting); SYM(control_transfer); SYM(bulk_transfer);
-    SYM(get_string_descriptor_ascii); SYM(get_device);
+    SYM(get_config_descriptor); SYM(get_active_config_descriptor); SYM(free_config_descriptor);
+    SYM(open); SYM(close); SYM(get_configuration); SYM(set_configuration);
+    SYM(kernel_driver_active); SYM(detach_kernel_driver); SYM(attach_kernel_driver);
+    SYM(claim_interface); SYM(release_interface); SYM(set_interface_alt_setting);
+    SYM(control_transfer); SYM(bulk_transfer); SYM(get_string_descriptor_ascii); SYM(get_device);
 #undef SYM
-    if (U.init(&uctx) != 0) { lg("libusb_init failed"); return -1; }
+    if (U.init(&uctx) != 0) { wc_log("libusb_init failed"); return -1; }
+    return 0;
+}
+
+static int usb_bulk_write_16k(libusb_device_handle *h, uint8_t ep, const uint8_t *buf, size_t len, unsigned tmo_ms)
+{
+    size_t off = 0;
+    while (off < len) {
+        int chunk = (int)((len - off > MAX_USB_BULK) ? MAX_USB_BULK : (len - off));
+        int xfer = 0;
+        int rc = U.bulk_transfer(h, ep, (uint8_t *)(buf + off), chunk, &xfer, tmo_ms);
+        if (rc != 0 || xfer <= 0) return -1;
+        off += (size_t)xfer;
+    }
+    if (len > 0 && (len % 512) == 0) {
+        int z = 0;
+        if (U.bulk_transfer(h, ep, NULL, 0, &z, tmo_ms) != 0) return -1;
+    }
     return 0;
 }
 
@@ -539,14 +518,11 @@ typedef struct {
     int has_valeria;
 } cp_usb_cfg_t;
 
-/* Dynamically scan ALL configurations for (ff/fe/02 usbmux + 02/0d/00 CDC-NCM Ctrl + 0a/00/01 CDC-NCM Data)
- * while explicitly REJECTING any configuration containing ff/2a/ff (Valeria mirroring!). */
 static int scan_apple_configs(libusb_device *dev, const struct libusb_device_descriptor *dd, int active_cfg, cp_usb_cfg_t *out)
 {
     memset(out, 0, sizeof *out);
     out->cfg_val = -1;
     out->mux_if = out->ncm_ctrl_if = out->ncm_data_if = -1;
-
     char summary[1024] = "";
     int found = 0;
 
@@ -585,7 +561,8 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
                         }
                     }
                 } else if (id->bInterfaceClass == 0x02 && id->bInterfaceSubClass == 0x0d) {
-                    cand.ncm_ctrl_if = id->bInterfaceNumber;
+                    /* Real iPhone cfg5 exposes 2 CDC-NCM pairs (if=2/3 with Interrupt EP + if=4/5): keep FIRST pair! */
+                    if (cand.ncm_ctrl_if < 0) cand.ncm_ctrl_if = id->bInterfaceNumber;
                 } else if (id->bInterfaceClass == 0x0a && id->bInterfaceSubClass == 0x00 && id->bInterfaceProtocol == 0x01) {
                     uint8_t ein = 0, eout = 0;
                     for (int ei = 0; ei < id->bNumEndpoints; ei++) {
@@ -595,7 +572,7 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
                             else eout = ep->bEndpointAddress;
                         }
                     }
-                    if (ein && eout) {
+                    if (ein && eout && cand.ncm_data_if < 0) {
                         cand.ncm_data_if = id->bInterfaceNumber;
                         cand.ncm_data_alt = id->bAlternateSetting;
                         cand.ncm_in = ein;
@@ -612,9 +589,24 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
             found = 1;
         }
     }
-    lg("apple usb %04x:%04x active_cfg=%d ncfg=%d [%s]",
-       dd->idVendor, dd->idProduct, active_cfg, dd->bNumConfigurations, summary + (summary[0] == ' ' ? 1 : 0));
+    wc_log("apple usb %04x:%04x active_cfg=%d ncfg=%d [%s]",
+           dd->idVendor, dd->idProduct, active_cfg, dd->bNumConfigurations, summary + (summary[0] == ' ' ? 1 : 0));
     return found ? 0 : -1;
+}
+
+static void detach_active_config_drivers(libusb_device_handle *h)
+{
+    struct libusb_config_descriptor *cd = NULL;
+    if (U.get_active_config_descriptor(U.get_device(h), &cd) != 0 || !cd) return;
+    for (int i = 0; i < cd->bNumInterfaces; i++) {
+        if (cd->interface[i].num_altsetting <= 0) continue;
+        int ifn = cd->interface[i].altsetting[0].bInterfaceNumber;
+        if (U.kernel_driver_active(h, ifn) == 1) {
+            int dr = U.detach_kernel_driver(h, ifn);
+            wc_log("pre-setcfg detach kernel driver if=%d rc=%d", ifn, dr);
+        }
+    }
+    U.free_config_descriptor(cd);
 }
 
 static libusb_device_handle *open_apple_usb(const char *match_serial, char *out_serial, size_t ser_sz, struct libusb_device_descriptor *out_dd)
@@ -633,7 +625,7 @@ static libusb_device_handle *open_apple_usb(const char *match_serial, char *out_
         if (dd.iSerialNumber) {
             U.get_string_descriptor_ascii(h, dd.iSerialNumber, (uint8_t *)ser, (int)sizeof(ser) - 1);
         }
-        if (match_serial && match_serial[0] && ser[0] && strcmp(match_serial, ser) != 0) {
+        if (match_serial && match_serial[0] && (!ser[0] || strcmp(match_serial, ser) != 0)) {
             U.close(h);
             continue;
         }
@@ -644,249 +636,6 @@ static libusb_device_handle *open_apple_usb(const char *match_serial, char *out_
     }
     U.free_device_list(list, 1);
     return res;
-}
-
-static void handback_apple_usb(libusb_device_handle *h, const char *serial, int orig_cfg, const int *detached_ifs, int n_detached)
-{
-    int owned = 0;
-    if (!h) {
-        h = open_apple_usb(serial, NULL, 0, NULL);
-        if (!h) {
-            lg("handback: iPhone already disconnected (skipping wIndex=0)");
-            return;
-        }
-        owned = 1;
-    }
-    for (int i = 0; i < n_detached; i++) {
-        if (detached_ifs[i] >= 0) {
-            int ar = U.attach_kernel_driver(h, detached_ifs[i]);
-            lg("reattach kernel driver if=%d rc=%d", detached_ifs[i], ar);
-        }
-    }
-    uint8_t hst = 0xff;
-    int rh = U.control_transfer(h, 0xC0, 0x52, 0x0000, 0x0000, &hst, 1, 1500);
-    lg("handback (0xC0/0x52 wIndex=0) rc=%d st=0x%02x", rh, hst);
-    if ((rh < 1 || hst != 0) && orig_cfg > 0) {
-        int sr = U.set_configuration(h, orig_cfg);
-        lg("handback fallback set_configuration(%d) rc=%d", orig_cfg, sr);
-    }
-    if (owned) U.close(h);
-}
-
-static int run_usb_carplay_bringup(mfi_ctx_t *mfi)
-{
-    struct libusb_device_descriptor dd;
-    char serial[128] = "", mser[32] = "";
-    libusb_device_handle *h = open_apple_usb(NULL, serial, sizeof serial, &dd);
-    if (!h) {
-        set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
-        return 0;
-    }
-    mask_serial(serial, mser, sizeof mser);
-    int orig_cfg = -1;
-    U.get_configuration(h, &orig_cfg);
-    lg("direct iPhone opened: %04x:%04x serial=%s orig_cfg=%d", dd.idVendor, dd.idProduct, mser, orig_cfg);
-    set_status("FOUND iPhone %04x:%04x cfg=%d", dd.idVendor, dd.idProduct, orig_cfg);
-
-    /* Optional read of current Apple mode via 0xC0/0x45 (non-fatal) */
-    uint8_t cur_mode[4];
-    memset(cur_mode, 0, sizeof cur_mode);
-    int rm = U.control_transfer(h, 0xC0, 0x45, 0, 0, cur_mode, 4, 1000);
-    lg("apple mode query (0xC0/0x45) rc=%d bytes=%02x %02x %02x %02x", rm, cur_mode[0], cur_mode[1], cur_mode[2], cur_mode[3]);
-
-    cp_usb_cfg_t cfg;
-    int already_cp = (scan_apple_configs(U.get_device(h), &dd, orig_cfg, &cfg) == 0);
-    int switched_w4 = 0;
-    int detached_ifs[3] = { -1, -1, -1 };
-    int n_detached = 0;
-
-    if (!already_cp) {
-        /* Documented USB Host-only CarPlay switch: 0xC0/0x52 wValue=0 wIndex=4 wLength=1.
-         * NEVER send 0x51 (OTG role switch) and NEVER fall back to wIndex=2 (Valeria mirroring)! */
-        uint8_t st = 0xff;
-        set_status("SWITCH_W4 sending 0xC0/0x52 wIndex=4");
-        int rs = U.control_transfer(h, 0xC0, 0x52, 0x0000, 0x0004, &st, 1, 2000);
-        lg("apple CarPlay mode switch (0xC0/0x52 wIndex=4) rc=%d status=0x%02x", rs, st);
-        U.close(h);
-        h = NULL;
-
-        if (rs < 1 || st != 0) {
-            lg("CarPlay switch wIndex=4 did not return status=0 (rc=%d st=0x%02x); stopping safely", rs, st);
-            set_status("PROBE_DONE wIndex=4 rc=%d st=0x%02x", rs, st);
-            return 1;
-        }
-        switched_w4 = 1;
-
-        /* Wait up to 10s for re-enumeration matching same iPhone serial */
-        for (int w = 0; w < 40 && running; w++) {
-            usleep(250000);
-            h = open_apple_usb(serial, NULL, 0, &dd);
-            if (!h) continue;
-            int ac = -1;
-            U.get_configuration(h, &ac);
-            if (scan_apple_configs(U.get_device(h), &dd, ac, &cfg) == 0) {
-                already_cp = 1;
-                break;
-            }
-            U.close(h);
-            h = NULL;
-        }
-    }
-
-    if (!h || !already_cp) {
-        lg("No non-Valeria CarPlay config (usbmux + CDC-NCM) found after wIndex=4 (running=%d)", running);
-        if (switched_w4 || h) {
-            handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
-        }
-        if (h) U.close(h);
-        set_status("PROBE_DONE no CarPlay config matched");
-        return 1;
-    }
-
-    lg("MATCHED CarPlay config=%d (mux_if=%d in=0x%02x out=0x%02x; ncm_ctrl=%d ncm_data=%d alt=%d in=0x%02x out=0x%02x)",
-       cfg.cfg_val, cfg.mux_if, cfg.mux_in, cfg.mux_out,
-       cfg.ncm_ctrl_if, cfg.ncm_data_if, cfg.ncm_data_alt, cfg.ncm_in, cfg.ncm_out);
-    set_status("CONFIG_OK cfg=%d ncm_if=%d", cfg.cfg_val, cfg.ncm_data_if);
-
-    /* Detach kernel drivers if active, select & verify configuration */
-    int ifs[3] = { cfg.mux_if, cfg.ncm_ctrl_if, cfg.ncm_data_if };
-    for (int i = 0; i < 3; i++) {
-        if (U.kernel_driver_active(h, ifs[i]) == 1) {
-            int dr = U.detach_kernel_driver(h, ifs[i]);
-            lg("detach kernel driver if=%d rc=%d", ifs[i], dr);
-            if (dr == 0 && n_detached < 3) detached_ifs[n_detached++] = ifs[i];
-        }
-    }
-    int sc = U.set_configuration(h, cfg.cfg_val);
-    int ver_cfg = -1;
-    U.get_configuration(h, &ver_cfg);
-    lg("set_configuration(%d) rc=%d verified_cfg=%d", cfg.cfg_val, sc, ver_cfg);
-
-    if (ver_cfg != cfg.cfg_val) {
-        lg("ERROR: set_configuration(%d) verification failed (verified=%d)", cfg.cfg_val, ver_cfg);
-        set_status("SET_CFG_FAIL want=%d got=%d", cfg.cfg_val, ver_cfg);
-    } else {
-        if (U.claim_interface(h, cfg.ncm_ctrl_if) == 0) {
-            /* CDC-NCM GET_NTB_PARAMETERS (bmRequestType=0xA1, bRequest=0x80) */
-            uint8_t ntb[28];
-            memset(ntb, 0, sizeof ntb);
-            int nr = U.control_transfer(h, 0xA1, 0x80, 0, (uint16_t)cfg.ncm_ctrl_if, ntb, 28, 1500);
-            if (nr >= 28) {
-                uint16_t wLen = rd_le16(ntb + 0);
-                uint16_t bmFmt = rd_le16(ntb + 2);
-                uint32_t inMax = rd_le32(ntb + 4);
-                uint32_t outMax = rd_le32(ntb + 16);
-                lg("CDC-NCM GET_NTB_PARAMETERS OK: len=%u fmt=0x%04x inMax=%u outMax=%u (DH 16KB URB limit)",
-                   wLen, bmFmt, inMax, outMax);
-            } else {
-                lg("CDC-NCM GET_NTB_PARAMETERS rc=%d", nr);
-            }
-            U.release_interface(h, cfg.ncm_ctrl_if);
-        }
-        if (U.claim_interface(h, cfg.ncm_data_if) == 0) {
-            int ar = U.set_interface_alt_setting(h, cfg.ncm_data_if, cfg.ncm_data_alt);
-            lg("CDC-NCM data if=%d set alt=%d rc=%d", cfg.ncm_data_if, cfg.ncm_data_alt, ar);
-            U.release_interface(h, cfg.ncm_data_if);
-        }
-        if (!mfi->i2c_found && !mfi->sw_ready) {
-            lg("Phase 1 bring-up diagnostic complete: MFi backend not yet active (awaiting I2C/SW credentials)");
-            set_status("NEED_MFI cfg=%d (diagnostic complete)", cfg.cfg_val);
-        } else {
-            lg("Phase 1 bring-up diagnostic complete: MFi backend ready (i2c=%d sw=%d); ready for Phase 2 NCM/AirPlay",
-               mfi->i2c_found, mfi->sw_ready);
-            set_status("MFI_READY cfg=%d (ready for Phase 2)", cfg.cfg_val);
-        }
-    }
-
-    /* Unified clean exit handback on every path: reattach drivers + wIndex=0 + fallback orig_cfg */
-    handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
-    U.close(h);
-    return 1;
-}
-
-/* ---------- Built-in --test-iap2-hud Offline Replay Self-Test ---------- */
-static void stdout_emit(void *ctx, const char *line)
-{
-    (void)ctx;
-    fputs(line, stdout);
-    fflush(stdout);
-}
-
-static size_t build_tlv(uint8_t *dst, uint16_t pid, const void *val, size_t vlen)
-{
-    wr_be16(dst, (uint16_t)(4 + vlen));
-    wr_be16(dst + 2, pid);
-    if (vlen) memcpy(dst + 4, val, vlen);
-    return 4 + vlen;
-}
-
-static int run_iap2_hud_selftest(void)
-{
-    iap2_hud_t h;
-    iap2_hud_init(&h);
-    uint8_t pkt[512];
-    size_t o;
-
-    /* Verify 0x5200 builder & iAP2 checksum */
-    uint8_t start_rgi[16];
-    size_t srn = iap2_build_start_rgi(start_rgi, sizeof start_rgi);
-    if (srn != 6 || rd_be16(start_rgi + 4) != 0x5200) return 1;
-    uint8_t ck = iap2_cksum(start_rgi, srn);
-    if (((start_rgi[0] + start_rgi[1] + start_rgi[2] + start_rgi[3] + start_rgi[4] + start_rgi[5] + ck) & 0xFF) != 0)
-        return 2;
-
-    /* 1. Send 0x5202 Maneuver #0: Left turn (CP=1 -> AA=7) onto Korean road "Gangnam-daero" */
-    o = 6;
-    uint8_t idx0[2] = { 0x00, 0x00 };
-    uint8_t mt_left = 1;
-    const char *road1 = "\xea\xb0\x95\xeb\x82\xa8\xeb\x8c\x80\xeb\xa1\x9c"; /* UTF-8 "강남대로" */
-    o += build_tlv(pkt + o, 0x0001, idx0, 2);
-    o += build_tlv(pkt + o, 0x0003, &mt_left, 1);
-    o += build_tlv(pkt + o, 0x0004, road1, strlen(road1) + 1);
-    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5202);
-    iap2_process_ctrl_msg(&h, pkt, o, stdout_emit, NULL);
-
-    /* 2. Send 0x5201 RouteGuidanceUpdate: state=1 (active), idx=0, next=250m, dest=3200m, sec=420 */
-    o = 6;
-    uint8_t st1 = 1;
-    uint8_t dnext[4] = { 0, 0, 0x00, 0xFA };      /* 250 m */
-    uint8_t ddest[4] = { 0, 0, 0x0C, 0x80 };      /* 3200 m */
-    uint8_t tdest[4] = { 0, 0, 0x01, 0xA4 };      /* 420 s */
-    const char *dest1 = "\xec\x84\x9c\xec\x9a\xb8\xec\x97\xad"; /* UTF-8 "서울역" */
-    const char *eta1  = "16:45";
-    o += build_tlv(pkt + o, 0x0001, &st1, 1);
-    o += build_tlv(pkt + o, 0x0004, dest1, strlen(dest1) + 1);
-    o += build_tlv(pkt + o, 0x0005, eta1, strlen(eta1) + 1);
-    o += build_tlv(pkt + o, 0x0006, tdest, 4);
-    o += build_tlv(pkt + o, 0x0007, ddest, 4);
-    o += build_tlv(pkt + o, 0x000B, dnext, 4);
-    o += build_tlv(pkt + o, 0x000F, idx0, 2);
-    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5201);
-    iap2_process_ctrl_msg(&h, pkt, o, stdout_emit, NULL);
-
-    /* 3. Unknown maneuver type (CP=51 -> MAN_NONE) must emit status 3 (never guess an arrow!) */
-    o = 6;
-    uint8_t idx1[2] = { 0x00, 0x01 };
-    uint8_t mt_unk = 51;
-    o += build_tlv(pkt + o, 0x0001, idx1, 2);
-    o += build_tlv(pkt + o, 0x0003, &mt_unk, 1);
-    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5202);
-    iap2_process_ctrl_msg(&h, pkt, o, stdout_emit, NULL);
-
-    o = 6;
-    o += build_tlv(pkt + o, 0x0001, &st1, 1);
-    o += build_tlv(pkt + o, 0x000F, idx1, 2);
-    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5201);
-    iap2_process_ctrl_msg(&h, pkt, o, stdout_emit, NULL);
-
-    /* 4. Route ended (state=0) -> status 0 + reset */
-    o = 6;
-    uint8_t st0 = 0;
-    o += build_tlv(pkt + o, 0x0001, &st0, 1);
-    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5201);
-    iap2_process_ctrl_msg(&h, pkt, o, stdout_emit, NULL);
-
-    return 0;
 }
 
 static int apple_usb_present(void)
@@ -907,21 +656,543 @@ static int apple_usb_present(void)
     return found;
 }
 
+static void handback_apple_usb(libusb_device_handle *h, const char *serial, int orig_cfg, const int *detached_ifs, int n_detached)
+{
+    int owned = 0;
+    if (!h) {
+        h = open_apple_usb(serial, NULL, 0, NULL);
+        if (!h) {
+            wc_log("handback: iPhone already disconnected (skipping wIndex=0)");
+            return;
+        }
+        owned = 1;
+    }
+    /* Restore Apple mode/configuration FIRST, THEN reattach kernel drivers */
+    uint8_t hst = 0xff;
+    int rh = U.control_transfer(h, 0xC0, 0x52, 0x0000, 0x0000, &hst, 1, 1500);
+    wc_log("handback (0xC0/0x52 wIndex=0) rc=%d st=0x%02x", rh, hst);
+    if ((rh < 1 || hst != 0) && orig_cfg > 0) {
+        int sr = U.set_configuration(h, orig_cfg);
+        wc_log("handback fallback set_configuration(%d) rc=%d", orig_cfg, sr);
+        for (int i = 0; i < n_detached; i++) {
+            if (detached_ifs[i] >= 0) {
+                int ar = U.attach_kernel_driver(h, detached_ifs[i]);
+                wc_log("reattach kernel driver if=%d rc=%d", detached_ifs[i], ar);
+            }
+        }
+    }
+    if (owned) U.close(h);
+}
+
+/* ---------- Live Wired CarPlay Session Context (NCM + AirPlay + usbmux/iAP2 + FIFO) ---------- */
+typedef struct {
+    libusb_device_handle *h;
+    cp_usb_cfg_t cfg;
+    char serial[128];
+    wc_mfi_t *mfi;
+    wc_ncm_t ncm;
+    wc_airplay_t ap;
+    wc_iap2_t iap2;
+    wc_mux_t mux;
+    int rtsp_conn_id;
+    volatile int active;
+    volatile int abort;
+} live_sess_t;
+
+static live_sess_t *g_sess = NULL;
+static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int live_ncm_usb_tx(void *ctx, const uint8_t *ntb, size_t len)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    return usb_bulk_write_16k(s->h, s->cfg.ncm_out, ntb, len, 1000);
+}
+
+static int live_ap_tx(void *ctx, const uint8_t *data, size_t len)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    if (s->rtsp_conn_id < 0) return -1;
+    return wc_ncm_tcp_send(&s->ncm, s->rtsp_conn_id, data, len);
+}
+
+static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    if (dport == 7000) {
+        if (is_open) {
+            s->rtsp_conn_id = conn_id;
+            s->ap.rx_buf.n = 0;
+        } else if (s->rtsp_conn_id == conn_id) {
+            s->rtsp_conn_id = -1;
+            s->ap.rx_buf.n = 0;
+            s->ap.streaming = 0;
+        }
+    } else if (dport == s->ap.video_port) {
+        s->ap.vid_rx_buf.n = 0;
+        g_wait_idr = 1;
+    }
+}
+
+static void live_ncm_tcp_rx(void *ctx, int conn_id, uint16_t dport, const uint8_t *data, size_t len)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    if (dport == 7000) {
+        s->rtsp_conn_id = conn_id;
+        wc_airplay_on_rtsp_data(&s->ap, data, len);
+    } else if (dport == s->ap.video_port) {
+        wc_airplay_on_video_data(&s->ap, data, len);
+    } else if (dport == s->ap.event_port) {
+        /* CarPlay Event Channel (:7001): log incoming event notifications cleanly */
+        wc_log("AirPlay event(:%u) received %u bytes", dport, (unsigned)len);
+    }
+}
+
+static void live_ncm_udp_rx(void *ctx, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len)
+{
+    (void)sport;
+    live_sess_t *s = (live_sess_t *)ctx;
+    if (dport == s->ap.audio_port && len > 12) {
+        live_audio_cb(NULL, data + 12, len - 12);
+    }
+}
+
+/* usbmux endpoint I/O callbacks for iap2_control_thread (distinct endpoints from NCM) */
+static int live_mux_usb_wr(void *ctx, const uint8_t *buf, size_t len, unsigned tmo_ms)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    return usb_bulk_write_16k(s->h, s->cfg.mux_out, buf, len, tmo_ms);
+}
+
+static int live_mux_usb_rd(void *ctx, uint8_t *buf, size_t cap, unsigned tmo_ms)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    if (cap > MAX_USB_BULK) cap = MAX_USB_BULK;
+    int xfer = 0;
+    int rc = U.bulk_transfer(s->h, s->cfg.mux_in, buf, (int)cap, &xfer, tmo_ms);
+    if (rc == 0) return xfer;
+    if (rc == -7) return xfer;
+    return -1;
+}
+
+static int live_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
+{
+    live_sess_t *s = (live_sess_t *)ctx;
+    return wc_mux_stream_write(&s->mux, pkt, len);
+}
+
+/* Dedicated usbmux -> lockdownd(TLS) -> com.apple.carkit.service -> iAP2(MFi+Ident+HUD) thread */
+static void *iap2_control_thread(void *arg)
+{
+    live_sess_t *s = (live_sess_t *)arg;
+    wc_mux_init(&s->mux, live_mux_usb_wr, live_mux_usb_rd, s, &s->abort);
+    wc_iap2_init(&s->iap2, s->mfi, live_iap2_tx, s, live_hud_emit, NULL);
+
+    int carkit_port = 0, carkit_ssl = 0;
+    if (wc_lockdown_start_carkit(&s->mux, lockdown_dir, s->serial, &carkit_port, &carkit_ssl) != 0) {
+        wc_log("iAP2 control path: lockdownd StartService(carkit) unavailable (continuing NCM/AirPlay)");
+        wc_mux_close(&s->mux);
+        return NULL;
+    }
+    if (wc_mux_tcp_connect(&s->mux, (uint16_t)carkit_port) != 0) {
+        wc_log("iAP2 control path: connect to carkit port %d failed", carkit_port);
+        wc_mux_close(&s->mux);
+        return NULL;
+    }
+    if (carkit_ssl && wc_mux_tls_upgrade(&s->mux, lockdown_dir) != 0) {
+        wc_log("iAP2 control path: carkit TLS upgrade failed");
+        wc_mux_close(&s->mux);
+        return NULL;
+    }
+    wc_log("iAP2 control path connected to com.apple.carkit.service:%d (ssl=%d); sending iAP2 Detect (FF 55 02 00 EE 10)",
+           carkit_port, carkit_ssl);
+    /* Verified live on real iPhone: com.apple.carkit.service requires 6-byte iAP2 Detect before Link SYN! */
+    static const uint8_t iap2_detect[6] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
+    uint8_t det_rx[64];
+    if (wc_mux_stream_write(&s->mux, iap2_detect, sizeof iap2_detect) == 0) {
+        int dr = wc_mux_stream_read(&s->mux, det_rx, sizeof det_rx, 2000);
+        wc_log("iAP2 Detect reply: %d bytes (magic=%02x %02x)", dr, dr > 0 ? det_rx[0] : 0, dr > 1 ? det_rx[1] : 0);
+    }
+    wc_iap2_send_syn(&s->iap2);
+
+    wc_buf_t rxbuf = { NULL, 0, 0 };
+    uint8_t tmp[4096];
+    uint64_t last_syn = wc_mono_ms();
+    while (g_running && !s->abort) {
+        int r = wc_mux_stream_read(&s->mux, tmp, sizeof tmp, 250);
+        if (r < 0) {
+            wc_log("iAP2 control stream closed (r=%d)", r);
+            break;
+        }
+        if (r > 0) {
+            if (wc_iap2_feed_stream(&s->iap2, &rxbuf, tmp, (size_t)r) != 0) {
+                wc_log("iAP2 control stream protocol/auth error -> stopping iAP2 loop");
+                break;
+            }
+        } else if (!s->iap2.link_up && (wc_mono_ms() - last_syn >= 1500)) {
+            wc_iap2_send_syn(&s->iap2);
+            last_syn = wc_mono_ms();
+        }
+    }
+    /* Clear any stale HUD turn arrow immediately when iAP2 control session ends */
+    live_hud_emit(NULL, "status 0\n");
+    live_hud_emit(NULL, "reset\n");
+    wc_buf_free(&rxbuf);
+    wc_mux_close(&s->mux);
+    return NULL;
+}
+
+static void *fifo_reader_thread(void *arg)
+{
+    (void)arg;
+    if (!ctrl_fifo || !ctrl_fifo[0]) return NULL;
+    int fd = -1;
+    while (g_running && fd < 0) {
+        fd = open(ctrl_fifo, O_RDWR | O_NONBLOCK);
+        if (fd < 0) usleep(200000);
+    }
+    if (fd < 0) return NULL;
+    char buf[512];
+    size_t blen = 0;
+    while (g_running) {
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, 200);
+        if (pr <= 0) continue;
+        ssize_t r = read(fd, buf + blen, sizeof(buf) - 1 - blen);
+        if (r <= 0) continue;
+        blen += (size_t)r;
+        buf[blen] = 0;
+        char *nl;
+        while ((nl = strchr(buf, '\n')) != NULL) {
+            *nl = 0;
+            int act = 0, cmd = 0, nv = 0;
+            float xn = 0.0f, yn = 0.0f;
+            if (sscanf(buf, "n %d", &nv) == 1) {
+                g_night_mode = nv ? 1 : 0;
+            }
+            pthread_mutex_lock(&g_sess_lock);
+            live_sess_t *s = g_sess;
+            if (s && s->active) {
+                if (sscanf(buf, "t %d %f %f", &act, &xn, &yn) == 3) {
+                    wc_airplay_send_touch(&s->ap, act, xn, yn);
+                } else if (sscanf(buf, "c %d", &cmd) == 1) {
+                    if (cmd == 5) wc_airplay_send_siri(&s->ap);
+                    else wc_airplay_send_knob(&s->ap, cmd);
+                } else if (sscanf(buf, "n %d", &nv) == 1) {
+                    wc_airplay_send_night_mode(&s->ap, g_night_mode);
+                }
+            }
+            pthread_mutex_unlock(&g_sess_lock);
+            size_t rem = blen - (size_t)((nl - buf) + 1);
+            memmove(buf, nl + 1, rem);
+            blen = rem;
+            buf[blen] = 0;
+        }
+        if (blen >= sizeof(buf) - 2) blen = 0;
+    }
+    close(fd);
+    return NULL;
+}
+
+static int run_usb_carplay_session(wc_mfi_t *mfi)
+{
+    struct libusb_device_descriptor dd;
+    char serial[128] = "", mser[32] = "";
+    libusb_device_handle *h = open_apple_usb(NULL, serial, sizeof serial, &dd);
+    if (!h) {
+        wc_set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
+        return 0;
+    }
+    wc_mask_serial(serial, mser, sizeof mser);
+    int orig_cfg = -1;
+    U.get_configuration(h, &orig_cfg);
+    wc_log("direct iPhone opened: %04x:%04x serial=%s orig_cfg=%d", dd.idVendor, dd.idProduct, mser, orig_cfg);
+    wc_set_status("FOUND iPhone %04x:%04x cfg=%d", dd.idVendor, dd.idProduct, orig_cfg);
+
+    /* Never switch phone USB mode if MFi credentials are missing (unless explicit --probe-once) */
+    if (!wc_mfi_is_ready(mfi) && !probe_once) {
+        wc_log("MFi credentials not provisioned -> skipping wIndex=4 switch (add WC_INSTALL/mfi/accessory.p7b + accessory.pk8)");
+        wc_set_status("NEED_MFI iPhone=%04x:%04x", dd.idVendor, dd.idProduct);
+        U.close(h);
+        return 1;
+    }
+
+    uint8_t cur_mode[4];
+    memset(cur_mode, 0, sizeof cur_mode);
+    int rm = U.control_transfer(h, 0xC0, 0x45, 0, 0, cur_mode, 4, 1000);
+    wc_log("apple mode query (0xC0/0x45) rc=%d bytes=%02x %02x %02x %02x", rm, cur_mode[0], cur_mode[1], cur_mode[2], cur_mode[3]);
+
+    cp_usb_cfg_t cfg;
+    int already_cp = (scan_apple_configs(U.get_device(h), &dd, orig_cfg, &cfg) == 0);
+    int switched_w4 = 0;
+    int detached_ifs[3] = { -1, -1, -1 };
+    int n_detached = 0;
+
+    if (!already_cp) {
+        uint8_t st = 0xff;
+        wc_set_status("SWITCH_W4 sending 0xC0/0x52 wIndex=4");
+        int rs = U.control_transfer(h, 0xC0, 0x52, 0x0000, 0x0004, &st, 1, 2000);
+        wc_log("apple CarPlay mode switch (0xC0/0x52 wIndex=4) rc=%d status=0x%02x", rs, st);
+        U.close(h);
+        h = NULL;
+
+        /* Even if rs < 0 (phone started re-enumerating before status stage!), poll and ALWAYS hand back */
+        if (rs >= 1 && st != 0) {
+            wc_log("CarPlay switch wIndex=4 explicitly rejected (st=0x%02x); stopping safely", st);
+            wc_set_status("PROBE_DONE wIndex=4 rejected st=0x%02x", st);
+            return 1;
+        }
+        switched_w4 = 1;
+
+        for (int w = 0; w < 40 && g_running; w++) {
+            usleep(250000);
+            h = open_apple_usb(serial, NULL, 0, &dd);
+            if (!h) continue;
+            int ac = -1;
+            U.get_configuration(h, &ac);
+            if (scan_apple_configs(U.get_device(h), &dd, ac, &cfg) == 0) {
+                already_cp = 1;
+                break;
+            }
+            U.close(h);
+            h = NULL;
+        }
+    }
+
+    if (!h || !already_cp) {
+        wc_log("No non-Valeria CarPlay config (usbmux + CDC-NCM) found after wIndex=4 (running=%d)", g_running);
+        if (switched_w4 || h) handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
+        if (h) U.close(h);
+        wc_set_status("PROBE_DONE no CarPlay config matched");
+        return 1;
+    }
+
+    wc_log("MATCHED CarPlay config=%d (mux_if=%d in=0x%02x out=0x%02x; ncm_ctrl=%d ncm_data=%d alt=%d in=0x%02x out=0x%02x)",
+           cfg.cfg_val, cfg.mux_if, cfg.mux_in, cfg.mux_out,
+           cfg.ncm_ctrl_if, cfg.ncm_data_if, cfg.ncm_data_alt, cfg.ncm_in, cfg.ncm_out);
+
+    /* Detach ALL active-config kernel drivers BEFORE set_configuration(), then target interfaces AFTER */
+    detach_active_config_drivers(h);
+    int sc = U.set_configuration(h, cfg.cfg_val);
+    int ver_cfg = -1;
+    U.get_configuration(h, &ver_cfg);
+    wc_log("set_configuration(%d) rc=%d verified_cfg=%d", cfg.cfg_val, sc, ver_cfg);
+
+    if (ver_cfg != cfg.cfg_val) {
+        wc_set_status("SET_CFG_FAIL want=%d got=%d", cfg.cfg_val, ver_cfg);
+        handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
+        U.close(h);
+        return 1;
+    }
+
+    int ifs[3] = { cfg.mux_if, cfg.ncm_ctrl_if, cfg.ncm_data_if };
+    for (int i = 0; i < 3; i++) {
+        if (ifs[i] >= 0 && U.kernel_driver_active(h, ifs[i]) == 1) {
+            int dr = U.detach_kernel_driver(h, ifs[i]);
+            wc_log("post-setcfg detach kernel driver if=%d rc=%d", ifs[i], dr);
+            if (dr == 0 && n_detached < 3) detached_ifs[n_detached++] = ifs[i];
+        }
+    }
+
+    uint32_t ntb_out_max = MAX_USB_BULK;
+    int claimed_ctrl = (U.claim_interface(h, cfg.ncm_ctrl_if) == 0);
+    if (claimed_ctrl) {
+        uint8_t ntb[28];
+        memset(ntb, 0, sizeof ntb);
+        int nr = U.control_transfer(h, 0xA1, 0x80, 0, (uint16_t)cfg.ncm_ctrl_if, ntb, 28, 1500);
+        if (nr >= 28) {
+            uint32_t inMax = rd_le32(ntb + 4);
+            uint32_t outMax = rd_le32(ntb + 16);
+            if (outMax >= 2048 && outMax < ntb_out_max) ntb_out_max = outMax;
+            wc_log("CDC-NCM GET_NTB_PARAMETERS OK: inMax=%u outMax=%u -> clamped=%u", inMax, outMax, ntb_out_max);
+            uint8_t sz4[4];
+            wr_le32(sz4, MAX_USB_BULK);
+            int sr = U.control_transfer(h, 0x21, 0x86, 0, (uint16_t)cfg.ncm_ctrl_if, sz4, 4, 1000);
+            wc_log("CDC-NCM SET_NTB_INPUT_SIZE(16384) rc=%d", sr);
+        } else {
+            wc_log("CDC-NCM GET_NTB_PARAMETERS rc=%d", nr);
+        }
+    }
+
+    int claimed_mux = (cfg.mux_if >= 0) ? (U.claim_interface(h, cfg.mux_if) == 0) : 0;
+    wc_log("usbmux if=%d claimed=%d (in=0x%02x out=0x%02x)", cfg.mux_if, claimed_mux, cfg.mux_in, cfg.mux_out);
+
+    int claimed_data = (U.claim_interface(h, cfg.ncm_data_if) == 0);
+    int alt_ok = 0;
+    if (claimed_data) {
+        int ar = U.set_interface_alt_setting(h, cfg.ncm_data_if, cfg.ncm_data_alt);
+        alt_ok = (ar == 0);
+        wc_log("CDC-NCM data if=%d alt=%d rc=%d", cfg.ncm_data_if, cfg.ncm_data_alt, ar);
+    }
+
+    if (probe_once) {
+        /* Bench/parked probe: also verify usbmux -> lockdownd -> StartService(carkit) before clean handback! */
+        if (claimed_mux && cfg.mux_in && cfg.mux_out) {
+            live_sess_t psess;
+            memset(&psess, 0, sizeof psess);
+            psess.h = h;
+            psess.cfg = cfg;
+            snprintf(psess.serial, sizeof psess.serial, "%s", serial);
+            wc_mux_init(&psess.mux, live_mux_usb_wr, live_mux_usb_rd, &psess, &psess.abort);
+            int cport = 0, cssl = 0;
+            int lrc = wc_lockdown_start_carkit(&psess.mux, lockdown_dir, serial, &cport, &cssl);
+            wc_log("probe-once lockdownd StartService(carkit) rc=%d port=%d ssl=%d", lrc, cport, cssl);
+            wc_mux_close(&psess.mux);
+        }
+        wc_set_status("PROBE_OK cfg=%d ntb=%u mfi=%d", cfg.cfg_val, ntb_out_max, wc_mfi_is_ready(mfi));
+    } else if (wc_mfi_is_ready(mfi) && claimed_ctrl && claimed_data && alt_ok) {
+        /* Live Userspace CDC-NCM + IPv6 + mDNS + AirPlay + usbmux/iAP2 HUD Session */
+        live_sess_t *sess = calloc(1, sizeof *sess);
+        if (sess) {
+            sess->h = h;
+            sess->cfg = cfg;
+            snprintf(sess->serial, sizeof sess->serial, "%s", serial);
+            sess->mfi = mfi;
+            sess->rtsp_conn_id = -1;
+            static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x20, 0x15, 0x01 };
+            wc_ncm_init(&sess->ncm, hu_mac, ntb_out_max,
+                        live_ncm_usb_tx, sess, live_ncm_tcp_rx, sess, live_ncm_udp_rx, sess);
+            sess->ncm.tcp_evt = live_ncm_tcp_evt;
+            sess->ncm.tcp_evt_ctx = sess;
+            wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
+                            live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, NULL);
+            sess->ap.night_mode = g_night_mode;
+            sess->active = 1;
+            sess->abort = 0;
+
+            pthread_mutex_lock(&g_sess_lock);
+            g_sess = sess;
+            pthread_mutex_unlock(&g_sess_lock);
+
+            pthread_t iap2_th;
+            int iap2_started = 0;
+            if (claimed_mux && cfg.mux_in && cfg.mux_out) {
+                if (pthread_create(&iap2_th, NULL, iap2_control_thread, sess) == 0)
+                    iap2_started = 1;
+            }
+
+            wc_log("NCM+iAP2 session started: userspace CDC-NCM/IPv6 + mDNS(:5353) + AirPlay(:7000) + usbmux/iAP2(%d)", iap2_started);
+            wc_set_status("NCM_READY cfg=%d iap2=%d", cfg.cfg_val, iap2_started);
+
+            pthread_mutex_lock(&g_sess_lock);
+            wc_ncm_send_mdns_announce(&sess->ncm, 7000);
+            pthread_mutex_unlock(&g_sess_lock);
+
+            uint64_t last_mdns = wc_mono_ms();
+            uint8_t rxbuf[MAX_USB_BULK];
+            int errs = 0;
+            while (g_running && errs < 20) {
+                int xfer = 0;
+                int br = U.bulk_transfer(h, cfg.ncm_in, rxbuf, (int)sizeof rxbuf, &xfer, 250);
+                if ((br == 0 || br == -7) && xfer > 0) {
+                    errs = 0;
+                    pthread_mutex_lock(&g_sess_lock);
+                    wc_ncm_on_ntb(&sess->ncm, rxbuf, (size_t)xfer);
+                    pthread_mutex_unlock(&g_sess_lock);
+                } else if (br != 0 && br != -7) {
+                    errs++;
+                    usleep(50000);
+                }
+                uint64_t now = wc_mono_ms();
+                if (!sess->ap.streaming && (now - last_mdns >= 2000)) {
+                    pthread_mutex_lock(&g_sess_lock);
+                    wc_ncm_send_mdns_announce(&sess->ncm, 7000);
+                    pthread_mutex_unlock(&g_sess_lock);
+                    last_mdns = now;
+                }
+            }
+
+            sess->abort = 1;
+            if (iap2_started) pthread_join(iap2_th, NULL);
+
+            pthread_mutex_lock(&g_sess_lock);
+            sess->active = 0;
+            g_sess = NULL;
+            pthread_mutex_unlock(&g_sess_lock);
+            wc_airplay_free(&sess->ap);
+            free(sess);
+            pipe_close(&g_vid);
+            pipe_close(&g_aud);
+            pipe_close(&g_hud);
+            wc_log("session ended");
+        }
+    } else {
+        wc_log("CDC-NCM bring-up incomplete (ctrl=%d data=%d alt=%d mfi=%d)",
+               claimed_ctrl, claimed_data, alt_ok, wc_mfi_is_ready(mfi));
+        wc_set_status("NCM_INCOMPLETE cfg=%d", cfg.cfg_val);
+    }
+
+    if (claimed_mux)  U.release_interface(h, cfg.mux_if);
+    if (claimed_data) U.release_interface(h, cfg.ncm_data_if);
+    if (claimed_ctrl) U.release_interface(h, cfg.ncm_ctrl_if);
+    handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
+    U.close(h);
+    return 1;
+}
+
+/* ---------- CLI Offline Self-Tests ---------- */
+static void stdout_emit(void *ctx, const char *line)
+{
+    (void)ctx;
+    fputs(line, stdout);
+    fflush(stdout);
+}
+
+static int run_full_stack_selftest(void)
+{
+    int rc;
+    if ((rc = wc_mfi_selftest()) != 0) {
+        fprintf(stderr, "FAIL wc_mfi_selftest rc=%d\n", rc); return 1;
+    }
+    fprintf(stderr, "PASS wc_mfi_selftest (RSA sign/verify + cert)\n");
+    if ((rc = wc_iap2_selftest_full_session()) != 0) {
+        fprintf(stderr, "FAIL wc_iap2_selftest_full_session rc=%d\n", rc); return 2;
+    }
+    fprintf(stderr, "PASS wc_iap2_selftest_full_session (SYN -> MFi Auth -> Ident -> 0x5200)\n");
+    if ((rc = wc_ncm_selftest()) != 0) {
+        fprintf(stderr, "FAIL wc_ncm_selftest rc=%d\n", rc); return 3;
+    }
+    fprintf(stderr, "PASS wc_ncm_selftest (NTB16 <=16KB + IPv6 + mDNS+TXT + TCP handshake/data)\n");
+    if ((rc = wc_airplay_selftest()) != 0) {
+        fprintf(stderr, "FAIL wc_airplay_selftest rc=%d\n", rc); return 4;
+    }
+    fprintf(stderr, "PASS wc_airplay_selftest (ChaCha20-Poly1305 + RTSP + segmented AVCC->Annex-B + Touch/Knob/Siri)\n");
+    if ((rc = wc_mux_selftest()) != 0) {
+        fprintf(stderr, "FAIL wc_mux_selftest rc=%d\n", rc); return 5;
+    }
+    fprintf(stderr, "PASS wc_mux_selftest (usbmux v2 handshake + pseudo-TCP SYN/ACK + echo)\n");
+    return wc_iap2_selftest_hud(stdout_emit, NULL);
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--test-iap2-hud") == 0) {
-            return run_iap2_hud_selftest();
+            return wc_iap2_selftest_hud(stdout_emit, NULL);
+        } else if (strcmp(argv[i], "--test-full-stack") == 0) {
+            return run_full_stack_selftest();
         } else if (strcmp(argv[i], "--probe-once") == 0) {
             probe_once = 1;
         } else if (strcmp(argv[i], "--probe-i2c") == 0) {
             probe_i2c_opt = 1;
+        } else if (strcmp(argv[i], "--no-xwin") == 0) {
+            no_xwin = 1;
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             status_path = argv[++i];
         } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             mfi_dir = argv[++i];
+        } else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
+            lockdown_dir = argv[++i];
+        } else if (strcmp(argv[i], "-V") == 0 && i + 1 < argc) {
+            video_cmd = argv[++i];
+        } else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc) {
+            audio_cmd = argv[++i];
         } else if (strcmp(argv[i], "-H") == 0 && i + 1 < argc) {
             hud_cmd = argv[++i];
+        } else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) {
+            ctrl_fifo = argv[++i];
+        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            int d = atoi(argv[++i]);
+            if (d >= 80 && d <= 320) disp_dpi = d;
         }
     }
 
@@ -929,41 +1200,62 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    lg("dhwc starting (R1.2.0 Phase-1 Wired CarPlay Engine, probe_once=%d probe_i2c=%d)", probe_once, probe_i2c_opt);
+    wc_log("dhwc starting (R1.3.0 Hardened Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d)",
+           disp_dpi, disp_fps, probe_once, probe_i2c_opt);
     probe_host_capabilities();
 
-    mfi_ctx_t mfi;
-    memset(&mfi, 0, sizeof mfi);
+    wc_mfi_t mfi;
+    wc_mfi_init(&mfi);
     if (probe_i2c_opt) {
-        probe_i2c_mfi(&mfi);
+        wc_mfi_probe_i2c(&mfi);
     } else {
-        lg("MFi I2C probe skipped (set WC_PROBE_I2C=1 or --probe-i2c to probe /dev/i2c-* 0x10/0x11)");
+        wc_log("MFi I2C probe skipped (set WC_PROBE_I2C=1 or --probe-i2c to enable)");
     }
-    probe_sw_mfi(&mfi);
+    wc_mfi_probe_sw(&mfi, mfi_dir);
 
     if (usb_load() != 0) {
-        set_status("ERROR libusb-1.0 unavailable");
-        mfi_free(&mfi);
+        wc_set_status("ERROR libusb-1.0 unavailable");
+        wc_mfi_free(&mfi);
         return 1;
     }
 
-    int did_probe = 0;
-    while (running) {
-        if (!did_probe) {
-            did_probe = run_usb_carplay_bringup(&mfi);
-            if (probe_once && did_probe) break;
+    pthread_t fifo_th, xwin_th;
+    int fifo_started = 0, xwin_started = 0;
+    if (ctrl_fifo && ctrl_fifo[0] && !probe_once) {
+        if (pthread_create(&fifo_th, NULL, fifo_reader_thread, NULL) == 0) fifo_started = 1;
+    }
+    if (video_cmd && !probe_once && !no_xwin) {
+        if (pthread_create(&xwin_th, NULL, xwin_thread, NULL) == 0) xwin_started = 1;
+    }
+
+    int did_run = 0;
+    int absent_ticks = 0;
+    while (g_running) {
+        if (!did_run) {
+            did_run = run_usb_carplay_session(&mfi);
+            absent_ticks = 0;
+            if (probe_once && did_run) break;
         } else if (!apple_usb_present()) {
-            /* Quick unplug/replug within arbiter's 16s grace: reset did_probe so replug runs cleanly */
-            lg("direct iPhone unplugged; resetting probe state for next connect");
-            did_probe = 0;
-            set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
+            /* Require >= 5s continuous USB absence (10 x 500ms) before re-arming! */
+            if (++absent_ticks >= 10) {
+                wc_log("direct iPhone unplugged (>=5s); resetting state for next connect");
+                did_run = 0;
+                absent_ticks = 0;
+                wc_set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
+            }
+        } else {
+            absent_ticks = 0;
         }
         usleep(500000);
     }
 
-    if (hud_fd >= 0) close(hud_fd);
-    if (hud_pid > 0) kill(hud_pid, SIGTERM);
-    mfi_free(&mfi);
-    lg("dhwc exited cleanly");
+    g_running = 0;
+    if (xwin_started) pthread_join(xwin_th, NULL);
+    if (fifo_started) pthread_join(fifo_th, NULL);
+    pipe_close(&g_vid);
+    pipe_close(&g_aud);
+    pipe_close(&g_hud);
+    wc_mfi_free(&mfi);
+    wc_log("dhwc exited cleanly");
     return 0;
 }

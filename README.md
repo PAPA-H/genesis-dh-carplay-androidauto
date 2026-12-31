@@ -130,10 +130,10 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-31 R1.2.0 (v8.5)` / `dhcp 2026-12-31 R1.2.0 (v8.5)` / `dhwc 2026-12-31 R1.2.0 (v8.5)`
+* **최신 버전**: `aahu 2026-12-31 R1.3.0 (v8.6)` / `dhcp 2026-12-31 R1.3.0 (v8.6)` / `dhwc 2026-12-31 R1.3.0 (v8.6)`
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
-* **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
-* **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
+* **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `WC_INSTALL` 항목 복사.
+* **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `wiredcarplay/`(유선 네이티브 CarPlay `dhwc` 모듈형 C99 소스·빌드), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
 
 </details>
 
@@ -165,6 +165,16 @@
 | 동글 없는 iPhone USB 미러링 (`imirror`) | USB 직결 + Valeria 720p 미러링 | ⚠️ iOS 16 이하 *(iOS 17/18 Apple USB 차단)* |
 
 ### 버전별 상세
+
+* **유선 네이티브 CarPlay 풀 스택 + 순정 HUD TBT·음악/재생목록 연동 (`R1.3.0` · 실물 아이폰 USB 벤치 검증 + Claude Opus · Codex `gpt-6-astra xhigh` 교차감사 P0 전량 수정)**:
+  * **실물 아이폰(`05ac:12a8`) 벤치 검증 완료**: 노트북 USB 패스스루 환경에서 실제 아이폰에 `0xC0/0x52 wIndex=4` 전환(`cfg5`/`cfg6` 비-Valeria `usbmux + CDC-NCM` 노출) → `usbmux v2` → `lockdownd(62078)` Trust 페어링 + `TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384` → `StartService("com.apple.carkit.service")` → **6바이트 iAP2 Detect (`FF 55 02 00 EE 10`)** → `SYN`/`SYN+ACK` → `0xAA00 RequestAuthenticationCertificate` 수신까지 실물 아이폰으로 검증 완료.
+  * **모듈형 C99 유선 CarPlay 풀 스택 (`dhwc`, 6개 모듈 + static mbedTLS 2.28.8, i386 Atom SSSE3 `GLIBC <= 2.2`)**:
+    * `wc_mfi.c`: 순정 I2C MFi 코프로세서(`WC_PROBE_I2C=1`) + 사용자 SW 인증서(`WC_INSTALL/mfi/accessory.p7b`+`accessory.pk8`, `0700`/`0600`) 단일 백엔드 서명기
+    * `wc_usbmux.c`: `usbmux v2` + `lockdownd(62078)` RSA-2048 호스트 인증/페어링/TLS + `com.apple.carkit.service` 클라이언트
+    * `wc_iap2.c`: iAP2 링크 계층 + MFi 인증(`0xAA00..0xAA05`) + CarPlay 식별(`0x1D01`, `0x001E` HUD 디스플레이 컴포넌트) + **순정 HUD TBT 길안내(`0x5200..0x5203` → `aa-hud.py` `0x0115`/`0x0123`/`0x0506`/`0x049B`)** + **순정 클러스터/HUD 음악 NowPlaying(`0x5000..0x5002` → `mmeta`/`mstat` `0x0114`/`0x048F`)** + **미디어 라이브러리/재생목록(`0x4C00..0x4C04`, `/tmp/dhwc-playlist.txt`)** 연동
+    * `wc_ncm.c`: 무-커널의존 유저스페이스 `CDC-NCM` NTB16(`<=16KB` 단일 URB, `cfg5` 첫 번째 인터럽트 포함 NCM `if=2/3` 우선) + IPv6 EUI-64 + RFC 4861 NDP(NS/RS/DAD) + mDNS+TXT(`:5353`) + TCP/UDP 엔진
+    * `wc_airplay.c`: CarPlay AirPlay RTSP `:7000` + **Curve25519(X25519) + HKDF-SHA512 + ChaCha20-Poly1305** + `/auth-setup` + HID 터치/조그 디스크립터 + 분할 TCP 128B AVCC → Annex-B+AUD 변환기
+  * **Opus · Codex 감사 P0 전량 수정**: `dh-ui.py` Mode 2 CCPA `'session ended'` 회귀 차단, `dhwc` 전용 `xwin_thread` (`AppCamera` 후진 및 HOME 전환 시 40ms 감시·디코더 프로세스 그룹 즉시 정지), 논블로킹 싱크 파이프 + `execve` + 좀비 방지/5초 리스폰 쿨다운, `wc_airplay.c` 32비트 정수 오버플로 차단, `wc_mfi.c` `fd` 중복 닫기 수정, `run-dhwc.sh` 터치 장치 자동감지 및 `WC_CLUSTER_MEDIA=1`(순정 BT/라디오 양보 유지로 아이콘 깜빡임 없음) 적용.
 
 * **3모드 통합 중재기 & 유선 CarPlay Phase 1 엔진 (`R1.2.0` · Claude Opus · Codex `gpt-6-astra xhigh` 설계·코드 2회 교차검증 완료)**:
   * **단일 커널 `flock` 3모드 중재기 (`dh-arbiter.py`)**: 기존 3개 독립 슈퍼바이저(`start-aa.sh`/`start-cp.sh`/`start-im.sh`)의 경합·고아 프로세스·중복 실행 위험을 제거하고, `/rw_data/dh-session.lock` 단일 커널 락 + `IDLE → STARTING → ACTIVE → STOPPING → IDLE` 상태 머신 + 고유 `DH_SESSION=<token>` 전체 프로세스 스윕으로 **1) 유선 AA**, **2) CarLinkit CCPA 무선/유선 CarPlay**, **3) 유선 네이티브 CarPlay (`WC_INSTALL` / `dhwc`)** 3모드를 무충돌로 통합 중재 *(우선순위: CCPA > AA/WC, AA↔WC 세션 중 상호 비선점, 56회 연속 플러그/언플러그/선점 스트레스 테스트 잔류 프로세스 0건 통과)*.

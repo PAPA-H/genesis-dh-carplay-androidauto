@@ -1,0 +1,86 @@
+#ifndef WC_IAP2_H
+#define WC_IAP2_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "wc_common.h"
+#include "wc_mfi.h"
+
+#define IAP2_MAX_MANEUVERS 32
+#define IAP2_MAX_PLAYLIST  64
+
+typedef void (*wc_hud_emit_fn)(void *ctx, const char *line);
+typedef int  (*wc_iap2_tx_fn)(void *ctx, const uint8_t *pkt, size_t len);
+
+typedef struct {
+    int valid;
+    int cp_type;
+    char road_hex[256];
+    char cue_hex[256];
+} wc_iap2_man_t;
+
+typedef struct {
+    /* Link-layer state */
+    uint8_t tx_seq;
+    uint8_t rx_ack;
+    uint8_t ctrl_sess_id;
+    int link_up;
+    int auth_ok;
+    int ident_ok;
+    int rgi_started;
+    int np_started;
+    int ml_started;
+
+    /* HUD RouteGuidance join state (0x5200..0x5203) */
+    int rg_state;
+    int cur_man_idx;
+    long dist_m;
+    long dest_m;
+    long dest_sec;
+    char dest_hex[256];
+    char eta_hex[256];
+    wc_iap2_man_t mans[IAP2_MAX_MANEUVERS];
+
+    /* Stock Cluster/HUD NowPlaying (0x5000..0x5002) & MediaLibrary/Playlist (0x4C00..0x4C04) */
+    char np_title_hex[256];
+    char np_artist_hex[256];
+    char np_album_hex[256];
+    char np_playlist_hex[256];
+    char np_app_hex[128];
+    long np_dur_sec;
+    long np_elapsed_sec;
+    int  np_status;          /* 1=STOPPED, 2=PLAYING, 3=PAUSED */
+    char ml_uid[128];
+    char ml_name[128];
+    int  ml_track_count;
+    char playlist_path[128];
+
+    /* Callbacks & MFi signer */
+    wc_mfi_t *mfi;
+    wc_iap2_tx_fn tx_fn;
+    void *tx_ctx;
+    wc_hud_emit_fn hud_fn;
+    void *hud_ctx;
+} wc_iap2_t;
+
+void wc_iap2_init(wc_iap2_t *st, wc_mfi_t *mfi, wc_iap2_tx_fn tx_fn, void *tx_ctx,
+                  wc_hud_emit_fn hud_fn, void *hud_ctx);
+uint8_t wc_iap2_cksum(const uint8_t *buf, size_t len);
+
+/* Initiate iAP2 Link SYN (0xFF 0x5A) */
+int wc_iap2_send_syn(wc_iap2_t *st);
+
+/* Feed one complete iAP2 Link packet (starting with 0xFF 0x5A). Drives auth -> ident -> 0x5200/0x5000/0x4C00 -> live HUD & Media! */
+int wc_iap2_on_link_packet(wc_iap2_t *st, const uint8_t *pkt, size_t len);
+
+/* Feed arbitrary stream bytes from com.apple.carkit.service; reassembles 0xFF 0x5A packets. */
+int wc_iap2_feed_stream(wc_iap2_t *st, wc_buf_t *rxbuf, const uint8_t *data, size_t len);
+
+/* Feed one raw iAP2 Control Session message (starting with 0x40 0x40) directly. */
+int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len);
+
+/* Built-in offline tests (HUD TBT + NowPlaying mmeta/mstat + MediaLibrary playlist) */
+int wc_iap2_selftest_hud(wc_hud_emit_fn emit, void *ctx);
+int wc_iap2_selftest_full_session(void);
+
+#endif

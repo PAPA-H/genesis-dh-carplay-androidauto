@@ -7,5 +7,10 @@
 # Optional MFi credentials (NOT shipped in repository):
 #   Place your valid accessory.p7b and accessory.pk8 in SD card WC_INSTALL/mfi/
 #   They are imported once to /rw_data/dhwc/mfi/ (0700/0600) and excluded from log exports.
+#   (Delete accessory.pk8 from the SD card after first boot import.)
+#
+# Set WC_PROBE_I2C=1 only when testing onboard DH MFi I2C hardware chip detection (parked).
 WC_DPI=180
 WC_HUD=1
+WC_CLUSTER_MEDIA=1
+WC_PROBE_I2C=0

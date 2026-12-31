@@ -1,0 +1,491 @@
+#define _GNU_SOURCE
+#include "wc_ncm.h"
+#include "wc_common.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NTH16_SIG 0x484D434EU /* "NCMH" LE */
+#define NDP16_SIG 0x304D434EU /* "NCM0" LE */
+#define ETH_P_IPV6 0x86DD
+#define IP6_NH_TCP 6
+#define IP6_NH_UDP 17
+#define IP6_NH_ICMPV6 58
+
+#define TCP_FIN 0x01
+#define TCP_SYN 0x02
+#define TCP_RST 0x04
+#define TCP_PSH 0x08
+#define TCP_ACK 0x10
+
+static void mac_to_eui64_ll(const uint8_t mac[6], uint8_t ip6[16])
+{
+    memset(ip6, 0, 16);
+    ip6[0] = 0xFE; ip6[1] = 0x80;
+    ip6[8]  = mac[0] ^ 0x02;
+    ip6[9]  = mac[1];
+    ip6[10] = mac[2];
+    ip6[11] = 0xFF;
+    ip6[12] = 0xFE;
+    ip6[13] = mac[3];
+    ip6[14] = mac[4];
+    ip6[15] = mac[5];
+}
+
+static uint16_t ip6_checksum(const uint8_t src[16], const uint8_t dst[16], uint8_t nh,
+                             const uint8_t *payload, size_t plen)
+{
+    uint32_t sum = 0;
+    for (int i = 0; i < 16; i += 2) sum += ((uint32_t)src[i] << 8) | src[i + 1];
+    for (int i = 0; i < 16; i += 2) sum += ((uint32_t)dst[i] << 8) | dst[i + 1];
+    sum += (uint32_t)(plen >> 16) + (uint32_t)(plen & 0xFFFF);
+    sum += (uint32_t)nh;
+    size_t i = 0;
+    for (; i + 1 < plen; i += 2) sum += ((uint32_t)payload[i] << 8) | payload[i + 1];
+    if (i < plen) sum += (uint32_t)payload[i] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFF);
+}
+
+void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
+                 wc_ncm_usb_tx_fn usb_tx, void *usb_ctx,
+                 wc_ncm_tcp_rx_fn tcp_rx, void *tcp_ctx,
+                 wc_ncm_udp_rx_fn udp_rx, void *udp_ctx)
+{
+    memset(n, 0, sizeof *n);
+    memcpy(n->local_mac, mac, 6);
+    mac_to_eui64_ll(mac, n->local_ip6);
+    n->max_ntb_out = (max_ntb_out >= 2048 && max_ntb_out <= MAX_USB_BULK) ? max_ntb_out : MAX_USB_BULK;
+    n->usb_tx = usb_tx; n->usb_ctx = usb_ctx;
+    n->tcp_rx = tcp_rx; n->tcp_ctx = tcp_ctx;
+    n->udp_rx = udp_rx; n->udp_ctx = udp_ctx;
+}
+
+int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
+{
+    if (!n || !n->usb_tx || eth_len < 14 || eth_len > WC_NCM_MTU + 18) return -1;
+    /* NTH16 (12B) + NDP16 (16B: header 8B + entry 4B + zero terminator 4B) + aligned eth frame */
+    const uint16_t ndp_off = 12;
+    const uint16_t dat_off = 32; /* 4-byte aligned after 12 + 16 = 28 */
+    size_t total = (size_t)dat_off + eth_len;
+    if (total > n->max_ntb_out || total > MAX_USB_BULK) return -1;
+
+    uint8_t ntb[2048];
+    if (total > sizeof ntb) return -1;
+    memset(ntb, 0, dat_off);
+    /* NTH16 */
+    wr_le32(ntb + 0, NTH16_SIG);
+    wr_le16(ntb + 4, 12);
+    wr_le16(ntb + 6, n->ntb_seq++);
+    wr_le16(ntb + 8, (uint16_t)total);
+    wr_le16(ntb + 10, ndp_off);
+    /* NDP16 */
+    wr_le32(ntb + ndp_off + 0, NDP16_SIG);
+    wr_le16(ntb + ndp_off + 4, 16);
+    wr_le16(ntb + ndp_off + 6, 0);
+    wr_le16(ntb + ndp_off + 8, dat_off);
+    wr_le16(ntb + ndp_off + 10, (uint16_t)eth_len);
+    memcpy(ntb + dat_off, eth, eth_len);
+    return n->usb_tx(n->usb_ctx, ntb, total);
+}
+
+static int send_ip6_pkt(wc_ncm_t *n, const uint8_t dst_mac[6], const uint8_t dst_ip6[16],
+                        uint8_t nh, const uint8_t *payload, size_t plen)
+{
+    if (14 + 40 + plen > WC_NCM_MTU + 14) return -1;
+    uint8_t eth[WC_NCM_MTU + 18];
+    memcpy(eth + 0, dst_mac, 6);
+    memcpy(eth + 6, n->local_mac, 6);
+    wr_be16(eth + 12, ETH_P_IPV6);
+    uint8_t *ip = eth + 14;
+    ip[0] = 0x60; ip[1] = 0; ip[2] = 0; ip[3] = 0;
+    wr_be16(ip + 4, (uint16_t)plen);
+    ip[6] = nh;
+    ip[7] = 255; /* hop limit 255 required by NDP/mDNS */
+    memcpy(ip + 8, n->local_ip6, 16);
+    memcpy(ip + 24, dst_ip6, 16);
+    memcpy(ip + 40, payload, plen);
+    return wc_ncm_send_eth(n, eth, 14 + 40 + plen);
+}
+
+static int send_tcp_seg(wc_ncm_t *n, wc_tcp_conn_t *c, uint8_t flags, const uint8_t *data, size_t dlen)
+{
+    if (20 + dlen > 1440) return -1;
+    uint8_t seg[1460];
+    memset(seg, 0, 20);
+    wr_be16(seg + 0, c->local_port);
+    wr_be16(seg + 2, c->peer_port);
+    wr_be32(seg + 4, c->tx_seq);
+    wr_be32(seg + 8, c->rx_ack);
+    seg[12] = (20 / 4) << 4;
+    seg[13] = flags;
+    wr_be16(seg + 14, 32768);
+    if (dlen) memcpy(seg + 20, data, dlen);
+    uint16_t ck = ip6_checksum(n->local_ip6, c->peer_ip6, IP6_NH_TCP, seg, 20 + dlen);
+    wr_be16(seg + 16, ck);
+    int rc = send_ip6_pkt(n, c->peer_mac, c->peer_ip6, IP6_NH_TCP, seg, 20 + dlen);
+    if (rc == 0) {
+        if (flags & (TCP_SYN | TCP_FIN)) c->tx_seq++;
+        c->tx_seq += (uint32_t)dlen;
+    }
+    return rc;
+}
+
+int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len)
+{
+    if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return -1;
+    wc_tcp_conn_t *c = &n->conns[conn_id];
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = (len - off > 1360) ? 1360 : (len - off);
+        if (send_tcp_seg(n, c, TCP_ACK | TCP_PSH, data + off, chunk) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static size_t dns_put_name(uint8_t *dst, size_t cap, const char *dot_name)
+{
+    size_t o = 0;
+    const char *p = dot_name;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        if (l == 0 || l > 63 || o + 1 + l + 1 > cap) return 0;
+        dst[o++] = (uint8_t)l;
+        memcpy(dst + o, p, l);
+        o += l;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    if (o + 1 > cap) return 0;
+    dst[o++] = 0;
+    return o;
+}
+
+int wc_ncm_send_mdns_announce(wc_ncm_t *n, uint16_t airplay_port)
+{
+    /* Multicast mDNS IPv6 ff02::fb -> MAC 33:33:00:00:00:fb, UDP 5353->5353 */
+    static const uint8_t mdns_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0xFB };
+    static const uint8_t mdns_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0xFB };
+    uint8_t udp[1024];
+    uint8_t *dns = udp + 8;
+    memset(dns, 0, 12);
+    dns[2] = 0x84; /* QR=1 AA=1 */
+    wr_be16(dns + 6, 4); /* ANCOUNT=4: PTR, SRV, TXT, AAAA */
+    size_t o = 12;
+
+    /* 1. PTR _airplay._tcp.local -> GenesisDH._airplay._tcp.local */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "_airplay._tcp.local");
+    wr_be16(dns + o, 12); wr_be16(dns + o + 2, 1); wr_be32(dns + o + 4, 120); o += 8;
+    uint8_t rdbuf[256];
+    size_t rdl = dns_put_name(rdbuf, sizeof rdbuf, "GenesisDH._airplay._tcp.local");
+    wr_be16(dns + o, (uint16_t)rdl); o += 2;
+    memcpy(dns + o, rdbuf, rdl); o += rdl;
+
+    /* 2. SRV GenesisDH._airplay._tcp.local -> GenesisDH.local:airplay_port */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "GenesisDH._airplay._tcp.local");
+    wr_be16(dns + o, 33); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
+    size_t tgtl = dns_put_name(rdbuf + 6, sizeof(rdbuf) - 6, "GenesisDH.local");
+    wr_be16(rdbuf + 0, 0); wr_be16(rdbuf + 2, 0); wr_be16(rdbuf + 4, airplay_port);
+    wr_be16(dns + o, (uint16_t)(6 + tgtl)); o += 2;
+    memcpy(dns + o, rdbuf, 6 + tgtl); o += 6 + tgtl;
+
+    /* 3. TXT GenesisDH._airplay._tcp.local (RFC 6763 CarPlay service capability keys) */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "GenesisDH._airplay._tcp.local");
+    wr_be16(dns + o, 16); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
+    char devid[32];
+    snprintf(devid, sizeof devid, "deviceid=%02X:%02X:%02X:%02X:%02X:%02X",
+             n->local_mac[0], n->local_mac[1], n->local_mac[2], n->local_mac[3], n->local_mac[4], n->local_mac[5]);
+    const char *txts[4] = { devid, "features=0x4A7FFFF7,0xE", "model=DH92,1", "srcvers=366.0" };
+    size_t to = 0;
+    for (int i = 0; i < 4; i++) {
+        size_t l = strlen(txts[i]);
+        rdbuf[to++] = (uint8_t)l;
+        memcpy(rdbuf + to, txts[i], l);
+        to += l;
+    }
+    wr_be16(dns + o, (uint16_t)to); o += 2;
+    memcpy(dns + o, rdbuf, to); o += to;
+
+    /* 4. AAAA GenesisDH.local -> local_ip6 */
+    o += dns_put_name(dns + o, sizeof(udp) - 8 - o, "GenesisDH.local");
+    wr_be16(dns + o, 28); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
+    wr_be16(dns + o, 16); o += 2;
+    memcpy(dns + o, n->local_ip6, 16); o += 16;
+
+    size_t ulen = 8 + o;
+    wr_be16(udp + 0, 5353);
+    wr_be16(udp + 2, 5353);
+    wr_be16(udp + 4, (uint16_t)ulen);
+    wr_be16(udp + 6, 0);
+    uint16_t ck = ip6_checksum(n->local_ip6, mdns_ip6, IP6_NH_UDP, udp, ulen);
+    wr_be16(udp + 6, ck ? ck : 0xFFFF);
+    return send_ip6_pkt(n, mdns_mac, mdns_ip6, IP6_NH_UDP, udp, ulen);
+}
+
+static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_ip6[16],
+                          const uint8_t *icmp, size_t ilen)
+{
+    if (ilen < 8) return;
+    uint8_t type = icmp[0];
+    if (type == 133 && ilen >= 8) { /* Router Solicitation -> minimal Router Advertisement (134) */
+        uint8_t ra[24];
+        memset(ra, 0, sizeof ra);
+        ra[0] = 134; ra[1] = 0;
+        ra[4] = 64;  /* Cur Hop Limit */
+        ra[16] = 1; ra[17] = 1; /* Source Link-Layer Address option */
+        memcpy(ra + 18, n->local_mac, 6);
+        uint16_t ck = ip6_checksum(n->local_ip6, src_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
+        wr_be16(ra + 2, ck);
+        send_ip6_pkt(n, src_mac, src_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
+    } else if (type == 135 && ilen >= 24) { /* Neighbor Solicitation -> Neighbor Advertisement (136) */
+        static const uint8_t unspec[16] = { 0 };
+        static const uint8_t all_nodes_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x01 };
+        static const uint8_t all_nodes_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
+        const uint8_t *target = icmp + 8;
+        if (memcmp(target, n->local_ip6, 16) != 0) return;
+        int is_unspec = (memcmp(src_ip6, unspec, 16) == 0);
+        const uint8_t *dst_ip6 = is_unspec ? all_nodes_ip6 : src_ip6;
+        const uint8_t *dst_mac = is_unspec ? all_nodes_mac : src_mac;
+        uint8_t na[32];
+        memset(na, 0, sizeof na);
+        na[0] = 136; na[1] = 0;
+        na[4] = is_unspec ? 0x20 : 0x60; /* RFC 4861: Solicited=0 for DAD/unspecified source */
+        memcpy(na + 8, n->local_ip6, 16);
+        na[24] = 2; na[25] = 1; /* Target Link-Layer Address option */
+        memcpy(na + 26, n->local_mac, 6);
+        uint16_t ck = ip6_checksum(n->local_ip6, dst_ip6, IP6_NH_ICMPV6, na, sizeof na);
+        wr_be16(na + 2, ck);
+        send_ip6_pkt(n, dst_mac, dst_ip6, IP6_NH_ICMPV6, na, sizeof na);
+    } else if (type == 128) { /* Echo Request -> Echo Reply (129) */
+        if (ilen > 1400) return;
+        uint8_t rep[1400];
+        memcpy(rep, icmp, ilen);
+        rep[0] = 129; rep[2] = 0; rep[3] = 0;
+        uint16_t ck = ip6_checksum(n->local_ip6, src_ip6, IP6_NH_ICMPV6, rep, ilen);
+        wr_be16(rep + 2, ck);
+        send_ip6_pkt(n, src_mac, src_ip6, IP6_NH_ICMPV6, rep, ilen);
+    }
+}
+
+static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_ip6[16],
+                       const uint8_t *tcp, size_t tlen)
+{
+    if (tlen < 20) return;
+    uint16_t sport = rd_be16(tcp + 0);
+    uint16_t dport = rd_be16(tcp + 2);
+    uint32_t seq   = rd_be32(tcp + 4);
+    uint8_t doff   = (uint8_t)((tcp[12] >> 4) * 4);
+    uint8_t flags  = tcp[13];
+    if (doff < 20 || doff > tlen) return;
+    const uint8_t *data = tcp + doff;
+    size_t dlen = tlen - doff;
+
+    int cid = -1, free_id = -1;
+    for (int i = 0; i < WC_NCM_MAX_TCP; i++) {
+        if (n->conns[i].used && n->conns[i].peer_port == sport && n->conns[i].local_port == dport) {
+            cid = i; break;
+        }
+        if (!n->conns[i].used && free_id < 0) free_id = i;
+    }
+
+    if ((flags & TCP_SYN) && !(flags & TCP_ACK)) {
+        if (cid < 0) cid = free_id;
+        if (cid < 0) return;
+        wc_tcp_conn_t *c = &n->conns[cid];
+        memset(c, 0, sizeof *c);
+        c->used = 1;
+        memcpy(c->peer_ip6, src_ip6, 16);
+        memcpy(c->peer_mac, src_mac, 6);
+        c->peer_port = sport;
+        c->local_port = dport;
+        c->tx_seq = 0x10000U + (uint32_t)(cid * 1000);
+        c->rx_ack = seq + 1;
+        c->established = 1;
+        wc_log("NCM TCP SYN accepted: cid=%d peer_port=%u -> local_port=%u", cid, sport, dport);
+        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, dport, 1);
+        send_tcp_seg(n, c, TCP_SYN | TCP_ACK, NULL, 0);
+        return;
+    }
+    if (cid < 0) return;
+    wc_tcp_conn_t *c = &n->conns[cid];
+    if (flags & TCP_RST) {
+        c->used = 0;
+        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, dport, 0);
+        return;
+    }
+    if (dlen > 0) {
+        if (seq == c->rx_ack) {
+            c->rx_ack += (uint32_t)dlen;
+            send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+            if (n->tcp_rx) n->tcp_rx(n->tcp_ctx, cid, dport, data, dlen);
+        } else {
+            send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+        }
+    }
+    if ((flags & TCP_FIN) && (seq + (uint32_t)dlen == c->rx_ack)) {
+        c->rx_ack++;
+        send_tcp_seg(n, c, TCP_FIN | TCP_ACK, NULL, 0);
+        c->used = 0;
+        if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, dport, 0);
+    }
+}
+
+static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
+{
+    if (len < 14 + 40) return;
+    if (rd_be16(eth + 12) != ETH_P_IPV6) return;
+    const uint8_t *src_mac = eth + 6;
+    const uint8_t *ip = eth + 14;
+    if ((ip[0] >> 4) != 6) return;
+    uint16_t plen = rd_be16(ip + 4);
+    uint8_t nh = ip[6];
+    if (14 + 40 + (size_t)plen > len) return;
+    const uint8_t *src_ip6 = ip + 8;
+    const uint8_t *payload = ip + 40;
+
+    if (!n->peer_known && src_ip6[0] == 0xFE && src_ip6[1] == 0x80) {
+        memcpy(n->peer_mac, src_mac, 6);
+        memcpy(n->peer_ip6, src_ip6, 16);
+        n->peer_known = 1;
+        wc_log("NCM peer IPv6 discovered: mac=%02x:%02x:%02x:%02x:%02x:%02x",
+               src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+    }
+    if (nh == IP6_NH_ICMPV6) {
+        handle_icmpv6(n, src_mac, src_ip6, payload, plen);
+    } else if (nh == IP6_NH_TCP) {
+        handle_tcp(n, src_mac, src_ip6, payload, plen);
+    } else if (nh == IP6_NH_UDP && plen >= 8) {
+        uint16_t sp = rd_be16(payload + 0);
+        uint16_t dp = rd_be16(payload + 2);
+        uint16_t ul = rd_be16(payload + 4);
+        if (ul >= 8 && ul <= plen) {
+            if (dp == 5353 && ul >= 20 && (payload[10] & 0x80) == 0) {
+                /* Incoming mDNS query -> immediately announce _airplay._tcp.local:7000 */
+                wc_ncm_send_mdns_announce(n, 7000);
+            }
+            if (n->udp_rx) {
+                n->udp_rx(n->udp_ctx, sp, dp, payload + 8, ul - 8);
+            }
+        }
+    }
+}
+
+int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len)
+{
+    if (!n || len < 12) return -1;
+    if (rd_le32(ntb + 0) != NTH16_SIG) return -1;
+    size_t block_len = rd_le16(ntb + 8);
+    if (block_len == 0) block_len = len; /* Per CDC-NCM spec: 0 means full USB transfer length */
+    uint16_t ndp_off = rd_le16(ntb + 10);
+    if (block_len > len || ndp_off < 12) return -1;
+
+    int frames = 0;
+    for (int hops = 0; ndp_off != 0 && hops < 16; hops++) {
+        if ((size_t)ndp_off + 12 > block_len) break;
+        uint32_t sig = rd_le32(ntb + ndp_off);
+        if (sig != NDP16_SIG && sig != 0x314D434EU) break; /* NCM0 or NCM1 */
+        uint16_t ndp_len = rd_le16(ntb + ndp_off + 4);
+        uint16_t next_ndp = rd_le16(ntb + ndp_off + 6);
+        if (ndp_len < 12 || (size_t)ndp_off + ndp_len > block_len) break;
+        for (size_t o = (size_t)ndp_off + 8; o + 4 <= (size_t)ndp_off + ndp_len; o += 4) {
+            uint16_t d_idx = rd_le16(ntb + o);
+            uint16_t d_len = rd_le16(ntb + o + 2);
+            if (d_idx == 0 && d_len == 0) break;
+            if ((size_t)d_idx + d_len <= block_len) {
+                handle_eth_frame(n, ntb + d_idx, d_len);
+                frames++;
+            }
+        }
+        ndp_off = next_ndp;
+    }
+    return frames;
+}
+
+/* ---------- Offline Self-Test: NTB16 + IPv6 NDP + mDNS + TCP Handshake + Data ---------- */
+typedef struct {
+    int tx_count;
+    uint8_t last_ntb[2048];
+    size_t last_len;
+    char rx_tcp[128];
+} ncm_mock_t;
+
+static int mock_ncm_tx(void *ctx, const uint8_t *ntb, size_t len)
+{
+    ncm_mock_t *m = (ncm_mock_t *)ctx;
+    m->tx_count++;
+    if (len <= sizeof m->last_ntb) {
+        memcpy(m->last_ntb, ntb, len);
+        m->last_len = len;
+    }
+    return 0;
+}
+
+static void mock_tcp_rx(void *ctx, int cid, uint16_t dport, const uint8_t *data, size_t len)
+{
+    (void)cid; (void)dport;
+    ncm_mock_t *m = (ncm_mock_t *)ctx;
+    size_t cp = (len < sizeof(m->rx_tcp) - 1) ? len : (sizeof(m->rx_tcp) - 1);
+    memcpy(m->rx_tcp, data, cp);
+    m->rx_tcp[cp] = 0;
+}
+
+int wc_ncm_selftest(void)
+{
+    static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x00, 0x01, 0x02 };
+    static const uint8_t ph_mac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
+    uint8_t ph_ip6[16];
+    mac_to_eui64_ll(ph_mac, ph_ip6);
+
+    ncm_mock_t mk;
+    memset(&mk, 0, sizeof mk);
+    wc_ncm_t n;
+    wc_ncm_init(&n, hu_mac, 16384, mock_ncm_tx, &mk, mock_tcp_rx, &mk, NULL, NULL);
+
+    /* 1. mDNS announce packs valid NTB16 <= 16384B */
+    if (wc_ncm_send_mdns_announce(&n, 7000) != 0 || mk.tx_count != 1 || rd_le32(mk.last_ntb) != NTH16_SIG)
+        return -1;
+
+    /* 2. Build a phone -> HU TCP SYN wrapped in NTB16 and feed wc_ncm_on_ntb */
+    wc_ncm_t peer;
+    ncm_mock_t pmk;
+    memset(&pmk, 0, sizeof pmk);
+    wc_ncm_init(&peer, ph_mac, 16384, mock_ncm_tx, &pmk, NULL, NULL, NULL, NULL);
+
+    uint8_t syn_seg[20];
+    memset(syn_seg, 0, sizeof syn_seg);
+    wr_be16(syn_seg + 0, 50000);
+    wr_be16(syn_seg + 2, 7000);
+    wr_be32(syn_seg + 4, 100);
+    syn_seg[12] = (20 / 4) << 4;
+    syn_seg[13] = TCP_SYN;
+    wr_be16(syn_seg + 14, 16384);
+    wr_be16(syn_seg + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, syn_seg, 20));
+    send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, syn_seg, 20);
+    if (wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len) != 1 || !n.conns[0].established)
+        return -2;
+
+    /* 3. Phone sends "GET /info" over established TCP -> HU receives exact bytes */
+    const char *req = "GET /info RTSP/1.0\r\n";
+    uint8_t dseg[64];
+    memset(dseg, 0, 20);
+    wr_be16(dseg + 0, 50000);
+    wr_be16(dseg + 2, 7000);
+    wr_be32(dseg + 4, 101);
+    wr_be32(dseg + 8, n.conns[0].tx_seq);
+    dseg[12] = (20 / 4) << 4;
+    dseg[13] = TCP_ACK | TCP_PSH;
+    wr_be16(dseg + 14, 16384);
+    memcpy(dseg + 20, req, strlen(req));
+    wr_be16(dseg + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, dseg, 20 + strlen(req)));
+    send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, dseg, 20 + strlen(req));
+    if (wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len) != 1 || strcmp(mk.rx_tcp, req) != 0)
+        return -3;
+
+    /* 4. HU sends response back via wc_ncm_tcp_send */
+    if (wc_ncm_tcp_send(&n, 0, (const uint8_t *)"RTSP/1.0 200 OK\r\n", 17) != 0)
+        return -4;
+    return 0;
+}

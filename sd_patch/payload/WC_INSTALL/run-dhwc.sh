@@ -3,24 +3,35 @@
 # Inherits unique DH_SESSION=<token> so arbiter STOPPING guarantees zero leftover processes.
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
 D=$(cd "$(dirname "$0")" && pwd)
-LOG=$D/dhwc.log
+LOG=${DHWC_LOG:-$D/dhwc.log}
 export DHWC_LOG=$LOG
+export AAHU_HUD_MODE=wc
+export AAHU_HUD_LOG=$D/hud.log
+# Enable stock cluster media (track/artist/playlist on 0x0114+0x048F) when audio is wired (not BT),
+# while aa-hud.py permanently yields to any active stock BT/Radio/DMB source so HUD icons never blink!
+if [ "${WC_BT_AUDIO:-0}" = "0" ] && [ "${WC_CLUSTER_MEDIA:-1}" != "0" ]; then
+  export AAHU_CLUSTER_MEDIA=1
+fi
 
 # Rotate dhwc.log at 512KB
-if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null)" -gt 524288 ]; then
-  cp -f "$LOG" "$LOG.old" 2>/dev/null && : > "$LOG"
+if [ -f "$LOG" ]; then
+  SZ=$(wc -c < "$LOG" 2>/dev/null)
+  [ "${SZ:-0}" -gt 524288 ] 2>/dev/null && cp -f "$LOG" "$LOG.old" 2>/dev/null && : > "$LOG"
 fi
 
 # Ensure MFi and lockdown directories have strict 0700 permissions (never exported in logs!)
-mkdir -p "$D/mfi" "$D/lockdown" 2>/dev/null || true
-chmod 700 "$D/mfi" "$D/lockdown" 2>/dev/null || true
-
-# Optional one-time import of user-provided MFi credentials from SD card (strict 0600, zero secrets in repo)
-for f in accessory.p7b accessory.pk8; do
-  if [ -f "/navi/WC_INSTALL/mfi/$f" ] && [ ! -f "$D/mfi/$f" ]; then
-    cp "/navi/WC_INSTALL/mfi/$f" "$D/mfi/.$f.tmp" 2>/dev/null && chmod 600 "$D/mfi/.$f.tmp" 2>/dev/null && mv -f "$D/mfi/.$f.tmp" "$D/mfi/$f" 2>/dev/null || true
-  fi
-done
+(
+  umask 077
+  mkdir -p "$D/mfi" "$D/lockdown" 2>/dev/null || true
+  chmod 700 "$D/mfi" "$D/lockdown" 2>/dev/null || true
+  for f in accessory.p7b accessory.pk8; do
+    if [ -f "/navi/WC_INSTALL/mfi/$f" ] && [ ! -f "$D/mfi/$f" ]; then
+      cp "/navi/WC_INSTALL/mfi/$f" "$D/mfi/.$f.tmp.$$" 2>/dev/null && \
+        chmod 600 "$D/mfi/.$f.tmp.$$" 2>/dev/null && \
+        mv -f "$D/mfi/.$f.tmp.$$" "$D/mfi/$f" 2>/dev/null || rm -f "$D/mfi/.$f.tmp.$$" 2>/dev/null
+    fi
+  done
+)
 
 # Safe optional config loader (BOM-safe, syntax-checked via sh -n)
 load_conf() {
@@ -38,6 +49,34 @@ load_conf() {
 load_conf "$D/wc.conf"
 load_conf /navi/WC_INSTALL/wc.conf
 
+# Discover X11 DISPLAY/XAUTHORITY (same as run-dhcp.sh) so dh-ui.py wc & video sink attach to :0
+export DISPLAY=:0
+for app in AppHomeMenu UIStateManagerDaemon AppStandBy; do
+  P=$(pidof "$app" 2>/dev/null | cut -d' ' -f1)
+  [ -n "$P" ] && [ -r "/proc/$P/environ" ] || continue
+  XA=$(tr '\0' '\n' < "/proc/$P/environ" 2>/dev/null | sed -n 's/^XAUTHORITY=//p' | head -n 1)
+  [ -n "$XA" ] && export XAUTHORITY="$XA" && break
+done
+[ -z "${XAUTHORITY:-}" ] && [ -r /home/meego/.Xauthority ] && export XAUTHORITY=/home/meego/.Xauthority
+
+# Auto-detect touchscreen event device (same proven awk as run-dhcp.sh, never hardcode event0)
+EV=${WC_TOUCH:-$(awk '
+  /^N: Name=/{n=($0 ~ /[Tt]ablet|[Tt]ouch|[Mm]xt|[Aa]tmel|TRAIS|[Tt]rais|_ts/); ev=""; has_abs=0}
+  /^H: Handlers=/{if(match($0, /event[0-9]+/)) ev=substr($0, RSTART, RLENGTH)}
+  /^B: ABS=/{has_abs=1}
+  /^$/{
+    if(ev != "" && n && first_name == "") first_name=ev
+    if(ev != "" && has_abs && first_abs == "") first_abs=ev
+  }
+  END{
+    if(ev != "" && n && first_name == "") first_name=ev
+    if(ev != "" && has_abs && first_abs == "") first_abs=ev
+    if(first_name != "") print first_name; else if(first_abs != "") print first_abs
+  }
+' /proc/bus/input/devices 2>/dev/null)}
+EV=${EV#/dev/input/}
+TOUCH_DEV="/dev/input/${EV:-event0}"
+
 # Temporarily suppress OEM AppMediaPlayer iPod popup while dhwc owns direct Apple USB
 if [ -d /dev/.udev/rules.d ] || mkdir -p /dev/.udev/rules.d 2>/dev/null; then
   cat > /dev/.udev/rules.d/10-dh-wc-noipod.rules <<'EOF'
@@ -46,16 +85,53 @@ EOF
   command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
 fi
 
+FIFO=/tmp/wc.fifo
+rm -f "$FIFO" 2>/dev/null
+mkfifo -m 0600 "$FIFO" 2>/dev/null || true
+
+UIPID=""
+DAEMON_PID=""
 cleanup() {
+  [ -n "$DAEMON_PID" ] && kill -TERM "$DAEMON_PID" 2>/dev/null || true
+  [ -n "$DAEMON_PID" ] && wait "$DAEMON_PID" 2>/dev/null || true
+  [ -n "$UIPID" ] && kill -TERM "$UIPID" 2>/dev/null || true
+  [ -n "$UIPID" ] && wait "$UIPID" 2>/dev/null || true
   if [ -f /dev/.udev/rules.d/10-dh-wc-noipod.rules ]; then
     rm -f /dev/.udev/rules.d/10-dh-wc-noipod.rules 2>/dev/null
     command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
   fi
-  rm -f /tmp/dhwc-active 2>/dev/null
+  rm -f /tmp/dhwc-active "$FIFO" 2>/dev/null
 }
-trap 'cleanup' EXIT INT TERM
+trap 'cleanup; exit 143' INT TERM
+trap 'cleanup' EXIT
+
+# Launch dh-ui.py in dedicated 'wc' mode (touch, DIS jog, Back 0.65s Siri, [NAV VOL] menu, AppCamera <=40ms)
+if [ -x /usr/bin/python ] && [ -f "$D/dh-ui.py" ]; then
+  /usr/bin/python "$D/dh-ui.py" wc $$ "$FIFO" "$TOUCH_DEV" 1280 720 "$D/dh-ui.log" "$LOG" "${WC_BT_AUDIO:-0}" </dev/null >/dev/null 2>&1 &
+  UIPID=$!
+fi
+
+VID_CMD=""
+[ -x /rw_data/dhcp/cp-video.sh ] && VID_CMD="/rw_data/dhcp/cp-video.sh"
+[ -z "$VID_CMD" ] && [ -x /rw_data/aahu/aa-video.sh ] && VID_CMD="/rw_data/aahu/aa-video.sh"
+[ -z "$VID_CMD" ] && echo "$(date) run-dhwc: WARN no video sink (cp-video.sh/aa-video.sh missing)" >> "$LOG"
+AUD_CMD=""
+[ -x /rw_data/dhcp/cp-audio.sh ] && AUD_CMD="/rw_data/dhcp/cp-audio.sh"
+HUD_CMD=""
+if [ "${WC_HUD:-1}" != "0" ] && [ -x /usr/bin/python ] && [ -f "$D/aa-hud.py" ]; then
+  HUD_CMD="/usr/bin/python $D/aa-hud.py"
+fi
 
 echo $$ > /tmp/dhwc-active
-I2C_ARG=""
-[ "${WC_PROBE_I2C:-0}" = "1" ] && I2C_ARG="--probe-i2c"
-exec "$D/dhwc" $I2C_ARG -s /tmp/dhwc-status.txt -m "$D/mfi" >> "$LOG" 2>&1
+set -- -p "${WC_DPI:-180}" -s /tmp/dhwc-status.txt -m "$D/mfi" -l "$D/lockdown" -P "$FIFO"
+[ "${WC_PROBE_I2C:-0}" = "1" ] && set -- --probe-i2c "$@"
+[ -n "$VID_CMD" ] && set -- "$@" -V "$VID_CMD"
+[ -n "$AUD_CMD" ] && set -- "$@" -A "$AUD_CMD"
+[ -n "$HUD_CMD" ] && set -- "$@" -H "$HUD_CMD"
+
+"$D/dhwc" "$@" >> "$LOG" 2>&1 &
+DAEMON_PID=$!
+wait "$DAEMON_PID"
+RC=$?
+DAEMON_PID=""
+exit "$RC"

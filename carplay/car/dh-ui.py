@@ -2954,11 +2954,11 @@ def _cp_log_has_live_phone(path):
         lines = raw.splitlines()
         start_idx = 0
         for i, ln in enumerate(lines):
-            if ('start from ' in ln) or ('waiting for CarLinkit dongle' in ln):
+            if ('start from ' in ln) or ('waiting for CarLinkit dongle' in ln) or ('dhwc starting' in ln):
                 start_idx = i
         plugged = False
         for ln in lines[start_idx:]:
-            if re.search(r'\bdongle command 3\b', ln) or ('phone unplugged' in ln) or ('phone disconnected' in ln) or ('session ended' in ln):
+            if re.search(r'\bdongle command 3\b', ln) or ('phone unplugged' in ln) or ('phone disconnected' in ln) or (MODE == 'wc' and 'session ended' in ln):
                 plugged = False
             elif ('phone plugged' in ln) or ('carplay connected' in ln) or ('phase 8 (streaming)' in ln):
                 plugged = True
@@ -2967,7 +2967,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.2.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
+    log('starting R1.3.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         1 if VOL_MENU_ENABLED else 0))
 
@@ -3351,7 +3351,7 @@ def main():
     initial_wins = set(query_tree())
     tagged_vaapi = set()
     win_cls_cache = {}
-    tailer = LogTailer(DAEMON_LOG) if MODE == 'cp' else None
+    tailer = LogTailer(DAEMON_LOG) if MODE in ('cp', 'wc') else None
 
     if MODE in ('aa', 'cp', 'wc'):
         mw = threading.Thread(target=mic_watch_loop)
@@ -3384,7 +3384,7 @@ def main():
     last_usb_check = 0.0
     was_connected = False
     prev_connected = False
-    auto_activate_pending = (MODE == 'cp' and _cp_log_has_live_phone(DAEMON_LOG))
+    auto_activate_pending = (MODE in ('cp', 'wc') and _cp_log_has_live_phone(DAEMON_LOG))
     camera_resume_pending = False
     camera_resume_at = 0.0
     camera_exit_cls = ''
@@ -3624,14 +3624,14 @@ def main():
                 for line in tailer.poll_lines():
                     if re.search(r'\bdongle command 3\b', line):
                         cp_ev = 'exit_manual'
-                    elif ('phone unplugged' in line) or ('phone disconnected' in line) or ('session ended' in line):
+                    elif ('phone unplugged' in line) or ('phone disconnected' in line) or (MODE == 'wc' and 'session ended' in line):
                         cp_ev = 'unplugged'
                     elif ('phone plugged' in line) or ('carplay connected' in line) or ('phase 8 (streaming)' in line):
                         cp_ev = 'plugged'
             cp_exit_requested = (cp_ev in ('exit_manual', 'unplugged'))
             cp_exit_manual = (cp_ev == 'exit_manual')
             cp_phone_plugged = (cp_ev == 'plugged')
-            if cp_exit_requested and MODE == 'cp':
+            if cp_exit_requested and MODE in ('cp', 'wc'):
                 # Clear pending auto-activate / camera-resume immediately before any early continue!
                 auto_activate_pending = False
                 camera_resume_pending = False
@@ -3640,7 +3640,7 @@ def main():
                     aa_manual_exit = True
                 else:
                     cp_unplug_ts = time.time()
-            elif cp_phone_plugged and MODE == 'cp':
+            elif cp_phone_plugged and MODE in ('cp', 'wc'):
                 # Clear aa_manual_exit on fresh phone reconnect (>=5s after disconnect/unplug) so CarPlay auto-switches like AA
                 if cp_unplug_ts > 0.0 and (time.time() - cp_unplug_ts >= 5.0):
                     aa_manual_exit = False
@@ -3783,7 +3783,7 @@ def main():
                             cur_vr_wins.append(w)
                             if seen_marker:
                                 vr_above_marker = True
-                        elif (c_cls == 'AppMediaPlayer' or c_name == 'AppMediaPlayer') and MODE != 'aa':
+                        elif (c_cls == 'AppMediaPlayer' or c_name == 'AppMediaPlayer') and MODE == 'cp':
                             stock_media_up = True
                         if attr.width >= SCR_W and attr.height >= SCR_H:
                             cur_stock_full.append(w)
@@ -3825,7 +3825,7 @@ def main():
 
             home_up = (top_stock_cls == 'AppHomeMenu')
             prev_real_video = real_video
-            if cp_phone_plugged and MODE == 'cp' and (not aa_manual_exit) and (not user_active) and (not stock_media_up) and (not camera_resume_pending):
+            if cp_phone_plugged and MODE in ('cp', 'wc') and (not aa_manual_exit) and (not user_active) and (not stock_media_up) and (not camera_resume_pending):
                 auto_activate_pending = True
 
             # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera):
