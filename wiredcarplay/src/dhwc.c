@@ -41,6 +41,8 @@ extern char **environ;
 
 volatile int g_running = 1;
 static volatile int g_video_shown = 0; /* FAIL CLOSED until xwin_thread verifies !AppCamera && DHSwitchHostWC! */
+static volatile int g_vid_hide_req = 0; /* Set BEFORE g_vid.lock by xwin_thread for instant <=20ms AppCamera abort */
+static volatile int g_vid_close_req = 0; /* Set on unexpected RTSP :7000 close to stop frozen video outside g_sess_lock */
 static volatile int g_wait_idr = 1;
 static volatile int g_need_kf = 0;
 static volatile int g_night_mode = 0;
@@ -50,6 +52,7 @@ static const char *mfi_dir = "/rw_data/dhwc/mfi";
 static const char *lockdown_dir = "/rw_data/dhwc/lockdown";
 static const char *video_cmd = NULL;
 static const char *audio_cmd = NULL;
+static const char *mix_cmd = NULL;
 static const char *mic_cmd = NULL;
 static const char *hud_cmd = NULL;
 static const char *ctrl_fifo = NULL;
@@ -154,7 +157,14 @@ typedef struct {
 
 static wc_pipe_t g_vid = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
 static wc_pipe_t g_aud = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_mix = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
 static wc_pipe_t g_hud = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
+static volatile int g_mix_on = 0;
+static uint64_t g_aud_last_ms = 0;
+static int g_aud_sr = 0;
+static int g_aud_ch = 0;
+static int g_vid_drop_streak = 0;
+static int g_w4_stall_retries = 0;
 
 static void reap_pgrp(pid_t p)
 {
@@ -212,6 +222,11 @@ static int pipe_ensure_locked(wc_pipe_t *wp, const char *cmd)
     close(pfd[0]);
     fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
     fcntl(pfd[1], F_SETFL, O_NONBLOCK);
+#ifdef F_SETPIPE_SZ
+    (void)fcntl(pfd[1], F_SETPIPE_SZ, 262144);
+#else
+    (void)fcntl(pfd[1], 1031, 262144); /* Linux 2.6.35+ F_SETPIPE_SZ */
+#endif
     wp->fd = pfd[1];
     wp->pid = pid;
     return 0;
@@ -224,8 +239,8 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
     pid_t dead_pid = -1;
     int dropped = 0;
     pthread_mutex_lock(&wp->lock);
-    /* Check g_video_shown INSIDE wp->lock so decoder can NEVER respawn right after AppCamera closes it! */
-    if (require_shown && !g_video_shown) {
+    /* Check g_video_shown & g_vid_hide_req INSIDE wp->lock so decoder can NEVER respawn right after AppCamera closes it! */
+    if (require_shown && (!g_video_shown || g_vid_hide_req)) {
         pthread_mutex_unlock(&wp->lock);
         return -1;
     }
@@ -236,7 +251,7 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
     size_t off = 0;
     uint64_t end_ms = wc_mono_ms() + max_wait_ms;
     while (off < len && g_running && wp->fd >= 0) {
-        if (require_shown && !g_video_shown) { dropped = 1; break; }
+        if (require_shown && (!g_video_shown || g_vid_hide_req)) { dropped = 1; break; }
         ssize_t w = write(wp->fd, data + off, len - off);
         if (w > 0) { off += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
@@ -246,7 +261,13 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
             struct pollfd pfd = { wp->fd, POLLOUT, 0 };
             int rem = (int)(end_ms - now);
             if (rem > 20) rem = 20;
-            if (poll(&pfd, 1, rem) <= 0) { dropped = 1; break; }
+            int pr = poll(&pfd, 1, rem);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                dropped = 1;
+                break;
+            }
+            if (pr == 0) continue; /* re-check g_vid_hide_req & end_ms every <=20ms! */
             if (pfd.revents & (POLLERR | POLLHUP)) {
                 close(wp->fd); wp->fd = -1;
                 dead_pid = wp->pid; wp->pid = -1;
@@ -273,12 +294,24 @@ static void live_hud_emit(void *ctx, const char *line)
     if (hud_cmd && line) pipe_write_nb(&g_hud, hud_cmd, (const uint8_t *)line, strlen(line), 25, 0);
 }
 
+static void mix_set(int on)
+{
+    if (!mix_cmd || !mix_cmd[0]) return;
+    if (on && !g_mix_on) {
+        if (pipe_write_nb(&g_mix, mix_cmd, (const uint8_t *)"on 0\n", 5, 25, 0) == 0)
+            g_mix_on = 1;
+    } else if (!on && g_mix_on) {
+        g_mix_on = 0;
+        pipe_write_nb(&g_mix, mix_cmd, (const uint8_t *)"off 0\n", 6, 25, 0);
+    }
+}
+
 static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_idr)
 {
     (void)ctx;
     if (!video_cmd) return;
     pthread_mutex_lock(&g_vid.lock);
-    int shown = g_video_shown;
+    int shown = g_video_shown && !g_vid_hide_req;
     int need_idr = g_wait_idr;
     if (shown && need_idr && is_idr) {
         g_wait_idr = 0;
@@ -286,20 +319,54 @@ static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_i
     }
     pthread_mutex_unlock(&g_vid.lock);
     if (!shown || need_idr) return;
-    /* Give IDR keyframes 150ms (allows cp-video.sh initial spawn + large IDR), P-frames 25ms */
-    if (pipe_write_nb(&g_vid, video_cmd, annexb, len, is_idr ? 150 : 25, 1) != 0) {
+    /* Give IDR keyframes 400ms (Atom decoder spawn + large IDR), P-frames 200ms; AppCamera aborts in <=20ms via g_vid_hide_req */
+    int wrc = pipe_write_nb(&g_vid, video_cmd, annexb, len, is_idr ? 400 : 200, 1);
+    if (wrc == 0) {
+        pthread_mutex_lock(&g_vid.lock);
+        g_vid_drop_streak = 0;
+        pthread_mutex_unlock(&g_vid.lock);
+    } else {
         /* Any partial/dropped frame forces wait for next clean IDR keyframe + requests forceKeyFrame! */
+        int restart_dec = 0;
         pthread_mutex_lock(&g_vid.lock);
         g_wait_idr = 1;
+        if (wrc == 1 && ++g_vid_drop_streak >= 5) {
+            g_vid_drop_streak = 0;
+            restart_dec = 1;
+        }
         pthread_mutex_unlock(&g_vid.lock);
+        if (restart_dec) {
+            wc_log("video decoder stalled (5 consecutive write timeouts) -> restarting sink");
+            pipe_close(&g_vid);
+        }
         g_need_kf = 1;
     }
 }
 
 static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
 {
-    (void)ctx;
-    if (audio_cmd) pipe_write_nb(&g_aud, audio_cmd, pcm, len, 15, 0);
+    if (!audio_cmd || !audio_cmd[0] || !pcm || !len) return;
+    int sr = ctx ? *(const int *)ctx : 44100;
+    if (sr < 8000 || sr > 48000) sr = 44100;
+    int ch = (sr <= 24000) ? 1 : 2;
+    int fmt_changed = 0;
+    uint64_t now = wc_mono_ms();
+    pthread_mutex_lock(&g_aud.lock);
+    if (g_aud_sr != sr || g_aud_ch != ch) {
+        fmt_changed = (g_aud.fd >= 0);
+        g_aud_sr = sr;
+        g_aud_ch = ch;
+    }
+    g_aud_last_ms = now;
+    pthread_mutex_unlock(&g_aud.lock);
+    if (fmt_changed) {
+        wc_log("audio format changed -> restarting sink (%dHz %dch)", sr, ch);
+        pipe_close(&g_aud);
+    }
+    mix_set(1);
+    char acmd[512];
+    snprintf(acmd, sizeof acmd, "%s %d %d", audio_cmd, sr, ch);
+    pipe_write_nb(&g_aud, acmd, pcm, len, 15, 0);
 }
 
 /* ---------- X11 Visibility & AppCamera Safety Monitor (kills decoder immediately on reverse/HOME!) ---------- */
@@ -376,22 +443,27 @@ static void *xwin_thread(void *arg)
             xfree(kids);
         }
         int want = (!cam_up) && host_up;
+        /* Set g_vid_hide_req BEFORE taking g_vid.lock so any blocked video write aborts in <=20ms for AppCamera! */
+        if (!want) g_vid_hide_req = 1;
         pthread_mutex_lock(&g_vid.lock);
         int cur_shown = g_video_shown;
         if (!want && cur_shown) {
             /* Set g_video_shown=0 under g_vid.lock BEFORE reaping so live_video_cb cannot respawn! */
             g_video_shown = 0;
             g_wait_idr = 1;
+            g_vid_drop_streak = 0;
             pthread_mutex_unlock(&g_vid.lock);
             pipe_close(&g_vid);
             wc_log("xwin: video hidden (%s) -> decoder stopped immediately", cam_up ? "AppCamera" : "host unmapped");
         } else if (want && !cur_shown) {
+            g_vid_hide_req = 0;
             g_wait_idr = 1;
             g_video_shown = 1;
             pthread_mutex_unlock(&g_vid.lock);
             g_need_kf = 1; /* Request immediate IDR keyframe on return from AppCamera/HOME! */
             wc_log("xwin: DHSwitchHostWC active -> video enabled (requesting IDR)");
         } else {
+            if (want) g_vid_hide_req = 0;
             pthread_mutex_unlock(&g_vid.lock);
         }
         usleep(40000);
@@ -839,10 +911,15 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
             s->rtsp_conn_id = conn_id;
             s->ap.rx_buf.n = 0;
         } else if (s->rtsp_conn_id == conn_id) {
+            int was_streaming = s->ap.streaming;
             s->rtsp_conn_id = -1;
             s->ap.rx_buf.n = 0;
             s->ap.streaming = 0;
             s->mic_want = 0;
+            if (was_streaming) {
+                wc_log("AirPlay RTSP :7000 closed without TEARDOWN -> session ended");
+                g_vid_close_req = 1;
+            }
         }
     } else if (dport == s->ap.event_port) {
         if (is_open) {
@@ -884,13 +961,16 @@ static void live_ncm_tcp_rx(void *ctx, int conn_id, uint16_t dport, const uint8_
 static void *mic_uplink_thread(void *arg)
 {
     live_sess_t *s = (live_sess_t *)arg;
+    unsigned backoff_ms = 500;
     while (g_running && !s->abort) {
         if (!s->mic_want || !mic_cmd || !mic_cmd[0]) {
+            backoff_ms = 500;
             usleep(100000);
             continue;
         }
         int pfd[2];
         if (pipe(pfd) != 0) { usleep(250000); continue; }
+        uint64_t t_spawn = wc_mono_ms();
         pid_t pid = fork();
         if (pid == 0) {
             setpgid(0, 0);
@@ -900,6 +980,7 @@ static void *mic_uplink_thread(void *arg)
             if (pfd[1] > 1) close(pfd[1]);
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); if (dn > 2) close(dn); }
+            for (int fd = 3; fd < 64; fd++) close(fd);
             char *av[4] = { "/bin/sh", "-c", (char *)mic_cmd, NULL };
             execve("/bin/sh", av, environ);
             _exit(127);
@@ -913,6 +994,7 @@ static void *mic_uplink_thread(void *arg)
 
         uint8_t buf[640]; /* 20ms @ 16kHz 16-bit mono = 320 samples = 640 bytes */
         size_t got = 0;
+        uint32_t sent_frames = 0;
         while (g_running && !s->abort && s->mic_want) {
             struct pollfd pf = { pfd[0], POLLIN, 0 };
             int pr = poll(&pf, 1, 100);
@@ -926,6 +1008,7 @@ static void *mic_uplink_thread(void *arg)
                 pthread_mutex_lock(&g_sess_lock);
                 if (s->active && s->ap.mic_active) {
                     wc_airplay_send_mic_pcm(&s->ap, buf, got);
+                    sent_frames++;
                 }
                 pthread_mutex_unlock(&g_sess_lock);
                 got = 0;
@@ -933,8 +1016,14 @@ static void *mic_uplink_thread(void *arg)
         }
         close(pfd[0]);
         reap_pgrp(pid);
-        wc_log("wired mic stopped (pid=%d)", (int)pid);
-        if (s->mic_want) usleep(500000);
+        uint64_t dur = wc_mono_ms() - t_spawn;
+        wc_log("wired mic stopped (pid=%d frames=%u dur=%llums)", (int)pid, sent_frames, (unsigned long long)dur);
+        if (s->mic_want && g_running && !s->abort) {
+            if (sent_frames > 0 || dur >= 2000) backoff_ms = 500;
+            else if (backoff_ms < 3000) { backoff_ms *= 2; if (backoff_ms > 3000) backoff_ms = 3000; }
+            for (unsigned w = 0; w < backoff_ms / 100 && g_running && !s->abort && s->mic_want; w++)
+                usleep(100000);
+        }
     }
     return NULL;
 }
@@ -984,6 +1073,7 @@ static void *iap2_control_thread(void *arg)
 {
     live_sess_t *s = (live_sess_t *)arg;
     int attempt = 0;
+    int backoff_s = 3;
     while (g_running && !s->abort) {
         attempt++;
         wc_mux_init(&s->mux, live_mux_usb_wr, live_mux_usb_rd, s, &s->abort);
@@ -991,21 +1081,24 @@ static void *iap2_control_thread(void *arg)
 
         int carkit_port = 0, carkit_ssl = 0;
         if (wc_lockdown_start_carkit(&s->mux, lockdown_dir, s->serial, &carkit_port, &carkit_ssl) != 0) {
-            wc_log("iAP2 control attempt %d: lockdownd StartService(carkit) failed -> retrying in 3s", attempt);
+            wc_log("iAP2 control attempt %d: lockdownd StartService(carkit) failed -> retrying in %ds", attempt, backoff_s);
             wc_mux_close(&s->mux);
-            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            for (int w = 0; w < backoff_s * 10 && g_running && !s->abort; w++) usleep(100000);
+            backoff_s = (backoff_s < 6) ? 6 : (backoff_s < 15) ? 15 : 30;
             continue;
         }
         if (wc_mux_tcp_connect(&s->mux, (uint16_t)carkit_port) != 0) {
-            wc_log("iAP2 control attempt %d: connect carkit:%d failed -> retrying in 3s", attempt, carkit_port);
+            wc_log("iAP2 control attempt %d: connect carkit:%d failed -> retrying in %ds", attempt, carkit_port, backoff_s);
             wc_mux_close(&s->mux);
-            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            for (int w = 0; w < backoff_s * 10 && g_running && !s->abort; w++) usleep(100000);
+            backoff_s = (backoff_s < 6) ? 6 : (backoff_s < 15) ? 15 : 30;
             continue;
         }
         if (carkit_ssl && wc_mux_tls_upgrade(&s->mux, lockdown_dir) != 0) {
-            wc_log("iAP2 control attempt %d: carkit TLS failed -> retrying in 3s", attempt);
+            wc_log("iAP2 control attempt %d: carkit TLS failed -> retrying in %ds", attempt, backoff_s);
             wc_mux_close(&s->mux);
-            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            for (int w = 0; w < backoff_s * 10 && g_running && !s->abort; w++) usleep(100000);
+            backoff_s = (backoff_s < 6) ? 6 : (backoff_s < 15) ? 15 : 30;
             continue;
         }
         wc_log("iAP2 control connected to com.apple.carkit.service:%d (ssl=%d); sending iAP2 Detect",
@@ -1029,6 +1122,7 @@ static void *iap2_control_thread(void *arg)
                     wc_log("iAP2 control stream protocol/auth error -> reconnecting");
                     break;
                 }
+                if (s->iap2.link_up) backoff_s = 3;
             } else if (!s->iap2.link_up && (wc_mono_ms() - last_syn >= 1500)) {
                 wc_iap2_send_syn(&s->iap2);
                 last_syn = wc_mono_ms();
@@ -1039,7 +1133,8 @@ static void *iap2_control_thread(void *arg)
         wc_buf_free(&rxbuf);
         wc_mux_close(&s->mux);
         if (g_running && !s->abort) {
-            for (int w = 0; w < 30 && g_running && !s->abort; w++) usleep(100000);
+            for (int w = 0; w < backoff_s * 10 && g_running && !s->abort; w++) usleep(100000);
+            backoff_s = (backoff_s < 6) ? 6 : (backoff_s < 15) ? 15 : 30;
         }
     }
     return NULL;
@@ -1103,6 +1198,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     char serial[128] = "", mser[32] = "";
     libusb_device_handle *h = open_apple_usb(NULL, serial, sizeof serial, &dd);
     if (!h) {
+        g_w4_stall_retries = 0;
         wc_set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
         return 0;
     }
@@ -1148,12 +1244,19 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             return 1;
         }
         if (rs == -9) {
-            wc_log("iPhone returned USB STALL (rc=-9) on wIndex=4: iOS USB Restricted Mode -> unlock screen (auto-retry in 5s)");
-            restore_stock_udev_if_auth_only();
+            if (probe_once || ++g_w4_stall_retries > 12) {
+                wc_log("iPhone USB STALL (rc=-9) on wIndex=4 persisted (%d attempts) -> stopping safely (replug after unlock)", g_w4_stall_retries);
+                g_w4_stall_retries = 0;
+                restore_stock_udev_if_auth_only();
+                wc_set_status("UNLOCK_PHONE_TIMEOUT");
+                return 1;
+            }
+            wc_log("iPhone returned USB STALL (rc=-9) on wIndex=4: iOS USB Restricted Mode -> unlock screen (retry %d/12 in 5s)", g_w4_stall_retries);
             wc_set_status("UNLOCK_PHONE");
             for (int w = 0; w < 50 && g_running; w++) usleep(100000);
-            return 0; /* Auto-retry once user unlocks iPhone without needing unplug! */
+            return 0; /* Auto-retry up to 12 times (~60s) once user unlocks iPhone! */
         }
+        g_w4_stall_retries = 0;
         switched_w4 = 1;
 
         for (int w = 0; w < 40 && g_running; w++) {
@@ -1180,6 +1283,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         return 1;
     }
 
+    g_w4_stall_retries = 0;
     wc_log("MATCHED CarPlay config=%d (mux_if=%d in=0x%02x out=0x%02x; ncm_ctrl=%d ncm_data=%d alt=%d in=0x%02x out=0x%02x)",
            cfg.cfg_val, cfg.mux_if, cfg.mux_in, cfg.mux_out,
            cfg.ncm_ctrl_if, cfg.ncm_data_if, cfg.ncm_data_alt, cfg.ncm_in, cfg.ncm_out);
@@ -1338,7 +1442,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->ncm.ctrl_srv_cb = live_ncm_ctrl_srv_cb;
             sess->ncm.ctrl_srv_ctx = sess;
             wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
-                            live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, NULL);
+                            live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, &sess->ap.aud_sr);
             sess->ap.event_tx_fn = live_ap_event_tx;
             sess->ap.event_tx_ctx = sess;
             sess->ap.udp_tx_fn = live_ap_udp_tx;
@@ -1375,21 +1479,14 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
 
             uint64_t last_mdns = wc_mono_ms();
             uint64_t last_timing = last_mdns;
+            uint64_t last_int_poll = 0;
+            uint64_t last_kf_ms = 0;
             uint64_t ncm_start_ms = last_mdns;
             int warned_no_ntb = 0;
             uint8_t rxbuf[MAX_USB_BULK];
             uint8_t intbuf[64];
             int errs = 0;
             while (g_running && errs < 20) {
-                /* Drain CDC-NCM Interrupt EP notifications (prevents iPhone Bulk-OUT stall!) */
-                if (cfg.ncm_int_ep) {
-                    int ix = 0;
-                    int ir = U.interrupt_transfer(h, cfg.ncm_int_ep, intbuf, (int)sizeof intbuf, &ix, 5);
-                    if (ir == 0 && ix >= 8) {
-                        wc_log("CDC-NCM INT notify (%dB): type=0x%02x notif=0x%02x val=%02x%02x",
-                               ix, intbuf[0], intbuf[1], intbuf[2], intbuf[3]);
-                    }
-                }
                 int xfer = 0;
                 int br = U.bulk_transfer(h, cfg.ncm_in, rxbuf, (int)sizeof rxbuf, &xfer, 120);
                 if ((br == 0 || br == -7) && xfer > 0) {
@@ -1402,10 +1499,52 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     usleep(50000);
                 }
                 uint64_t now = wc_mono_ms();
-                if (g_need_kf) {
-                    g_need_kf = 0;
+                /* Drain CDC-NCM Interrupt EP only when Bulk-IN is idle OR every 250ms (zero stall during video!) */
+                if (cfg.ncm_int_ep && ((br == -7 && xfer == 0) || (now - last_int_poll >= 250))) {
+                    int ix = 0;
+                    int ir = U.interrupt_transfer(h, cfg.ncm_int_ep, intbuf, (int)sizeof intbuf, &ix, 5);
+                    last_int_poll = now;
+                    if (ir == 0 && ix >= 8) {
+                        wc_log("CDC-NCM INT notify (%dB): type=0x%02x notif=0x%02x val=%02x%02x",
+                               ix, intbuf[0], intbuf[1], intbuf[2], intbuf[3]);
+                    }
+                }
+                /* Reclaim leaked outbound _carplay-ctrl._tcp SYN slot after 5s with no SYN-ACK */
+                pthread_mutex_lock(&g_sess_lock);
+                if (sess->ctrl_conn_id >= 0 && sess->ctrl_conn_id < WC_NCM_MAX_TCP) {
+                    wc_tcp_conn_t *cc = &sess->ncm.conns[sess->ctrl_conn_id];
+                    if (!cc->established && cc->created_ms != 0 && (now - cc->created_ms >= 5000)) {
+                        wc_log("CarPlay ctrl outbound SYN timed out (5s, cid=%d) -> closing slot", sess->ctrl_conn_id);
+                        wc_ncm_tcp_close(&sess->ncm, sess->ctrl_conn_id);
+                        sess->ctrl_conn_id = -1;
+                    }
+                }
+                pthread_mutex_unlock(&g_sess_lock);
+                /* Release plughw:0,0 & MICOM 0x70 speaker mix after 2s audio silence so OEM Navi voice works! */
+                int aud_idle = 0;
+                pthread_mutex_lock(&g_aud.lock);
+                if ((g_aud.fd >= 0 || g_mix_on) && g_aud_last_ms != 0 && (now - g_aud_last_ms >= 2000)) {
+                    aud_idle = 1;
+                }
+                pthread_mutex_unlock(&g_aud.lock);
+                if (aud_idle) {
+                    pipe_close(&g_aud);
+                    mix_set(0);
+                }
+                if (g_vid_close_req) {
+                    g_vid_close_req = 0;
+                    pipe_close(&g_vid);
+                }
+                int wait_idr_now = 0;
+                pthread_mutex_lock(&g_vid.lock);
+                wait_idr_now = (g_video_shown && g_wait_idr);
+                pthread_mutex_unlock(&g_vid.lock);
+                if (g_need_kf || (wait_idr_now && (now - last_kf_ms >= 1500))) {
                     pthread_mutex_lock(&g_sess_lock);
-                    if (sess->ap.streaming) wc_airplay_send_force_keyframe(&sess->ap);
+                    if (sess->ap.streaming && wc_airplay_send_force_keyframe(&sess->ap) == 0) {
+                        g_need_kf = 0;
+                        last_kf_ms = now;
+                    }
                     pthread_mutex_unlock(&g_sess_lock);
                 }
                 if (!sess->ap.streaming && (now - last_mdns >= 2000)) {
@@ -1440,7 +1579,15 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             free(sess);
             pipe_close(&g_vid);
             pipe_close(&g_aud);
+            mix_set(0);
+            pipe_close(&g_mix);
             pipe_close(&g_hud);
+            pthread_mutex_lock(&g_aud.lock);
+            g_aud_last_ms = 0; g_aud_sr = 0; g_aud_ch = 0;
+            pthread_mutex_unlock(&g_aud.lock);
+            pthread_mutex_lock(&g_vid.lock);
+            g_vid_drop_streak = 0;
+            pthread_mutex_unlock(&g_vid.lock);
             wc_log("session ended");
         }
     } else {
@@ -1522,6 +1669,8 @@ int main(int argc, char **argv)
             video_cmd = argv[++i];
         } else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc) {
             audio_cmd = argv[++i];
+        } else if (strcmp(argv[i], "-X") == 0 && i + 1 < argc) {
+            mix_cmd = argv[++i];
         } else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc) {
             mic_cmd = argv[++i];
         } else if (strcmp(argv[i], "-H") == 0 && i + 1 < argc) {
@@ -1597,6 +1746,8 @@ int main(int argc, char **argv)
     if (fifo_started) pthread_join(fifo_th, NULL);
     pipe_close(&g_vid);
     pipe_close(&g_aud);
+    mix_set(0);
+    pipe_close(&g_mix);
     pipe_close(&g_hud);
     wc_mfi_free(&mfi);
     wc_log("dhwc exited cleanly");

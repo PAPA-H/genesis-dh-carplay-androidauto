@@ -543,8 +543,8 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
     bpw_t w;
     bpw_init(&w);
 
-    /* Display dictionary */
-    int dk[9], dv[9];
+    /* Display dictionary (exact 8 keys, zero orphan objects) */
+    int dk[8], dv[8];
     dk[0] = bpw_str(&w, "widthPixels");        dv[0] = bpw_uint(&w, (uint64_t)ap->width);
     dk[1] = bpw_str(&w, "heightPixels");       dv[1] = bpw_uint(&w, (uint64_t)ap->height);
     dk[2] = bpw_str(&w, "widthPhysical");      dv[2] = bpw_uint(&w, (uint64_t)phys_w);
@@ -553,39 +553,50 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
     dk[5] = bpw_str(&w, "primaryInputDevice"); dv[5] = bpw_uint(&w, 1); /* Touchscreen */
     dk[6] = bpw_str(&w, "features");           dv[6] = bpw_uint(&w, 14); /* Knobs+LowFidelity+HighFidelity Touch */
     dk[7] = bpw_str(&w, "uuid");               dv[7] = bpw_str(&w, UUID_DISPLAY);
-    dk[8] = bpw_str(&w, "EDID");               dv[8] = bpw_data(&w, NULL, 0);
     int disp_dict = bpw_dict(&w, dk, dv, 8);
     int displays_arr = bpw_array(&w, &disp_dict, 1);
 
-    /* Audio formats (R22 exact bitmasks: 0x0800 = 44.1kHz 16-bit stereo out, 0x0010 = 16kHz 16-bit mono in!) */
-    int af_arr[3];
+    /* Audio formats (R22 exact bitmasks, aligned 1:1 with actual output/mic handlers!) */
+    int af_arr[5];
     int af_cnt = 0;
     if (!ap->bt_audio_only) {
-        int ak0[4], av0[4];
+        int ak0[3], av0[3];
         ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 100);
         ak0[1] = bpw_str(&w, "audioType");          av0[1] = bpw_str(&w, "default");
         ak0[2] = bpw_str(&w, "audioOutputFormats"); av0[2] = bpw_uint(&w, 0x00000800ULL); /* 44.1kHz 16b stereo */
-        ak0[3] = bpw_str(&w, "audioInputFormats");  av0[3] = bpw_uint(&w, 0x00000010ULL); /* 16kHz 16b mono */
-        af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 4);
+        af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 3);
 
-        int ak1[4], av1[4];
+        int ak1[3], av1[3];
         ak1[0] = bpw_str(&w, "type");               av1[0] = bpw_uint(&w, 100);
         ak1[1] = bpw_str(&w, "audioType");          av1[1] = bpw_str(&w, "media");
         ak1[2] = bpw_str(&w, "audioOutputFormats"); av1[2] = bpw_uint(&w, 0x00000800ULL);
-        ak1[3] = bpw_str(&w, "audioInputFormats");  av1[3] = bpw_uint(&w, 0x00000010ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak1, av1, 4);
+        af_arr[af_cnt++] = bpw_dict(&w, ak1, av1, 3);
 
-        int ak2[3], av2[3];
-        ak2[0] = bpw_str(&w, "type");               av2[0] = bpw_uint(&w, 101);
-        ak2[1] = bpw_str(&w, "audioType");          av2[1] = bpw_str(&w, "default");
+        int ak2[4], av2[4];
+        ak2[0] = bpw_str(&w, "type");               av2[0] = bpw_uint(&w, 100);
+        ak2[1] = bpw_str(&w, "audioType");          av2[1] = bpw_str(&w, "speechRecognition");
         ak2[2] = bpw_str(&w, "audioOutputFormats"); av2[2] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak2, av2, 3);
+        ak2[3] = bpw_str(&w, "audioInputFormats");  av2[3] = bpw_uint(&w, 0x00000010ULL); /* 16kHz 16b mono */
+        af_arr[af_cnt++] = bpw_dict(&w, ak2, av2, 4);
+
+        int ak3[4], av3[4];
+        ak3[0] = bpw_str(&w, "type");               av3[0] = bpw_uint(&w, 100);
+        ak3[1] = bpw_str(&w, "audioType");          av3[1] = bpw_str(&w, "telephony");
+        ak3[2] = bpw_str(&w, "audioOutputFormats"); av3[2] = bpw_uint(&w, 0x00000800ULL);
+        ak3[3] = bpw_str(&w, "audioInputFormats");  av3[3] = bpw_uint(&w, 0x00000010ULL);
+        af_arr[af_cnt++] = bpw_dict(&w, ak3, av3, 4);
+
+        int ak4[3], av4[3];
+        ak4[0] = bpw_str(&w, "type");               av4[0] = bpw_uint(&w, 101);
+        ak4[1] = bpw_str(&w, "audioType");          av4[1] = bpw_str(&w, "default");
+        ak4[2] = bpw_str(&w, "audioOutputFormats"); av4[2] = bpw_uint(&w, 0x00000800ULL);
+        af_arr[af_cnt++] = bpw_dict(&w, ak4, av4, 3);
     } else {
-        /* BT audio mode: advertise ONLY 16kHz mono speechRecognition input (wired mic) + alert */
+        /* BT audio mode: omit CarPlay audio output & mic so stock Genesis BT handles A2DP + HFP mic cleanly! */
         int ak0[3], av0[3];
-        ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 100);
-        ak0[1] = bpw_str(&w, "audioType");          av0[1] = bpw_str(&w, "speechRecognition");
-        ak0[2] = bpw_str(&w, "audioInputFormats");  av0[2] = bpw_uint(&w, 0x00000010ULL);
+        ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 101);
+        ak0[1] = bpw_str(&w, "audioType");          av0[1] = bpw_str(&w, "alert");
+        ak0[2] = bpw_str(&w, "audioOutputFormats"); av0[2] = bpw_uint(&w, 0x00000800ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 3);
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
@@ -744,17 +755,20 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
                 sk[1] = bpw_str(&w, "dataPort"); sv[1] = bpw_uint(&w, ap->video_port);
                 resp_streams[resp_scnt++] = bpw_dict(&w, sk, sv, 2);
             } else if (stype == 100 || stype == 101 || stype == 102 || stype == 103) { /* Audio */
-                ap->aud_ct = (int)sct;
-                ap->aud_sr = (int)ssr;
-                if (ap->session_et == 1) {
-                    ap->aud_cipher = WC_CIPHER_NONE;
-                } else if (shk && shk_len >= 32) {
-                    memcpy(ap->aud_chacha_key, shk, 32);
-                    ap->aud_cipher = WC_CIPHER_CHACHA20;
-                } else if (ap->has_base_aes) {
-                    ap->aud_cipher = WC_CIPHER_AES_CTR;
-                } else {
-                    ap->aud_cipher = WC_CIPHER_NONE;
+                /* Keep main audio (type=100) rate/cipher intact when alert/alt stream (type=101) is set up! */
+                if (stype == 100 || ap->aud_sr == 0) {
+                    ap->aud_ct = (int)sct;
+                    ap->aud_sr = (int)ssr;
+                    if (ap->session_et == 1) {
+                        ap->aud_cipher = WC_CIPHER_NONE;
+                    } else if (shk && shk_len >= 32) {
+                        memcpy(ap->aud_chacha_key, shk, 32);
+                        ap->aud_cipher = WC_CIPHER_CHACHA20;
+                    } else if (ap->has_base_aes) {
+                        ap->aud_cipher = WC_CIPHER_AES_CTR;
+                    } else {
+                        ap->aud_cipher = WC_CIPHER_NONE;
+                    }
                 }
                 /* If phone sets up bidirectional/input audio (Siri speechRecognition or telephony), start wired mic! */
                 if (stype == 100 && (strcmp(atype, "speechRecognition") == 0 || strcmp(atype, "telephony") == 0)) {
@@ -798,7 +812,7 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
 static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, const uint8_t *body, size_t blen)
 {
     bp_t bp;
-    int partial = 0, video_down = 0, audio_down = 0;
+    int partial = 0, video_down = 0, main_audio_down = 0;
     if (body && blen >= 40 && bp_init(&bp, body, blen) == 0) {
         uint64_t s_arr = 0, scnt = 0;
         size_t epos = 0;
@@ -810,14 +824,14 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, 
                 uint64_t stype = 0, v = 0;
                 if (bp_dict_find(&bp, sd, "type", &v) == 0) bp_get_uint(&bp, v, &stype);
                 if (stype == 110) video_down = 1;
-                if (stype == 100 || stype == 101 || stype == 102 || stype == 103) audio_down = 1;
+                if (stype == 100) main_audio_down = 1; /* ONLY type=100 owns mic! type=101 altAudio must not stop mic */
             }
         }
     }
-    if (audio_down && ap->mic_active) {
+    if (main_audio_down && ap->mic_active) {
         ap->mic_active = 0;
         if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 0, 0);
-        wc_log("AirPlay RTSP partial TEARDOWN (audio/mic stopped, video remains active)");
+        wc_log("AirPlay RTSP partial TEARDOWN (type=100 audio/mic stopped, video remains active)");
     }
     if (!partial || video_down) {
         ap->streaming = 0;
@@ -826,8 +840,8 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, 
             if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 0, 0);
         }
         wc_log("AirPlay RTSP TEARDOWN (full=%d video=%d) -> session ended", !partial, video_down);
-    } else if (!audio_down) {
-        wc_log("AirPlay RTSP partial TEARDOWN ignored (non-video stream)");
+    } else if (!main_audio_down) {
+        wc_log("AirPlay RTSP partial TEARDOWN ignored (alt audio stream)");
     }
     return rtsp_send_resp(ap, is_http, cseq, NULL, NULL, 0);
 }
@@ -934,7 +948,12 @@ static int handle_rtsp_msg(wc_airplay_t *ap, wc_ap_tx_fn reply_fn, void *reply_c
             uint64_t tv = 0;
             if (bp_dict_find(&bp, bp.top_obj, "type", &tv) == 0) bp_get_str(&bp, tv, ctype_s, sizeof ctype_s);
         }
-        wc_log("AirPlay POST /command RX type='%s' blen=%u", ctype_s, (unsigned)blen);
+        if (strcmp(ctype_s, "requestUI") == 0) {
+            /* Log canonical exit token so dh-ui.py returns to stock UI when Hyundai Exit icon is tapped! */
+            wc_log("AirPlay POST /command RX type='requestUI' -> dongle command 3");
+        } else {
+            wc_log("AirPlay POST /command RX type='%s' blen=%u", ctype_s, (unsigned)blen);
+        }
         return rtsp_send_resp_ex(reply_fn, reply_ctx, is_http, cseq, NULL, NULL, 0);
     }
 
@@ -1326,10 +1345,10 @@ int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn)
     if (yn < 0.0f) yn = 0.0f; if (yn > 1.0f) yn = 1.0f;
     uint16_t px = (uint16_t)(xn * (float)ap->width);
     uint16_t py = (uint16_t)(yn * (float)ap->height);
-    /* Matches HID_TOUCH_DESC 5-byte report: [tip(1=down/move, 0=up), x_lo, x_hi, y_lo, y_hi] */
+    /* CRITICAL FIX (AGY+Codex): dh-ui.py emits 0=DOWN, 1=UP, 2=MOVE (same as dhcp.c)!
+     * HID_TOUCH_DESC 5-byte report: [tip(1=down/move, 0=up), x_lo, x_hi, y_lo, y_hi] */
     uint8_t rep[5];
-    rep[0] = (act == 14 || act == 15) ? 1 : 0; /* dh-ui.py: 14=down, 15=move, 16=up */
-    if (act == 1 || act == 2) rep[0] = 1;      /* also accept 1=down, 2=move, 0=up */
+    rep[0] = (act == 0 || act == 2 || act == 14 || act == 15) ? 1 : 0;
     wr_le16(rep + 1, px);
     wr_le16(rep + 3, py);
     return send_hid_report(ap, UUID_TOUCH, rep, sizeof rep);
@@ -1337,16 +1356,18 @@ int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn)
 
 int wc_airplay_send_knob(wc_airplay_t *ap, int cmd)
 {
-    /* Matches HID_KNOB_DESC 2-byte report: [btn_bits (0=Select,1=Back,2=Home,3=Next,4=Prev), dial_rel_i8] */
+    /* CRITICAL FIX (AGY+Codex): handle 105 (Select release) as no-op and 113/114 (Tilt Up/Down) as Dial;
+     * NEVER fall through to Select on unknown codes! */
     uint8_t rep[2] = { 0, 0 };
-    if (cmd == 100) rep[1] = (uint8_t)(int8_t)(-1);      /* Knob CCW */
-    else if (cmd == 101) rep[1] = (uint8_t)(int8_t)(1);  /* Knob CW */
-    else if (cmd == 104) rep[0] = 0x01;                  /* Select */
-    else if (cmd == 106) rep[0] = 0x02;                  /* Back */
-    else if (cmd == 200) rep[0] = 0x04;                  /* Home */
-    else if (cmd == 204) rep[0] = 0x08;                  /* Next */
-    else if (cmd == 205) rep[0] = 0x10;                  /* Prev */
-    else rep[0] = 0x01;
+    if (cmd == 100 || cmd == 113)      rep[1] = (uint8_t)(int8_t)(-1); /* Knob CCW / Tilt Up */
+    else if (cmd == 101 || cmd == 114) rep[1] = (uint8_t)(int8_t)(1);  /* Knob CW / Tilt Down */
+    else if (cmd == 104) rep[0] = 0x01;                                /* Select press */
+    else if (cmd == 105) return 0;                                     /* Select release (already released cleanly) */
+    else if (cmd == 106) rep[0] = 0x02;                                /* Back */
+    else if (cmd == 200) rep[0] = 0x04;                                /* Home */
+    else if (cmd == 204) rep[0] = 0x08;                                /* Next */
+    else if (cmd == 205) rep[0] = 0x10;                                /* Prev */
+    else return 0;                                                     /* Ignore unknown codes safely */
     int rc = send_hid_report(ap, UUID_KNOB, rep, sizeof rep);
     if (rep[0] != 0 && rc == 0) {
         uint8_t rel[2] = { 0, 0 };
@@ -1638,14 +1659,24 @@ int wc_airplay_selftest(void)
     }
     bpw_free(&tdw);
 
-    /* 7. Test Event Channel (:7001) binary-plist Touch, Knob, Siri, NightMode, forceKeyFrame! */
-    if (wc_airplay_send_touch(&ap, 14, 0.5f, 0.5f) != 0 ||
+    /* 7. Test Event Channel (:7001) binary-plist Touch (0=DOWN/2=MOVE/1=UP), Knob (104/105/113/114), Siri, NightMode, forceKeyFrame! */
+    int pre_evt = mk.evt_tx_cnt;
+    if (wc_airplay_send_touch(&ap, 0, 0.5f, 0.5f) != 0 ||
+        wc_airplay_send_touch(&ap, 2, 0.6f, 0.5f) != 0 ||
+        wc_airplay_send_touch(&ap, 1, 0.6f, 0.5f) != 0 ||
         wc_airplay_send_knob(&ap, 101) != 0 ||
+        wc_airplay_send_knob(&ap, 104) != 0 ||
+        wc_airplay_send_knob(&ap, 113) != 0 ||
         wc_airplay_send_siri(&ap) != 0 ||
         wc_airplay_send_night_mode(&ap, 1) != 0 ||
-        wc_airplay_send_force_keyframe(&ap) != 0 ||
-        mk.evt_tx_cnt < 10) {
+        wc_airplay_send_force_keyframe(&ap) != 0) {
         wc_airplay_free(&ap); wc_mfi_free(&mfi); return -24;
+    }
+    int after_valid = mk.evt_tx_cnt;
+    /* Verify 105 (Select release) and unknown 999 emit ZERO HID packets (no double-click!) */
+    if (wc_airplay_send_knob(&ap, 105) != 0 || wc_airplay_send_knob(&ap, 999) != 0 ||
+        mk.evt_tx_cnt != after_valid || after_valid <= pre_evt + 14) {
+        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -25;
     }
 
     wc_airplay_free(&ap);

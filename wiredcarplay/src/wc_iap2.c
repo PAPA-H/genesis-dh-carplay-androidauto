@@ -252,7 +252,7 @@ static int send_start_subscriptions(wc_iap2_t *st)
         st->rgi_started = 1;
         if (send_ctrl_msg(st, 0x5200, rg_tlv, ro) != 0) return -1;
     }
-    if (st->ident_level == 0) {
+    if (st->ident_level < 2) {
         uint8_t np_tlv[128];
         size_t no = 0;
         uint8_t mi[48];

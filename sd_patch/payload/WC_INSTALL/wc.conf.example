@@ -10,9 +10,10 @@
 #   (Delete accessory.pk8 from the SD card after first boot import.)
 #
 # Onboard 2015 Genesis DH Apple MFi 2.0C chip (/dev/i2c-0@0x11) is enabled by default.
-# Set WC_BT_AUDIO=1 to route iPhone music/calls directly via stock Genesis Bluetooth.
+# WC_BT_AUDIO=0 uses wired USB audio + cp-mic.sh; set WC_BT_AUDIO=1 to route audio/mic via stock Genesis Bluetooth.
 WC_DPI=180
 WC_HUD=1
 WC_CLUSTER_MEDIA=1
-WC_BT_AUDIO=1
+WC_BT_AUDIO=0
 WC_PROBE_I2C=1
+WC_AUTH_ONLY=0

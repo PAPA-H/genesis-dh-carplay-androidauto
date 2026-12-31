@@ -111,17 +111,28 @@ if [ "${WC_AUTH_ONLY:-0}" != "1" ] && [ -x /usr/bin/python ] && [ -f "$D/dh-ui.p
   UIPID=$!
 fi
 
+export DHCP_AUDIO_DEV=${WC_AUDIO_DEV:-plughw:0,0}
 VID_CMD=""
 [ -x /rw_data/dhcp/cp-video.sh ] && VID_CMD="/rw_data/dhcp/cp-video.sh"
 [ -z "$VID_CMD" ] && [ -x /rw_data/aahu/aa-video.sh ] && VID_CMD="/rw_data/aahu/aa-video.sh"
 [ -z "$VID_CMD" ] && echo "$(date) run-dhwc: WARN no video sink (cp-video.sh/aa-video.sh missing)" >> "$LOG"
 AUD_CMD=""
-if [ "${WC_BT_AUDIO:-0}" = "0" ] && [ -x /rw_data/dhcp/cp-audio.sh ]; then
-  AUD_CMD="/rw_data/dhcp/cp-audio.sh"
-fi
+MIX_CMD=""
 MIC_CMD=""
-[ -x /rw_data/dhcp/cp-mic.sh ] && MIC_CMD="/rw_data/dhcp/cp-mic.sh"
-[ -z "$MIC_CMD" ] && [ -x /rw_data/aahu/aa-mic.sh ] && MIC_CMD="/rw_data/aahu/aa-mic.sh"
+if [ "${WC_BT_AUDIO:-0}" = "0" ]; then
+  [ -x /rw_data/dhcp/cp-audio.sh ] && AUD_CMD="/rw_data/dhcp/cp-audio.sh"
+  if [ -x /usr/bin/python ] && [ ! -e "$D/disable-mix" ] && [ ! -e /navi/WC_INSTALL/disable-mix ]; then
+    if [ -x /rw_data/dhcp/aa-mix.py ]; then
+      MIX_CMD="/usr/bin/python /rw_data/dhcp/aa-mix.py"
+    elif [ -x /rw_data/aahu/aa-mix.py ]; then
+      MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
+    fi
+  fi
+  if [ "${WC_MIC:-1}" != "0" ]; then
+    [ -x /rw_data/dhcp/cp-mic.sh ] && MIC_CMD="/rw_data/dhcp/cp-mic.sh"
+    [ -z "$MIC_CMD" ] && [ -x /rw_data/aahu/aa-mic.sh ] && MIC_CMD="/rw_data/aahu/aa-mic.sh"
+  fi
+fi
 HUD_CMD=""
 if [ "${WC_HUD:-1}" != "0" ] && [ -x /usr/bin/python ] && [ -f "$D/aa-hud.py" ]; then
   HUD_CMD="/usr/bin/python $D/aa-hud.py"
@@ -134,6 +145,7 @@ set -- -p "${WC_DPI:-180}" -s /tmp/dhwc-status.txt -m "$D/mfi" -l "$D/lockdown" 
 [ "${WC_BT_AUDIO:-0}" = "1" ] && set -- --bt-audio "$@"
 [ -n "$VID_CMD" ] && set -- "$@" -V "$VID_CMD"
 [ -n "$AUD_CMD" ] && set -- "$@" -A "$AUD_CMD"
+[ -n "$MIX_CMD" ] && set -- "$@" -X "$MIX_CMD"
 [ -n "$MIC_CMD" ] && set -- "$@" -M "$MIC_CMD"
 [ -n "$HUD_CMD" ] && set -- "$@" -H "$HUD_CMD"
 

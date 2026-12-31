@@ -22,6 +22,7 @@ typedef struct {
     uint16_t local_port;
     uint32_t tx_seq;
     uint32_t rx_ack;
+    uint64_t created_ms;
     int established;
 } wc_tcp_conn_t;
 
@@ -67,6 +68,9 @@ int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len);
 
 /* Initiate outbound userspace TCP connection to discovered peer IPv6:peer_port; returns conn_id or -1. */
 int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port);
+
+/* Close/abort a userspace TCP connection slot (used for SYN timeout recovery). */
+void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id);
 
 /* Send payload on an established userspace TCP connection. */
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len);

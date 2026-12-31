@@ -152,6 +152,7 @@ int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port)
     if (n->next_ephem_port < 49152 || n->next_ephem_port > 65000) n->next_ephem_port = 49152;
     c->tx_seq = 0x20000U + (uint32_t)(cid * 1000);
     c->rx_ack = 0;
+    c->created_ms = wc_mono_ms();
     c->established = 0;
     if (send_tcp_seg(n, c, TCP_SYN, NULL, 0) != 0) {
         c->used = 0;
@@ -159,6 +160,15 @@ int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port)
     }
     wc_log("NCM TCP outbound SYN sent: cid=%d local_port=%u -> peer_port=%u", cid, c->local_port, peer_port);
     return cid;
+}
+
+void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id)
+{
+    if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return;
+    wc_tcp_conn_t *c = &n->conns[conn_id];
+    send_tcp_seg(n, c, TCP_RST, NULL, 0);
+    c->used = 0;
+    c->established = 0;
 }
 
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len)
@@ -437,6 +447,35 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
     }
 }
 
+static size_t dns_read_name(const uint8_t *dns, size_t dlen, size_t off, char *out, size_t cap)
+{
+    size_t cur = off, end_off = 0, o = 0;
+    int jumped = 0, hops = 0;
+    if (cap) out[0] = 0;
+    while (cur < dlen && hops < 8) {
+        uint8_t l = dns[cur];
+        if (l == 0) {
+            if (!jumped) end_off = cur + 1;
+            break;
+        }
+        if ((l & 0xC0) == 0xC0) {
+            if (cur + 1 >= dlen) return dlen;
+            if (!jumped) end_off = cur + 2;
+            cur = ((size_t)(l & 0x3F) << 8) | dns[cur + 1];
+            jumped = 1;
+            hops++;
+            continue;
+        }
+        cur++;
+        if (cur + l > dlen) return dlen;
+        if (o && o + 1 < cap) out[o++] = '.';
+        for (uint8_t i = 0; i < l && o + 1 < cap; i++) out[o++] = (char)dns[cur + i];
+        cur += l;
+    }
+    if (cap) out[o] = 0;
+    return end_off ? end_off : dlen;
+}
+
 static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
 {
     if (len < 14) return;
@@ -483,38 +522,28 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
                     if (++n->mdns_rx_logs <= 6) wc_log("NCM mDNS query RX (%uB)", (unsigned)dlen);
                     wc_ncm_send_mdns_announce(n, 7000);
                 } else {
-                    /* Parse mDNS response for peer's _carplay-ctrl._tcp SRV port! */
+                    /* Parse mDNS response and strictly match SRV record's own owner name against _carplay-ctrl */
                     uint16_t qd = rd_be16(dns + 4), an = rd_be16(dns + 6), ns = rd_be16(dns + 8), ar = rd_be16(dns + 10);
                     if (++n->mdns_rx_logs <= 6) {
                         wc_log("NCM mDNS response RX (%uB qd=%u an=%u ns=%u ar=%u)", (unsigned)dlen, qd, an, ns, ar);
                     }
-                    int has_cp_ctrl = (memmem(dns, dlen, "_carplay-ctrl", 13) != NULL);
+                    char rr_name[192];
                     size_t o = 12;
                     for (uint16_t i = 0; i < qd && o < dlen; i++) {
-                        int comp = 0;
-                        while (o < dlen && dns[o] != 0) {
-                            if ((dns[o] & 0xC0) == 0xC0) { o += 2; comp = 1; break; }
-                            o += 1 + dns[o];
-                        }
-                        if (!comp && o < dlen && dns[o] == 0) o++;
+                        o = dns_read_name(dns, dlen, o, rr_name, sizeof rr_name);
                         o += 4;
                     }
                     uint16_t total_rr = (uint16_t)(an + ns + ar);
                     for (uint16_t i = 0; i < total_rr && o < dlen; i++) {
-                        int comp = 0;
-                        while (o < dlen && dns[o] != 0) {
-                            if ((dns[o] & 0xC0) == 0xC0) { o += 2; comp = 1; break; }
-                            o += 1 + dns[o];
-                        }
-                        if (!comp && o < dlen && dns[o] == 0) o++;
+                        o = dns_read_name(dns, dlen, o, rr_name, sizeof rr_name);
                         if (o + 10 > dlen) break;
                         uint16_t rtype = rd_be16(dns + o);
                         uint16_t rdlen = rd_be16(dns + o + 8);
                         o += 10;
                         if (o + rdlen > dlen) break;
-                        if (rtype == 33 && rdlen >= 6 && has_cp_ctrl) { /* SRV */
+                        if (rtype == 33 && rdlen >= 6 && strstr(rr_name, "_carplay-ctrl") != NULL) { /* SRV */
                             uint16_t srv_port = rd_be16(dns + o + 4);
-                            wc_log("NCM mDNS discovered phone _carplay-ctrl._tcp port=%u", srv_port);
+                            wc_log("NCM mDNS discovered phone %s SRV port=%u", rr_name, srv_port);
                             if (srv_port > 0 && n->ctrl_srv_cb) {
                                 n->ctrl_srv_cb(n->ctrl_srv_ctx, srv_port);
                             }
