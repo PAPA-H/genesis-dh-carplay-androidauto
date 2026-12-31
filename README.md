@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 안드로이드 오토 & 무선 카플레이 설치 (`R1.1.2`)
+# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.2.0`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -43,7 +43,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.1.2.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.2.0.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -91,7 +91,8 @@
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
 | 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 켜기 (선택) | 기본 꺼짐 *(순정 BT↔iPod HUD 아이콘 반복 방지)* — 필요 시 SD `AA_INSTALL` 또는 `CP_INSTALL`에 빈 파일 `enable-cluster-media` 추가 |
-| 우측 상단 순정 내비 음성 볼륨 조절 메뉴(`NAV VOL`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-vol-menu` |
+| 유선 네이티브 CarPlay (`WC_INSTALL` · `dhwc`) 활성화 (Phase 1 진단·준비) | 기본 비활성 *(순정 iPod 보호)* — SD `WC_INSTALL`에 빈 파일 `enable` 추가 시 직결 아이폰(`05ac`) USB `wIndex=4` Config 6·커널·MFi 준비 점검 실행 *(필요 시 `wc.conf`에 `WC_PROBE_I2C=1` 추가)* |
+| 우측 상단 순정 내비 음성 볼륨 조절 메뉴(`NAV VOL`) 끄기 | SD `AA_INSTALL`, `CP_INSTALL` 또는 `WC_INSTALL` 폴더에 빈 파일 `disable-vol-menu` |
 | 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, `libdh-mixwin.so`로 `+0+0` 정규화 + 후방카메라 가드 내장, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
 | CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=180` *(기본값 `180`)* / AA: `AAHU_DPI=180` *(80~320, 기본값 `180`)* |
@@ -129,7 +130,7 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-31 R1.1.2 (v8.4)` / `dhcp 2026-12-31 R1.1.2 (v8.4)` / `imirror 2026-12-23 v1.5`
+* **최신 버전**: `aahu 2026-12-31 R1.2.0 (v8.5)` / `dhcp 2026-12-31 R1.2.0 (v8.5)` / `dhwc 2026-12-31 R1.2.0 (v8.5)`
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `IM_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `imirror/`(아이폰 USB 미러링 C 소스·테스트), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
@@ -164,6 +165,11 @@
 | 동글 없는 iPhone USB 미러링 (`imirror`) | USB 직결 + Valeria 720p 미러링 | ⚠️ iOS 16 이하 *(iOS 17/18 Apple USB 차단)* |
 
 ### 버전별 상세
+
+* **3모드 통합 중재기 & 유선 CarPlay Phase 1 엔진 (`R1.2.0` · Claude Opus · Codex `gpt-6-astra xhigh` 설계·코드 2회 교차검증 완료)**:
+  * **단일 커널 `flock` 3모드 중재기 (`dh-arbiter.py`)**: 기존 3개 독립 슈퍼바이저(`start-aa.sh`/`start-cp.sh`/`start-im.sh`)의 경합·고아 프로세스·중복 실행 위험을 제거하고, `/rw_data/dh-session.lock` 단일 커널 락 + `IDLE → STARTING → ACTIVE → STOPPING → IDLE` 상태 머신 + 고유 `DH_SESSION=<token>` 전체 프로세스 스윕으로 **1) 유선 AA**, **2) CarLinkit CCPA 무선/유선 CarPlay**, **3) 유선 네이티브 CarPlay (`WC_INSTALL` / `dhwc`)** 3모드를 무충돌로 통합 중재 *(우선순위: CCPA > AA/WC, AA↔WC 세션 중 상호 비선점, 56회 연속 플러그/언플러그/선점 스트레스 테스트 잔류 프로세스 0건 통과)*.
+  * **전 경로 `SIGCONT` 완전 제거 & 업데이트 직렬화 (`AppUpgrade`, `recover/AppUpgrade`, `install.sh`)**: `AppNavi` 크래시(`0xc99`)를 유발할 수 있는 잔여 `SIGCONT` 호출을 전체 배포·복원 스크립트에서 완전 제거, `AppUpgrade`에 `/rw_data/dh-update.lock` 커널 `flock` 직렬화 및 `MD5SUMS` 최종 커밋 적용, 구형 `IM_INSTALL` 자동 은퇴 처리.
+  * **유선 네이티브 CarPlay 엔진 `dhwc` (Phase 1, C99 i386 `GLIBC <= 2.1`, Atom SSSE3, opt-in `enable`)**: 일반 USB Host 포트용 `0xC0/0x52 wIndex=4` 전환 + 동적 비-Valeria(`ff/2a/ff` 거부) `usbmux + CDC-NCM` 디스크립터 탐색 + `GET_NTB_PARAMETERS` + 전 종료 경로 `wIndex=0`/드라이버 원복 + `iAP2 0x5200..0x5202 → aa-hud.py` HUD TBT 번역기(`--test-iap2-hud` 검증 완료) + `dh-ui.py`/`aa-hud.py` 전용 `wc` 모드 추가.
 
 * **HUD 아이콘 버그 수정 & 순정 내비 음성 볼륨 메뉴 (`R1.1.2`)**:
   * **HUD 전방 블루투스 ↔ iPod 아이콘 주기적 반복 오류 완전 해결 (`aa-hud.py`)**: `R1.1.0`에서 기본 활성화되었던 계기판 iPod 미디어(`CAN 0x0114 HU_OpState=0x61`)가 순정 블루투스/라디오의 `0x0114`와 30초 주기로 경합하며 HUD 전방에 블루투스·iPod 아이콘이 번갈아 깜빡이던 문제를 수정. 계기판 iPod 미디어 송신을 **기본 꺼짐(opt-in `enable-cluster-media`)**으로 전환하고, opt-in 시에도 순정 `0x0114`가 활성(`!= 0x00`)인 동안 세션 종료까지 영구 양보하도록 보강 *(HUD 길안내 TBT `0x0115`/`0x0123`/`0x0506`/`0x049B`는 100% 그대로 유지)*.

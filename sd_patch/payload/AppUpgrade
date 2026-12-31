@@ -12,7 +12,7 @@ SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 find_sdroot() {
   for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/* "$(dirname "$SELF")"; do
     [ -d "$d" ] || continue
-    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ] || [ -f "$d/IM_INSTALL/install.sh" ]; then
+    if [ -f "$d/CP_INSTALL/install.sh" ] || [ -f "$d/AA_INSTALL/install.sh" ] || [ -f "$d/WC_INSTALL/install.sh" ] || [ -f "$d/IM_INSTALL/install.sh" ]; then
       echo "$d"
       return 0
     fi
@@ -115,20 +115,38 @@ stop_pidfile() {
 }
 
 stop_existing() {
+  stop_pidfile /tmp/dh-arbiter.pid 'dh-arbiter\.py'
   stop_pidfile /tmp/dhcp-start.pid 'start-cp\.sh'
   stop_pidfile /tmp/aahu-start.pid 'start-aa\.sh'
   stop_pidfile /tmp/imirror-start.pid 'start-im\.sh'
-  for p in dhcp aahu imirror; do
+  for p in dhcp aahu dhwc imirror dh-h264dec; do
     for pid in $(pidof "$p" 2>/dev/null); do
       kill_tree "$pid"
     done
   done
-  # Restore AppNavi priority safely: NEVER send SIGCONT unless literally in stopped 'T' state (legacy v7.10)!
+  # Sweep any lingering DH_SESSION= or /rw_data/{aahu,dhcp,dhwc,imirror} helper (double-forked dh-ui.py, etc.)
+  for _pd in /proc/[0-9]*; do
+    _pid=${_pd#/proc/}
+    [ "$_pid" = "$$" ] && continue
+    if [ -r "$_pd/environ" ] && tr '\0' '\n' < "$_pd/environ" 2>/dev/null | grep -q '^DH_SESSION='; then
+      kill_tree "$_pid"
+      continue
+    fi
+    if [ -r "$_pd/cmdline" ]; then
+      _cmd=$(tr '\0' ' ' < "$_pd/cmdline" 2>/dev/null || true)
+      case "$_cmd" in
+        *dh-arbiter.py*|*/rw_data/aahu/*|*/rw_data/dhcp/*|*/rw_data/dhwc/*|*/rw_data/imirror/*|*/AA_INSTALL/install.sh*|*/CP_INSTALL/install.sh*|*/WC_INSTALL/install.sh*)
+          kill_tree "$_pid"
+          ;;
+      esac
+    fi
+  done
+  # Restore AppNavi priority safely: ZERO SIGCONT (sig 18 triggers AppNavi crash handler 0xc99!).
   if [ -s /tmp/dh-navi-paused ]; then
     read np up < /tmp/dh-navi-paused 2>/dev/null || true
     case "${np:-}" in ''|*[!0-9]*) ;; *)
       if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
-        kill -CONT "$np" 2>/dev/null
+        log "WARN: AppNavi pid=$np in stopped T state; refusing SIGCONT (reboot recommended)"
       fi
     ;; esac
     rm -f /tmp/dh-navi-paused
@@ -149,11 +167,13 @@ stop_existing() {
     fi
     rm -f /tmp/dh-navi-throttled
   fi
-  if [ -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules ]; then
-    rm -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules 2>/dev/null
-    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
-  fi
-  rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo 2>/dev/null
+  for _rf in /dev/.udev/rules.d/10-dh-imirror-noipod.rules /dev/.udev/rules.d/10-dh-wc-noipod.rules; do
+    if [ -f "$_rf" ]; then
+      rm -f "$_rf" 2>/dev/null
+      command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+    fi
+  done
+  rm -f /tmp/im-active /tmp/im-status.txt /tmp/im.fifo /tmp/dhwc-active /tmp/dhwc-status.txt /tmp/wc.fifo 2>/dev/null
 }
 
 # Rotate /rw_data/cp-appupgrade.log if > 512KB
@@ -168,6 +188,10 @@ RESTORE_RO_DONE=0
 restore_sd_ro() {
   [ "$RESTORE_RO_DONE" = 1 ] && return 0
   RESTORE_RO_DONE=1
+  if [ -n "${UPD_LOCK_PID:-}" ]; then
+    kill "$UPD_LOCK_PID" 2>/dev/null || true
+    rm -f "/tmp/.au-updlock.$$" 2>/dev/null || true
+  fi
   LOGSD=""
   sync
   if [ "$WAS_RO" = 1 ]; then
@@ -199,10 +223,12 @@ if [ -n "$LOGSD" ]; then
   if mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
     [ -f /rw_data/aahu/op-latest.log ] && cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
     [ -f /rw_data/aahu/op-prev.log ] && cp -f /rw_data/aahu/op-prev.log "$SDROOT/DH_LOGS/op-prev.log" 2>/dev/null
-    # v7.9: complete key / VR / volume diagnosis files (not only a tail)
-    for bd in aahu dhcp; do
+    # v7.9+: complete key / VR / volume / wired CarPlay diagnosis files (never copies mfi/ or lockdown/)
+    for bd in aahu dhcp dhwc; do
       [ -f "/rw_data/$bd/bus-diag.log" ] && cp -f "/rw_data/$bd/bus-diag.log" "$SDROOT/DH_LOGS/bus-diag-$bd.log" 2>/dev/null
     done
+    [ -f /rw_data/dhwc/dhwc.log ] && cp -f /rw_data/dhwc/dhwc.log "$SDROOT/DH_LOGS/dhwc.log" 2>/dev/null
+    [ -f /rw_data/dh-arbiter.log ] && cp -f /rw_data/dh-arbiter.log "$SDROOT/DH_LOGS/dh-arbiter.log" 2>/dev/null
   fi
   DLOG="$SDROOT/diag-logs.txt"
   if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
@@ -242,7 +268,7 @@ if [ -n "$LOGSD" ]; then
     echo "--- key findings (Xv candidates / pcm owner / dropped prompts / CP route data) ---"
     grep -hE "Xv adaptor|Xv candidate|Xv grabbed|preferred Xv" /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null | tail -n 24
     grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
-    for lf in /rw_data/cp-appupgrade.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/imirror/imirror.log /rw_data/imirror/im-ui.log; do
+    for lf in /rw_data/cp-appupgrade.log /rw_data/dh-arbiter.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhwc/dhwc.log /rw_data/dhwc/dh-ui.log /tmp/dhwc-status.txt; do
       [ -f "$lf" ] || continue
       echo "--- $lf (tail 160) ---"
       tail -n 160 "$lf" 2>/dev/null
@@ -251,7 +277,16 @@ if [ -n "$LOGSD" ]; then
   rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
 fi
 
-# Stop any running old supervisors/daemons BEFORE overwriting scripts on disk
+# Acquire kernel flock on /rw_data/dh-update.lock while stopping arbiter & installing
+# (prevents concurrent boot_auto_sync race; held until AppUpgrade exits)
+UPD_LOCK=/rw_data/dh-update.lock
+UPD_LOCK_PID=""
+if [ -x /usr/bin/python ]; then
+  /usr/bin/python -c "import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0x1a4); fcntl.flock(fd,fcntl.LOCK_EX); open(sys.argv[2],'w').write(str(os.getpid())); time.sleep(600)" "$UPD_LOCK" "/tmp/.au-updlock.$$" >/dev/null 2>&1 &
+  UPD_LOCK_PID=$!
+  _lw=0
+  while [ $_lw -lt 20 ] && [ ! -s "/tmp/.au-updlock.$$" ]; do sleep 0.1 2>/dev/null || sleep 1; _lw=$((_lw + 1)); done
+fi
 stop_existing
 
 INSTALLED=0
@@ -284,7 +319,7 @@ install_bundle() {
   fi
 
   log "running $BUNDLE/install.sh"
-  IOUT=$(AA_SKIP_MD5=1 CP_SKIP_MD5=1 sh "$BUNDLE/install.sh" 2>&1)
+  IOUT=$(AA_SKIP_MD5=1 CP_SKIP_MD5=1 WC_SKIP_MD5=1 sh "$BUNDLE/install.sh" 2>&1)
   IRC=$?
   [ -n "$IOUT" ] && log_raw "$IOUT"
   if [ "$IRC" = 0 ]; then
@@ -299,10 +334,17 @@ install_bundle() {
 
 install_bundle CP_INSTALL || FAIL=1
 install_bundle AA_INSTALL || FAIL=1
-# Optional Dongle-Free iPhone Mirror bundle (never fails AA/CP install if absent or skipped)
-install_bundle IM_INSTALL || log "IM_INSTALL skipped or optional install error (non-fatal)"
+install_bundle WC_INSTALL || FAIL=1
+# Retire legacy imirror if still on /rw_data
+if [ -d /rw_data/imirror ]; then
+  : > /rw_data/imirror/disable 2>/dev/null || true
+  if [ -f /home/meego/myip.sh ] && grep -q '>>> imirror' /home/meego/myip.sh 2>/dev/null; then
+    awk '/# >>> imirror/{skip=1;next} /# <<< imirror/{skip=0;next} !skip{print}' /home/meego/myip.sh > /tmp/.myip.imrm.$$ && mv -f /tmp/.myip.imrm.$$ /home/meego/myip.sh 2>/dev/null || true
+    chmod 755 /home/meego/myip.sh 2>/dev/null || true
+  fi
+fi
 if [ "$INSTALLED" -eq 0 ]; then
-  log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL)"
+  log "ERROR: zero bundles installed (SD unreadable or missing AA_INSTALL/CP_INSTALL/WC_INSTALL)"
   FAIL=1
 fi
 
@@ -325,9 +367,25 @@ launch_bg() {
   fi
 }
 
-launch_bg /rw_data/dhcp/start-cp.sh
-launch_bg /rw_data/aahu/start-aa.sh
-launch_bg /rw_data/imirror/start-im.sh
+# Release update lock BEFORE launching unified arbiter so boot auto-sync doesn't contend
+if [ -n "${UPD_LOCK_PID:-}" ]; then
+  kill "$UPD_LOCK_PID" 2>/dev/null || true
+  wait "$UPD_LOCK_PID" 2>/dev/null || true
+  rm -f "/tmp/.au-updlock.$$" 2>/dev/null || true
+  UPD_LOCK_PID=""
+fi
+# Launch single unified 3-mode arbiter directly (works for AA-only, CP-only, WC-only, or all 3!)
+if [ -f /rw_data/dh-arbiter.py ] && [ -x /usr/bin/python ]; then
+  if command -v nohup >/dev/null 2>&1; then
+    nohup /usr/bin/python /rw_data/dh-arbiter.py </dev/null >/dev/null 2>&1 &
+  else
+    ( trap '' HUP; /usr/bin/python /rw_data/dh-arbiter.py </dev/null >/dev/null 2>&1 ) &
+  fi
+else
+  launch_bg /rw_data/dhcp/start-cp.sh
+  launch_bg /rw_data/aahu/start-aa.sh
+  launch_bg /rw_data/dhwc/start-wc.sh
+fi
 
 # Show a 4-second on-screen X11 confirmation banner (pure-ASCII Python 2.6, non-fatal if no X11)
 show_banner() {

@@ -22,7 +22,7 @@ SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 find_sdroot() {
   for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/* "$(dirname "$SELF")"; do
     [ -d "$d" ] || continue
-    if [ -f "$d/AppUpgrade" ] || [ -d "$d/AA_INSTALL" ] || [ -d "$d/CP_INSTALL" ] || [ -d "$d/IM_INSTALL" ] || [ -f "$d/.ver" ]; then
+    if [ -f "$d/AppUpgrade" ] || [ -d "$d/AA_INSTALL" ] || [ -d "$d/CP_INSTALL" ] || [ -d "$d/WC_INSTALL" ] || [ -d "$d/IM_INSTALL" ] || [ -f "$d/.ver" ]; then
       echo "$d"
       return 0
     fi
@@ -66,9 +66,11 @@ log "=== Genesis DH Factory Stock Recovery started (SDROOT=$SDROOT WAS_RO=${WAS_
 # 1. Preserve any existing diagnostic logs onto SD card BEFORE removing /rw_data patch folders
 if [ -d "$SDROOT/DH_LOGS" ] && [ -w "$SDROOT/DH_LOGS" ]; then
   for lf in /rw_data/aahu/op-latest.log /rw_data/aahu/op-prev.log \
-            /rw_data/aahu/bus-diag-aahu.log /rw_data/dhcp/bus-diag-dhcp.log \
-            /rw_data/cp-appupgrade.log; do
+            /rw_data/dhwc/dhwc.log /rw_data/dh-arbiter.log /rw_data/cp-appupgrade.log; do
     [ -s "$lf" ] && cp "$lf" "$SDROOT/DH_LOGS/$(basename "$lf").pre-recover" 2>/dev/null || true
+  done
+  for bd in aahu dhcp dhwc; do
+    [ -s "/rw_data/$bd/bus-diag.log" ] && cp "/rw_data/$bd/bus-diag.log" "$SDROOT/DH_LOGS/bus-diag-$bd.log.pre-recover" 2>/dev/null || true
   done
   log "preserved pre-recovery logs to $SDROOT/DH_LOGS/"
 fi
@@ -154,33 +156,38 @@ stop_pidfile() {
 }
 
 log "stopping all running patch supervisors and daemons..."
+stop_pidfile /tmp/dh-arbiter.pid 'dh-arbiter\.py'
 stop_pidfile /tmp/dhcp-start.pid 'start-cp\.sh'
 stop_pidfile /tmp/aahu-start.pid 'start-aa\.sh'
 stop_pidfile /tmp/imirror-start.pid 'start-im\.sh'
-for p in dhcp aahu imirror dh-h264dec; do
+for p in dhcp aahu dhwc imirror dh-h264dec; do
   for pid in $(pidof "$p" 2>/dev/null); do
     kill_tree "$pid"
   done
 done
-# Also sweep any lingering dh-ui.py / aa-hud.py / aa-mix.py / im-ui.py python helpers
+# Also sweep any lingering DH_SESSION= or /rw_data/{aahu,dhcp,dhwc,imirror} helper
 for _pd in /proc/[0-9]*; do
   _pid=${_pd#/proc/}
   [ "$_pid" = "$$" ] && continue
+  if [ -r "$_pd/environ" ] && tr '\0' '\n' < "$_pd/environ" 2>/dev/null | grep -q '^DH_SESSION='; then
+    kill_tree "$_pid"
+    continue
+  fi
   [ -r "$_pd/cmdline" ] || continue
   _cmd=$(tr '\0' ' ' < "$_pd/cmdline" 2>/dev/null || true)
   case "$_cmd" in
-    */rw_data/aahu/*|*/rw_data/dhcp/*|*/rw_data/imirror/*)
+    *dh-arbiter.py*|*/rw_data/aahu/*|*/rw_data/dhcp/*|*/rw_data/dhwc/*|*/rw_data/imirror/*)
       kill_tree "$_pid"
       ;;
   esac
 done
 
-# 3. Restore AppNavi priority/affinity safely (NEVER send SIGCONT unless literally in 'T' state)
+# 3. Restore AppNavi priority/affinity safely: ZERO SIGCONT (sig 18 triggers AppNavi crash handler 0xc99!)
 if [ -s /tmp/dh-navi-paused ]; then
   read np up < /tmp/dh-navi-paused 2>/dev/null || true
   case "${np:-}" in ''|*[!0-9]*) ;; *)
     if [ -r "/proc/$np/status" ] && grep -q '^State:[[:space:]]*T' "/proc/$np/status" 2>/dev/null; then
-      kill -CONT "$np" 2>/dev/null || true
+      log "WARN: AppNavi pid=$np in stopped T state; refusing SIGCONT (reboot recommended)"
     fi
   ;; esac
   rm -f /tmp/dh-navi-paused
@@ -204,10 +211,10 @@ fi
 
 # 4. Run installed uninstallers (if present) and remove all patch hooks from /home/meego/myip.sh
 CREATED_MYIP=0
-for u in /rw_data/aahu/created-myip /rw_data/dhcp/created-myip /rw_data/imirror/created-myip; do
+for u in /rw_data/aahu/created-myip /rw_data/dhcp/created-myip /rw_data/dhwc/created-myip /rw_data/imirror/created-myip; do
   [ -e "$u" ] && CREATED_MYIP=1
 done
-for un in /rw_data/aahu/uninstall.sh /rw_data/dhcp/uninstall.sh /rw_data/imirror/uninstall.sh; do
+for un in /rw_data/aahu/uninstall.sh /rw_data/dhcp/uninstall.sh /rw_data/dhwc/uninstall.sh /rw_data/imirror/uninstall.sh; do
   if [ -x "$un" ]; then
     log "running $un"
     sh "$un" >> /rw_data/dh-recover.log 2>&1 || true
@@ -218,9 +225,9 @@ MYIP=/home/meego/myip.sh
 if [ -f "$MYIP" ]; then
   TMPM=/tmp/.recover-myip.$$
   awk '
-    /^# >>> (aahu|dhcp|imirror)/ { skip=1; next }
-    /^# <<< (aahu|dhcp|imirror)/ { skip=0; next }
-    /\/rw_data\/(aahu|dhcp|imirror)\// { next }
+    /^# >>> (aahu|dhcp|dhwc|imirror)/ { skip=1; next }
+    /^# <<< (aahu|dhcp|dhwc|imirror)/ { skip=0; next }
+    /\/rw_data\/(aahu|dhcp|dhwc|imirror)\// { next }
     !skip { print }
   ' "$MYIP" > "$TMPM" 2>/dev/null
   if [ -f "$TMPM" ]; then
@@ -237,19 +244,23 @@ if [ -f "$MYIP" ]; then
   fi
 fi
 
-# 5. Remove all /rw_data patch directories, udev rules, and /tmp runtime artifacts
-rm -rf /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null || true
-if [ -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules ]; then
-  rm -f /dev/.udev/rules.d/10-dh-imirror-noipod.rules 2>/dev/null || true
-  command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
-fi
+# 5. Remove all /rw_data patch directories, arbiter, locks, udev rules, and /tmp runtime artifacts
+rm -rf /rw_data/aahu /rw_data/dhcp /rw_data/dhwc /rw_data/imirror \
+       /rw_data/dh-arbiter.py /rw_data/dh-arbiter.log /rw_data/dh-arbiter.log.old \
+       /rw_data/dh-session.lock /rw_data/dh-update.lock 2>/dev/null || true
+for _rf in /dev/.udev/rules.d/10-dh-imirror-noipod.rules /dev/.udev/rules.d/10-dh-wc-noipod.rules; do
+  if [ -f "$_rf" ]; then
+    rm -f "$_rf" 2>/dev/null || true
+    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+  fi
+done
 rm -f /tmp/aa-* /tmp/aa.fifo /tmp/aahu* /tmp/cp-* /tmp/cp.fifo /tmp/dhcp* \
-      /tmp/im-* /tmp/im.fifo /tmp/imirror* /tmp/dh-* 2>/dev/null || true
-log "removed /rw_data/{aahu,dhcp,imirror} and runtime /tmp files"
+      /tmp/wc-* /tmp/wc.fifo /tmp/dhwc* /tmp/im-* /tmp/im.fifo /tmp/imirror* /tmp/dh-* 2>/dev/null || true
+log "removed /rw_data/{aahu,dhcp,dhwc,imirror}, arbiter, and runtime /tmp files"
 
 # 6. Clean patch folders & AppUpgrade from SD card (NEVER touch stock maps, Bin, Data, .ver, DH_LOGS, DH_STOCK!)
 if [ -d "$SDROOT" ] && [ -w "$SDROOT" ]; then
-  for pf in AA_INSTALL CP_INSTALL IM_INSTALL AppUpgrade; do
+  for pf in AA_INSTALL CP_INSTALL WC_INSTALL IM_INSTALL AppUpgrade; do
     if [ -e "$SDROOT/$pf" ]; then
       rm -rf "$SDROOT/$pf" 2>/dev/null || true
       log "removed SD patch artifact: $SDROOT/$pf"

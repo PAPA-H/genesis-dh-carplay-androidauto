@@ -1,0 +1,11 @@
+# Wired Native CarPlay (dhwc) optional configuration.
+# Rename to wc.conf inside SD card WC_INSTALL/ (or /rw_data/dhwc/wc.conf).
+#
+# To disable Wired CarPlay while keeping AA and CCPA Dongle CarPlay active:
+#   create an empty file named "disable" in SD card WC_INSTALL/
+#
+# Optional MFi credentials (NOT shipped in repository):
+#   Place your valid accessory.p7b and accessory.pk8 in SD card WC_INSTALL/mfi/
+#   They are imported once to /rw_data/dhwc/mfi/ (0700/0600) and excluded from log exports.
+WC_DPI=180
+WC_HUD=1

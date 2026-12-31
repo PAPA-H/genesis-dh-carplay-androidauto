@@ -335,7 +335,7 @@ def format_media_display(song_u, artist_u):
     if na:
         return na[:128]
     if (song_u and song_u.strip()) or (artist_u and artist_u.strip()):
-        if os.environ.get('AAHU_HUD_MODE') == 'cp':
+        if os.environ.get('AAHU_HUD_MODE') in ('cp', 'wc'):
             return u'CarPlay \ubbf8\ub514\uc5b4'
         return u'Android Auto \ubbf8\ub514\uc5b4'
     return u''
@@ -343,14 +343,18 @@ def format_media_display(song_u, artist_u):
 def hud_disabled():
     if not ENABLE_HUD_TX:
         return True
-    if os.environ.get('AAHU_HUD_MODE') == 'cp':
+    hm = os.environ.get('AAHU_HUD_MODE')
+    if hm == 'cp':
         return os.path.exists('/rw_data/dhcp/disable-hud') or os.path.exists('/navi/CP_INSTALL/disable-hud')
+    if hm == 'wc':
+        return os.path.exists('/rw_data/dhwc/disable-hud') or os.path.exists('/navi/WC_INSTALL/disable-hud')
     return os.path.exists('/rw_data/aahu/disable-hud') or os.path.exists('/navi/AA_INSTALL/disable-hud')
 
 def cluster_media_disabled():
     if hud_disabled():
         return True
-    if os.environ.get('AAHU_HUD_MODE') == 'cp':
+    hm = os.environ.get('AAHU_HUD_MODE')
+    if hm == 'cp':
         if (os.path.exists('/rw_data/dhcp/disable-cluster-media') or
                 os.path.exists('/navi/CP_INSTALL/disable-cluster-media')):
             return True
@@ -358,6 +362,14 @@ def cluster_media_disabled():
             return False
         return not (os.path.exists('/rw_data/dhcp/enable-cluster-media') or
                     os.path.exists('/navi/CP_INSTALL/enable-cluster-media'))
+    if hm == 'wc':
+        if (os.path.exists('/rw_data/dhwc/disable-cluster-media') or
+                os.path.exists('/navi/WC_INSTALL/disable-cluster-media')):
+            return True
+        if ENABLE_CLUSTER_MEDIA:
+            return False
+        return not (os.path.exists('/rw_data/dhwc/enable-cluster-media') or
+                    os.path.exists('/navi/WC_INSTALL/enable-cluster-media'))
     if (os.path.exists('/rw_data/aahu/disable-cluster-media') or
             os.path.exists('/navi/AA_INSTALL/disable-cluster-media')):
         return True
@@ -1397,7 +1409,7 @@ def main():
                                 m_pause_ts = 0.0
                             if ps_v >= 0:
                                 # AA reports floor(t)+1 while PLAYING(2)
-                                adj_p = (ps_v - 1) if (os.environ.get('AAHU_HUD_MODE') != 'cp' and m_state == 2 and ps_v > 0) else ps_v
+                                adj_p = (ps_v - 1) if (os.environ.get('AAHU_HUD_MODE') not in ('cp', 'wc') and m_state == 2 and ps_v > 0) else ps_v
                                 m_pos_sec = adj_p
                                 m_have_pos = True
                                 m_pos_ts = now

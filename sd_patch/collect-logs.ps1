@@ -100,11 +100,15 @@ $candidates = @(
     "DH_LOGS\op-prev.log",
     "DH_LOGS\bus-diag-aahu.log",
     "DH_LOGS\bus-diag-dhcp.log",
+    "DH_LOGS\bus-diag-dhwc.log",
+    "DH_LOGS\dhwc.log",
+    "DH_LOGS\dh-arbiter.log",
     "cp-appupgrade.log",
     "dh-hwinfo.log",
     "diag-logs.txt",
     "AA_INSTALL\VERSION",
     "CP_INSTALL\VERSION",
+    "WC_INSTALL\VERSION",
     "IM_INSTALL\VERSION"
 )
 

@@ -739,20 +739,25 @@ BT_AUDIO   = (sys.argv[9] == '1') if len(sys.argv) > 9 else False
 BTN_X, BTN_Y, BTN_W, BTN_H = 152, 8, 135, 76
 # Floating Independent Volume Pill (top-right corner: AA NAVI / CarPlay USB overlay, hidden in BT mode)
 NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1076, 12, 188, 46
-if MODE == 'cp':
+if MODE in ('cp', 'wc'):
     NVOL_X, NVOL_Y, NVOL_W, NVOL_H = 1084, 6, 184, 38
-PILL_ENABLED = (MODE == 'aa') or (MODE == 'cp' and not BT_AUDIO)
+PILL_ENABLED = (MODE == 'aa') or (MODE in ('cp', 'wc') and not BT_AUDIO)
 # v7.9: the [ - | NAV | + ] / [ - | CP | + ] bar is hidden: the two stock navigation volumes (voice guidance / alert
 # sound) act on the same speaker mix. An (empty) file named show-volpill brings the bar back.
+_MODE_DIRS = (
+    ('/rw_data/aahu/', '/navi/AA_INSTALL/') if MODE == 'aa' else (
+        ('/rw_data/dhwc/', '/navi/WC_INSTALL/') if MODE == 'wc' else ('/rw_data/dhcp/', '/navi/CP_INSTALL/')
+    )
+)
 PILL_HIDDEN = True
-for _hp in (('/rw_data/aahu/', '/navi/AA_INSTALL/') if MODE == 'aa' else ('/rw_data/dhcp/', '/navi/CP_INSTALL/')):
+for _hp in _MODE_DIRS:
     if os.path.exists(_hp + 'show-volpill') or os.path.exists(_hp + 'show-volpill.txt'):
         PILL_HIDDEN = False
-PILL_LABEL = 'NAV' if MODE == 'aa' else 'CP'
-NAVI_VOL_PATH = '/rw_data/aahu/navi-vol' if MODE == 'aa' else '/rw_data/dhcp/cp-vol'
+PILL_LABEL = 'NAV' if MODE == 'aa' else ('WC' if MODE == 'wc' else 'CP')
+NAVI_VOL_PATH = '/rw_data/aahu/navi-vol' if MODE == 'aa' else ('/rw_data/dhwc/wc-vol' if MODE == 'wc' else '/rw_data/dhcp/cp-vol')
 # Stock Navigation Voice Guidance Volume Menu (uses exact stock MICOM 0x0113 mode=0x02 Voice + mode=0x70 Alert)
 VOL_MENU_ENABLED = True
-for _vp in (('/rw_data/aahu/', '/navi/AA_INSTALL/') if MODE == 'aa' else ('/rw_data/dhcp/', '/navi/CP_INSTALL/')):
+for _vp in _MODE_DIRS:
     if os.path.exists(_vp + 'disable-vol-menu') or os.path.exists(_vp + 'disable-vol-menu.txt'):
         VOL_MENU_ENABLED = False
 NBTN_X, NBTN_Y, NBTN_W, NBTN_H = (1174, 8, 96, 38) if PILL_HIDDEN else (970, 10, 96, 38)
@@ -857,7 +862,7 @@ def _get_num_cpus():
 def _cpu_pin_enabled():
     if _get_num_cpus() < 2:
         return False
-    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
         if os.path.exists(d + 'disable-cpu-pin') or os.path.exists(d + 'disable-cpu-pin.txt'):
             return False
     return True
@@ -996,7 +1001,7 @@ def _navi_pause_enabled():
     # Default ON (user-approved): freezing background AppNavi frees ~39% Atom CPU & stops OEM map/voice
     # contention while AA/CarPlay is on screen; resumed immediately on stock screen, AppCamera, or exit.
     # Opt-out kill-switch: drop an empty 'disable-navi-pause' file in AA_INSTALL / CP_INSTALL (or /rw_data/*).
-    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/'):
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
         if os.path.exists(d + 'disable-navi-pause') or os.path.exists(d + 'disable-navi-pause.txt'):
             return False
     return True
@@ -1046,11 +1051,13 @@ if not g['hud_disabled']():
 '''
 def clear_stock_hud():
     try:
-        for d in ('/rw_data/aahu', '/rw_data/dhcp'):
+        for d in ('/rw_data/aahu', '/rw_data/dhcp', '/rw_data/dhwc'):
             hp = d + '/aa-hud.py'
             if not os.path.exists(hp):
                 continue
             if MODE == 'cp' and (os.path.exists('/rw_data/dhcp/disable-hud') or os.path.exists('/navi/CP_INSTALL/disable-hud')):
+                return
+            if MODE == 'wc' and (os.path.exists('/rw_data/dhwc/disable-hud') or os.path.exists('/navi/WC_INSTALL/disable-hud')):
                 return
             dn = open(os.devnull, 'r+')
             pr = subprocess.Popen([sys.executable or '/usr/bin/python', '-c', HUD_OFF_CODE, hp],
@@ -1070,6 +1077,11 @@ if MODE == 'cp':
         '/rw_data/dhcp/disable-hud', '/navi/CP_INSTALL/disable-hud',
         '/rw_data/dhcp/disable-hud-speed-hide', '/navi/CP_INSTALL/disable-hud-speed-hide',
     ]
+elif MODE == 'wc':
+    HUD_OFF_FILES = [
+        '/rw_data/dhwc/disable-hud', '/navi/WC_INSTALL/disable-hud',
+        '/rw_data/dhwc/disable-hud-speed-hide', '/navi/WC_INSTALL/disable-hud-speed-hide',
+    ]
 else:
     HUD_OFF_FILES = [
         '/rw_data/aahu/disable-hud', '/navi/AA_INSTALL/disable-hud',
@@ -1077,7 +1089,12 @@ else:
     ]
 
 def _own_hud_py():
-    dirs = (MODE == 'cp') and ('dhcp', 'aahu') or ('aahu', 'dhcp')
+    if MODE == 'cp':
+        dirs = ('dhcp', 'aahu', 'dhwc')
+    elif MODE == 'wc':
+        dirs = ('dhwc', 'dhcp', 'aahu')
+    else:
+        dirs = ('aahu', 'dhcp', 'dhwc')
     for p in HUD_OFF_FILES:
         if os.path.exists(p):
             return None
@@ -1619,6 +1636,19 @@ def is_usb_connected():
                 if vid == '1314':
                     disable_usb_suspend(d)
                     return True
+            elif MODE == 'wc':
+                if vid == '05ac':
+                    pf = os.path.join(d, 'idProduct')
+                    f2 = open(pf, 'r')
+                    pid = f2.read().strip().lower()
+                    f2.close()
+                    try:
+                        pnum = int(pid, 16)
+                    except Exception:
+                        pnum = 0
+                    if 0x1290 <= pnum <= 0x12af:
+                        disable_usb_suspend(d)
+                        return True
             else:
                 if vid == '18d1':
                     pf = os.path.join(d, 'idProduct')
@@ -2132,7 +2162,7 @@ def touch_loop():
                     if MODE == 'aa' and writer.send('k 84 1\nk 84 0\n'):
                         log('sent AA KEYCODE_SEARCH(84) for steering VR')
                         sent_vr = True
-                    elif MODE == 'cp' and writer.send('c 5\n'):
+                    elif MODE in ('cp', 'wc') and writer.send('c 5\n'):
                         log('sent c 5 (C_SIRI) for steering VR')
                         sent_vr = True
                     if sent_vr:
@@ -2309,7 +2339,7 @@ def touch_loop():
         pts = pts[:5]
         if idx >= len(pts):
             idx = len(pts) - 1
-        if MODE == 'cp':
+        if MODE in ('cp', 'wc'):
             # CarPlay single-pointer: only emit DOWN/UP/MOVE for the locked primary finger
             if act in (5, 6):
                 return True
@@ -2359,7 +2389,7 @@ def touch_loop():
                         if writer.send('k 84 1\nk 84 0\n'):
                             log('sent AA KEYCODE_SEARCH(84) for steering VR')
                             sent_vr = True
-                    elif MODE == 'cp':
+                    elif MODE in ('cp', 'wc'):
                         if writer.send('c 5\n'):
                             log('sent c 5 (C_SIRI) for steering VR')
                             sent_vr = True
@@ -2409,7 +2439,7 @@ def touch_loop():
                             if writer.send('k 84 1\nk 84 0\n'):
                                 log('DIS BACK long-press (0.65s) -> sent AA KEYCODE_SEARCH(84)')
                                 sent_bk = True
-                        elif MODE == 'cp':
+                        elif MODE in ('cp', 'wc'):
                             if writer.send('c 5\n'):
                                 log('DIS BACK long-press (0.65s) -> sent c 5 (C_SIRI)')
                                 sent_bk = True
@@ -2524,7 +2554,7 @@ def touch_loop():
                                     # Non-navigation hard key (e.g. steering key 65): clear DIS absorb window,
                                     # do NOT wake AppNavi here (real stock screen switches trigger check_front_request/deactivate!)
                                     state['last_dis_input_ts'] = 0.0
-                        elif MODE == 'cp':
+                        elif MODE in ('cp', 'wc'):
                             # CarPlay: jog dial -> focus left/right, Click -> select down/up, Back, tilt -> D-pad
                             if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
                                 if state['ui_shown']:
@@ -2699,7 +2729,7 @@ def touch_loop():
                             s = slots[sid]
                             if s['tid'] >= 0 and ((not dual_y) or s['ry'] < SCR_H):
                                 cand.append((sid, scale(s['rx'], min_x, max_x, SCR_W), scale(s['ry'], min_y, max_y, SCR_H)))
-                        if MODE == 'cp' and pill_owner is None:
+                        if MODE in ('cp', 'wc') and pill_owner is None:
                             # Lock onto one primary finger until it lifts so lifting Finger 0 never teleports to Finger 1
                             if cp_primary_slot is not None:
                                 prim = [c for c in cand if c[0] == cp_primary_slot]
@@ -2711,7 +2741,7 @@ def touch_loop():
                             elif cand:
                                 cp_primary_slot = cand[0][0]
                                 cur_active = [cand[0]]
-                        elif MODE == 'cp':
+                        elif MODE in ('cp', 'wc'):
                             # While volume pill owns the gesture, keep full cand list so a 2nd finger cancels cleanly
                             cur_active = cand
                             if not cand:
@@ -2937,7 +2967,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.1.2 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
+    log('starting R1.2.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         1 if VOL_MENU_ENABLED else 0))
 
@@ -3012,10 +3042,9 @@ def main():
     libx.XChangeWindowAttributes(dpy, btn_win, 1 << 9, ctypes.byref(swa))
     libx.XSelectInput(dpy, btn_win, (1 << 15) | (1 << 3))  # ExposureMask | ButtonReleaseMask
     libx.XStoreName(dpy, btn_win, b'DHSwitchBtn')
+    label = b'Android Auto' if MODE == 'aa' else (b'Wired CarPlay' if MODE == 'wc' else b'CarPlay')
     gc = libx.XCreateGC(dpy, btn_win, 0, None)
-    label = b'Android Auto' if MODE == 'aa' else b'CarPlay'
-
-    btn_look = set_button_look(dpy, scr, depth, btn_win, MODE, BTN_W, BTN_H)
+    btn_look = set_button_look(dpy, scr, depth, btn_win, 'cp' if MODE == 'wc' else MODE, BTN_W, BTN_H)
     log('button look: %s depth=%d' % (btn_look and 'stock' or 'plain', depth))
 
     def draw_btn():
@@ -3291,7 +3320,7 @@ def main():
     # 3. 1x1 override_redirect proxy host window (unique class per mode so stock AppMediaPlayer never fights AppCamera!)
     host_win = libx.XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, black, black)
     libx.XChangeWindowAttributes(dpy, host_win, 1 << 9, ctypes.byref(swa))
-    hcls = b'DHSwitchHost' if MODE == 'aa' else b'DHSwitchHostCP'
+    hcls = b'DHSwitchHost' if MODE == 'aa' else (b'DHSwitchHostWC' if MODE == 'wc' else b'DHSwitchHostCP')
     ch_host = XClassHintSet(hcls, hcls)
     libx.XSetClassHint(dpy, host_win, ctypes.byref(ch_host))
     libx.XStoreName(dpy, host_win, hcls)
@@ -3324,7 +3353,7 @@ def main():
     win_cls_cache = {}
     tailer = LogTailer(DAEMON_LOG) if MODE == 'cp' else None
 
-    if MODE in ('aa', 'cp'):
+    if MODE in ('aa', 'cp', 'wc'):
         mw = threading.Thread(target=mic_watch_loop)
         mw.setDaemon(True)
         mw.start()
@@ -3386,8 +3415,8 @@ def main():
     dis_grab_logged = ['']
     dis_key_seen = [False]
     def set_dis_xgrab(want):
-        # AA and CarPlay both own the DIS jog/click/tilt keys while their picture is on screen
-        if MODE not in ('aa', 'cp'):
+        # AA, CarPlay, and Wired CarPlay all own the DIS jog/click/tilt keys while their picture is on screen
+        if MODE not in ('aa', 'cp', 'wc'):
             return
         w = bool(want)
         if w and (not state['dis_obs_ready']):
@@ -3811,12 +3840,12 @@ def main():
                 camera_resume_at = 0.0
                 if not was_camera_up:
                     recent_sw = (0.0 <= time.time() - last_stock_switch_ts <= 1.5) and (not aa_manual_exit)
-                    if user_active or recent_sw or (MODE in ('aa', 'cp') and auto_activate_pending):
+                    if user_active or recent_sw or (MODE in ('aa', 'cp', 'wc') and auto_activate_pending):
                         camera_resume_pending = True
                         auto_activate_pending = False
                         log('AppCamera entered: armed auto-resume to %s after reverse' % MODE)
                     was_camera_up = True
-                elif MODE in ('aa', 'cp') and auto_activate_pending:
+                elif MODE in ('aa', 'cp', 'wc') and auto_activate_pending:
                     # Phone connected mid-reverse: convert to camera-resume so 0.6s V4L2 settle is honored!
                     camera_resume_pending = True
                     auto_activate_pending = False
@@ -3947,7 +3976,7 @@ def main():
                     vr_pend = state['vr_pending_absorb']
                 vr_recent = vr_pend and (0.0 <= now_vr - vr_kts <= 10.0)
                 non_vr_switch = (stock_changed and top_stock_cls not in ('', 'AppVR', 'AppVoice'))
-                if (not non_vr_switch) and MODE in ('aa', 'cp') and state['ui_shown'] and (vr_edge or (stock_changed and top_stock_cls in ('AppVR', 'AppVoice'))):
+                if (not non_vr_switch) and MODE in ('aa', 'cp', 'wc') and state['ui_shown'] and (vr_edge or (stock_changed and top_stock_cls in ('AppVR', 'AppVoice'))):
                     # Steering-wheel Voice button opened stock AppVR/AppVoice while AA/CarPlay active:
                     # 6.0s cooldown vs event1 key 59 so one press NEVER fires Siri/Gemini twice!
                     if not vr_intercept_active:
@@ -4001,7 +4030,7 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                elif stock_changed and MODE in ('aa', 'cp') and state['ui_shown'] and dis_absorbs(top_stock_cls, bool(cur_stock_full)) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
+                elif stock_changed and MODE in ('aa', 'cp', 'wc') and state['ui_shown'] and dis_absorbs(top_stock_cls, bool(cur_stock_full)) and (0.0 <= time.time() - state['last_dis_input_ts'] <= 1.8):
                     # DIS jog click/back/tilt also reached a hidden background OEM app: keep AA on top (see dis_absorbs).
                     # Only while AA is on screen: during the 3s grace the driver sees, and controls, the stock UI.
                     log('absorbed background stock switch (cls=%s) within 1.8s of DIS input' % (top_stock_cls or 'unknown'))
@@ -4068,7 +4097,7 @@ def main():
                             nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
                             nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
                             nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
-                            if MODE in ('aa', 'cp'):
+                            if MODE in ('aa', 'cp', 'wc'):
                                 session_lost = True
                                 if MODE == 'aa' or (not aa_manual_exit):
                                     auto_activate_pending = True

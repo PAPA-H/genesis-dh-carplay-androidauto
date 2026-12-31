@@ -17,7 +17,7 @@ Write-Host ""
 $cands = @()
 Get-PSDrive -PSProvider FileSystem | ForEach-Object {
     $root = $_.Root
-    if ($root -ne 'C:\' -and (Test-Path (Join-Path $root '.ver') -or Test-Path (Join-Path $root 'Bin\AppNavi'))) {
+    if ($root -ne 'C:\' -and ((Test-Path (Join-Path $root '.ver')) -or (Test-Path (Join-Path $root 'Bin\AppNavi')))) {
         $cands += $root
     }
 }
@@ -52,7 +52,7 @@ if ($target -eq 'C:\') {
 
 Write-Host ""
 Write-Host "대상: $target" -ForegroundColor Yellow
-Write-Host "작업: 기존 패치 폴더(AA_INSTALL/CP_INSTALL/IM_INSTALL)를 제거하고"
+Write-Host "작업: 기존 패치 폴더(AA_INSTALL/CP_INSTALL/WC_INSTALL/IM_INSTALL)를 제거하고"
 Write-Host "      완전 순정 복원용 AppUpgrade를 복사합니다. (순정 지도/파일은 건드리지 않습니다)"
 $ok = Read-Host "진행할까요? (Y/N)"
 if ($ok -notmatch '^[Yy]') {
@@ -60,7 +60,7 @@ if ($ok -notmatch '^[Yy]') {
     exit 0
 }
 
-foreach ($d in @('AA_INSTALL', 'CP_INSTALL', 'IM_INSTALL')) {
+foreach ($d in @('AA_INSTALL', 'CP_INSTALL', 'WC_INSTALL', 'IM_INSTALL')) {
     $p = Join-Path $target $d
     if (Test-Path $p) {
         Remove-Item -Recurse -Force $p
