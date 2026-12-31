@@ -27,6 +27,7 @@ typedef struct {
     int link_up;
     int auth_ok;
     int ident_ok;
+    int ident_level;        /* 0=full, 1=HUD+CarPlay only, 2=bare minimal */
     int rgi_started;
     int np_started;
     int ml_started;

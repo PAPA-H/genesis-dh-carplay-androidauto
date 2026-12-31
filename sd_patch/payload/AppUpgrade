@@ -354,6 +354,11 @@ if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_uism" 
   sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
 fi
 
+if [ -f "$SDROOT/collect-stock-ipod.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_ipod" ]; then
+  log "collecting stock iPod MFi library & running pre-plug I2C probe"
+  sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-ipod failed (rc=$?)"
+fi
+
 # Close SD logging & restore original RO mount BEFORE launching background supervisors
 restore_sd_ro
 

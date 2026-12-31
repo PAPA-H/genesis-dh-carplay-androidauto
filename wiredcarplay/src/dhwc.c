@@ -54,6 +54,8 @@ static const char *ctrl_fifo = NULL;
 static int disp_w = 1280, disp_h = 720, disp_fps = 20, disp_dpi = 180;
 static int probe_once = 0;
 static int probe_i2c_opt = 0;
+static int probe_i2c_only = 0;
+static int auth_only_opt = 0;
 static int no_xwin = 0;
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -212,51 +214,60 @@ static int pipe_ensure_locked(wc_pipe_t *wp, const char *cmd)
     return 0;
 }
 
-/* Bounded non-blocking write: NEVER stalls USB/TCP/touch or leaves zombie children on EPIPE */
-static void pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, size_t len, unsigned max_wait_ms)
+/* Bounded non-blocking write: returns 0 if full buffer written, 1 if dropped/backpressure, -1 on error */
+static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, size_t len, unsigned max_wait_ms, int require_shown)
 {
-    if (!cmd || !cmd[0] || !len || !g_running) return;
+    if (!cmd || !cmd[0] || !len || !g_running) return -1;
     pid_t dead_pid = -1;
+    int dropped = 0;
     pthread_mutex_lock(&wp->lock);
+    /* Check g_video_shown INSIDE wp->lock so decoder can NEVER respawn right after AppCamera closes it! */
+    if (require_shown && !g_video_shown) {
+        pthread_mutex_unlock(&wp->lock);
+        return -1;
+    }
     if (pipe_ensure_locked(wp, cmd) != 0) {
         pthread_mutex_unlock(&wp->lock);
-        return;
+        return -1;
     }
     size_t off = 0;
     uint64_t end_ms = wc_mono_ms() + max_wait_ms;
     while (off < len && g_running && wp->fd >= 0) {
+        if (require_shown && !g_video_shown) { dropped = 1; break; }
         ssize_t w = write(wp->fd, data + off, len - off);
         if (w > 0) { off += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             uint64_t now = wc_mono_ms();
-            if (now >= end_ms) break; /* Drop remainder cleanly on sink backpressure */
+            if (now >= end_ms) { dropped = 1; break; }
             struct pollfd pfd = { wp->fd, POLLOUT, 0 };
             int rem = (int)(end_ms - now);
             if (rem > 20) rem = 20;
-            if (poll(&pfd, 1, rem) <= 0) break;
+            if (poll(&pfd, 1, rem) <= 0) { dropped = 1; break; }
             if (pfd.revents & (POLLERR | POLLHUP)) {
                 close(wp->fd); wp->fd = -1;
                 dead_pid = wp->pid; wp->pid = -1;
                 wp->next_spawn_ms = wc_mono_ms() + 5000;
+                dropped = 1;
                 break;
             }
             continue;
         }
-        /* Fatal write error (EPIPE, etc.) -> retire & reap child with 5s respawn cooldown */
         close(wp->fd); wp->fd = -1;
         dead_pid = wp->pid; wp->pid = -1;
         wp->next_spawn_ms = wc_mono_ms() + 5000;
+        dropped = 1;
         break;
     }
     pthread_mutex_unlock(&wp->lock);
     if (dead_pid > 0) reap_pgrp(dead_pid);
+    return (dropped || off < len) ? 1 : 0;
 }
 
 static void live_hud_emit(void *ctx, const char *line)
 {
     (void)ctx;
-    if (hud_cmd && line) pipe_write_nb(&g_hud, hud_cmd, (const uint8_t *)line, strlen(line), 25);
+    if (hud_cmd && line) pipe_write_nb(&g_hud, hud_cmd, (const uint8_t *)line, strlen(line), 25, 0);
 }
 
 static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_idr)
@@ -267,13 +278,16 @@ static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_i
         if (!is_idr) return;
         g_wait_idr = 0;
     }
-    pipe_write_nb(&g_vid, video_cmd, annexb, len, 15);
+    if (pipe_write_nb(&g_vid, video_cmd, annexb, len, 15, 1) != 0) {
+        /* Any partial/dropped frame forces wait for next clean IDR keyframe */
+        g_wait_idr = 1;
+    }
 }
 
 static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
 {
     (void)ctx;
-    if (audio_cmd) pipe_write_nb(&g_aud, audio_cmd, pcm, len, 15);
+    if (audio_cmd) pipe_write_nb(&g_aud, audio_cmd, pcm, len, 15, 0);
 }
 
 /* ---------- X11 Visibility & AppCamera Safety Monitor (kills decoder immediately on reverse/HOME!) ---------- */
@@ -339,13 +353,18 @@ static void *xwin_thread(void *arg)
         }
         int want = (!cam_up) && host_up;
         if (!want && g_video_shown) {
+            /* Set g_video_shown=0 under g_vid.lock BEFORE reaping so live_video_cb cannot respawn! */
+            pthread_mutex_lock(&g_vid.lock);
             g_video_shown = 0;
             g_wait_idr = 1;
+            pthread_mutex_unlock(&g_vid.lock);
             pipe_close(&g_vid);
             wc_log("xwin: video hidden (%s) -> decoder stopped immediately", cam_up ? "AppCamera" : "host unmapped");
         } else if (want && !g_video_shown) {
+            pthread_mutex_lock(&g_vid.lock);
             g_wait_idr = 1;
             g_video_shown = 1;
+            pthread_mutex_unlock(&g_vid.lock);
             wc_log("xwin: DHSwitchHostWC active -> video enabled (waiting for IDR)");
         }
         usleep(40000);
@@ -908,8 +927,9 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     wc_log("direct iPhone opened: %04x:%04x serial=%s orig_cfg=%d", dd.idVendor, dd.idProduct, mser, orig_cfg);
     wc_set_status("FOUND iPhone %04x:%04x cfg=%d", dd.idVendor, dd.idProduct, orig_cfg);
 
-    /* Never switch phone USB mode if MFi credentials are missing (unless explicit --probe-once) */
-    if (!wc_mfi_is_ready(mfi) && !probe_once) {
+    /* Never switch phone USB mode if MFi credentials are missing (unless --probe-once or --probe-i2c diagnostic) */
+    int diag_probe = (!wc_mfi_is_ready(mfi) && (probe_once || probe_i2c_opt));
+    if (!wc_mfi_is_ready(mfi) && !diag_probe) {
         wc_log("MFi credentials not provisioned -> skipping wIndex=4 switch (add WC_INSTALL/mfi/accessory.p7b + accessory.pk8)");
         wc_set_status("NEED_MFI iPhone=%04x:%04x", dd.idVendor, dd.idProduct);
         U.close(h);
@@ -1024,18 +1044,49 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         wc_log("CDC-NCM data if=%d alt=%d rc=%d", cfg.ncm_data_if, cfg.ncm_data_alt, ar);
     }
 
-    if (probe_once) {
-        /* Bench/parked probe: also verify usbmux -> lockdownd -> StartService(carkit) before clean handback! */
+    if (probe_once || diag_probe || auth_only_opt) {
+        /* Safe auth/protocol probe: run lockdownd + com.apple.carkit.service + iAP2 Auth & Ident (NO unencrypted AirPlay audio!), then hand back wIndex=0! */
         if (claimed_mux && cfg.mux_in && cfg.mux_out) {
             live_sess_t psess;
             memset(&psess, 0, sizeof psess);
             psess.h = h;
             psess.cfg = cfg;
+            psess.mfi = mfi;
             snprintf(psess.serial, sizeof psess.serial, "%s", serial);
             wc_mux_init(&psess.mux, live_mux_usb_wr, live_mux_usb_rd, &psess, &psess.abort);
+            wc_iap2_init(&psess.iap2, mfi, live_iap2_tx, &psess, live_hud_emit, NULL);
             int cport = 0, cssl = 0;
             int lrc = wc_lockdown_start_carkit(&psess.mux, lockdown_dir, serial, &cport, &cssl);
-            wc_log("probe-once lockdownd StartService(carkit) rc=%d port=%d ssl=%d", lrc, cport, cssl);
+            wc_log("auth-probe lockdownd StartService(carkit) rc=%d port=%d ssl=%d", lrc, cport, cssl);
+            if (lrc == 0 && cport > 0 && wc_mux_tcp_connect(&psess.mux, (uint16_t)cport) == 0) {
+                if (!cssl || wc_mux_tls_upgrade(&psess.mux, lockdown_dir) == 0) {
+                    static const uint8_t iap2_detect[6] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
+                    uint8_t tmp[4096];
+                    if (wc_mux_stream_write(&psess.mux, iap2_detect, sizeof iap2_detect) == 0) {
+                        int dr = wc_mux_stream_read(&psess.mux, tmp, sizeof tmp, 2000);
+                        wc_log("auth-probe iAP2 Detect reply: %d bytes (%02x %02x)", dr, dr > 0 ? tmp[0] : 0, dr > 1 ? tmp[1] : 0);
+                    }
+                    wc_iap2_send_syn(&psess.iap2);
+                    wc_buf_t rxbuf = { NULL, 0, 0 };
+                    uint64_t end_ms = wc_mono_ms() + 15000;
+                    while (g_running && wc_mono_ms() < end_ms) {
+                        int r = wc_mux_stream_read(&psess.mux, tmp, sizeof tmp, 250);
+                        if (r < 0) { wc_log("auth-probe iAP2 stream closed (r=%d)", r); break; }
+                        if (r > 0 && wc_iap2_feed_stream(&psess.iap2, &rxbuf, tmp, (size_t)r) != 0) {
+                            wc_log("auth-probe iAP2 finished/stopped (auth_ok=%d ident_ok=%d)", psess.iap2.auth_ok, psess.iap2.ident_ok);
+                            break;
+                        }
+                        if (psess.iap2.ident_ok) {
+                            /* Keep reading 2s more to capture any post-ident messages (e.g., 0x4300 CarPlay), then exit cleanly */
+                            static int post_ticks = 0;
+                            if (++post_ticks >= 8) break;
+                        }
+                    }
+                    wc_buf_free(&rxbuf);
+                    wc_log("auth-probe SUMMARY: link_up=%d auth_ok=%d ident_ok=%d level=%d",
+                           psess.iap2.link_up, psess.iap2.auth_ok, psess.iap2.ident_ok, psess.iap2.ident_level);
+                }
+            }
             wc_mux_close(&psess.mux);
         }
         wc_set_status("PROBE_OK cfg=%d ntb=%u mfi=%d", cfg.cfg_val, ntb_out_max, wc_mfi_is_ready(mfi));
@@ -1174,6 +1225,11 @@ int main(int argc, char **argv)
             probe_once = 1;
         } else if (strcmp(argv[i], "--probe-i2c") == 0) {
             probe_i2c_opt = 1;
+        } else if (strcmp(argv[i], "--probe-i2c-only") == 0) {
+            probe_i2c_opt = 1;
+            probe_i2c_only = 1;
+        } else if (strcmp(argv[i], "--auth-only") == 0) {
+            auth_only_opt = 1;
         } else if (strcmp(argv[i], "--no-xwin") == 0) {
             no_xwin = 1;
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
@@ -1200,8 +1256,8 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.3.0 Hardened Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d)",
-           disp_dpi, disp_fps, probe_once, probe_i2c_opt);
+    wc_log("dhwc starting (R1.3.1 Hardened Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+           disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 
     wc_mfi_t mfi;
@@ -1210,6 +1266,11 @@ int main(int argc, char **argv)
         wc_mfi_probe_i2c(&mfi);
     } else {
         wc_log("MFi I2C probe skipped (set WC_PROBE_I2C=1 or --probe-i2c to enable)");
+    }
+    if (probe_i2c_only) {
+        wc_mfi_free(&mfi);
+        wc_log("dhwc --probe-i2c-only exited cleanly");
+        return 0;
     }
     wc_mfi_probe_sw(&mfi, mfi_dir);
 

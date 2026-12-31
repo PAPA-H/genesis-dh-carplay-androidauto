@@ -164,7 +164,7 @@ int wc_iap2_send_syn(wc_iap2_t *st)
     return send_link_pkt(st, IAP2_CTRL_SYN, 0, syn, 13);
 }
 
-static int send_ident_info(wc_iap2_t *st)
+static int send_ident_info(wc_iap2_t *st, int level)
 {
     uint8_t tlvs[1536];
     size_t o = 0;
@@ -172,7 +172,7 @@ static int send_ident_info(wc_iap2_t *st)
     const char *model = "DIS 2.0";
     const char *mfr   = "Hyundai";
     const char *ser   = "DH2015CARPLAY01";
-    const char *fw    = "1.3.0";
+    const char *fw    = "1.3.1";
     const char *hw    = "DH92";
     const char *lang  = "ko";
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0000, name,  strlen(name) + 1);
@@ -182,25 +182,24 @@ static int send_ident_info(wc_iap2_t *st)
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0004, fw,    strlen(fw) + 1);
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0005, hw,    strlen(hw) + 1);
 
-    /* MessagesSentByAccessory (0x0006):
-     * RouteGuidance (0x5200, 0x5203) + NowPlaying (0x5000, 0x5002) + MediaLibrary (0x4C00, 0x4C02, 0x4C04) */
-    uint8_t sent_ids[14] = {
-        0x52, 0x00, 0x52, 0x03,
-        0x50, 0x00, 0x50, 0x02,
-        0x4C, 0x00, 0x4C, 0x02, 0x4C, 0x04
-    };
-    o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0006, sent_ids, sizeof sent_ids);
+    if (level == 0) {
+        /* Full: RouteGuidance (0x5200, 0x5203) + NowPlaying (0x5000, 0x5002) */
+        uint8_t sent_ids[8] = { 0x52, 0x00, 0x52, 0x03, 0x50, 0x00, 0x50, 0x02 };
+        uint8_t recv_ids[6] = { 0x52, 0x01, 0x52, 0x02, 0x50, 0x01 };
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0006, sent_ids, sizeof sent_ids);
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0007, recv_ids, sizeof recv_ids);
+    } else if (level == 1) {
+        /* HUD + CarPlay only (no NowPlaying) */
+        uint8_t sent_ids[4] = { 0x52, 0x00, 0x52, 0x03 };
+        uint8_t recv_ids[4] = { 0x52, 0x01, 0x52, 0x02 };
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0006, sent_ids, sizeof sent_ids);
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0007, recv_ids, sizeof recv_ids);
+    } else {
+        /* Minimal fallback: empty message lists */
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0006, NULL, 0);
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0007, NULL, 0);
+    }
 
-    /* MessagesReceivedFromDevice (0x0007):
-     * RouteGuidance (0x5201, 0x5202) + NowPlaying (0x5001) + MediaLibrary (0x4C01, 0x4C03) */
-    uint8_t recv_ids[10] = {
-        0x52, 0x01, 0x52, 0x02,
-        0x50, 0x01,
-        0x4C, 0x01, 0x4C, 0x03
-    };
-    o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0007, recv_ids, sizeof recv_ids);
-
-    /* PowerProvidingCapability (0x0008): 0=none; MaximumCurrentDrawnFromDevice (0x0009): 0mA */
     uint8_t pwr = 0;
     uint8_t cur0[2] = { 0x00, 0x00 };
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0008, &pwr, 1);
@@ -208,71 +207,74 @@ static int send_ident_info(wc_iap2_t *st)
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x000C, lang, strlen(lang) + 1);
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x000D, lang, strlen(lang) + 1);
 
-    /* USBHostTransportComponent (0x0010) declaring CarPlay-capable host link */
+    /* USBHostTransportComponent (0x0010): ID=1, Name, SupportsiAP2(0x0002), InterfaceNum(0x0003=1), SupportsCarPlay(0x0004) */
     uint8_t comp[64];
     size_t co = 0;
     uint8_t cid[2] = { 0x00, 0x01 };
+    uint8_t if1 = 1;
     const char *cname = "USB CarPlay";
     co += put_tlv(comp + co, sizeof(comp) - co, 0x0000, cid, 2);
     co += put_tlv(comp + co, sizeof(comp) - co, 0x0001, cname, strlen(cname) + 1);
-    co += put_tlv(comp + co, sizeof(comp) - co, 0x0002, NULL, 0); /* TransportSupportsiAP2Connection */
-    co += put_tlv(comp + co, sizeof(comp) - co, 0x0003, NULL, 0); /* TransportSupportsCarPlay */
+    co += put_tlv(comp + co, sizeof(comp) - co, 0x0002, NULL, 0);
+    if (level < 2) {
+        co += put_tlv(comp + co, sizeof(comp) - co, 0x0003, &if1, 1);
+        co += put_tlv(comp + co, sizeof(comp) - co, 0x0004, NULL, 0);
+    }
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0010, comp, co);
 
-    /* RouteGuidanceDisplayComponent (0x001E) for Genesis DH HUD/Cluster TBT */
-    uint8_t rgc[128];
-    size_t ro = 0;
-    uint8_t rgid[2] = { 0x00, 0x01 };
-    const char *rgname = "Genesis DH HUD";
-    uint8_t max64[2] = { 0x00, 0x40 };
-    uint8_t cap32[2] = { 0x00, 0x20 };
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0000, rgid, 2);
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0001, rgname, strlen(rgname) + 1);
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0002, max64, 2); /* MaxCurrentRoadNameLength */
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0003, max64, 2); /* MaxDestinationNameLength */
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0004, max64, 2); /* MaxAfterManeuverRoadNameLength */
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0005, max64, 2); /* MaxManeuverDescriptionLength */
-    ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0006, cap32, 2); /* MaxGuidanceManeuverStorageCapacity */
-    o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x001E, rgc, ro);
+    if (level < 2) {
+        uint8_t rgc[128];
+        size_t ro = 0;
+        uint8_t rgid[2] = { 0x00, 0x01 };
+        const char *rgname = "Genesis DH HUD";
+        uint8_t max64[2] = { 0x00, 0x40 };
+        uint8_t cap32[2] = { 0x00, 0x20 };
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0000, rgid, 2);
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0001, rgname, strlen(rgname) + 1);
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0002, max64, 2);
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0003, max64, 2);
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0004, max64, 2);
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0005, max64, 2);
+        ro += put_tlv(rgc + ro, sizeof(rgc) - ro, 0x0006, cap32, 2);
+        o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x001E, rgc, ro);
+    }
 
-    wc_log("iAP2 -> sending IdentificationInformation (0x1D01, %u bytes: CarPlay + HUD TBT + NowPlaying + MediaLibrary)", (unsigned)o);
+    wc_log("iAP2 -> sending IdentificationInformation (0x1D01 level=%d, %u bytes)", level, (unsigned)o);
     return send_ctrl_msg(st, 0x1D01, tlvs, o);
 }
 
 static int send_start_subscriptions(wc_iap2_t *st)
 {
-    /* 1. StartRouteGuidanceUpdates (0x5200) with ComponentID=1 */
-    uint8_t rg_tlv[16];
-    uint8_t cid[2] = { 0x00, 0x01 };
-    size_t ro = put_tlv(rg_tlv, sizeof rg_tlv, 0x0000, cid, 2);
-    st->rgi_started = 1;
-    if (send_ctrl_msg(st, 0x5200, rg_tlv, ro) != 0) return -1;
+    if (st->ident_level < 2) {
+        uint8_t rg_tlv[16];
+        uint8_t cid[2] = { 0x00, 0x01 };
+        size_t ro = put_tlv(rg_tlv, sizeof rg_tlv, 0x0000, cid, 2);
+        st->rgi_started = 1;
+        if (send_ctrl_msg(st, 0x5200, rg_tlv, ro) != 0) return -1;
+    }
+    if (st->ident_level == 0) {
+        uint8_t np_tlv[128];
+        size_t no = 0;
+        uint8_t mi[48];
+        size_t mio = 0;
+        mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x0001, NULL, 0);
+        mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x0004, NULL, 0);
+        mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x0006, NULL, 0);
+        mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x000C, NULL, 0);
+        no += put_tlv(np_tlv + no, sizeof(np_tlv) - no, 0x0000, mi, mio);
 
-    /* 2. StartNowPlayingUpdates (0x5000): MediaItemAttributes(0x0000) + PlaybackAttributes(0x0001) */
-    uint8_t np_tlv[128];
-    size_t no = 0;
-    uint8_t mi[48];
-    size_t mio = 0;
-    mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x0001, NULL, 0); /* Title */
-    mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x0004, NULL, 0); /* PlaybackDurationInMs */
-    mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x0006, NULL, 0); /* AlbumTitle */
-    mio += put_tlv(mi + mio, sizeof(mi) - mio, 0x000C, NULL, 0); /* Artist */
-    no += put_tlv(np_tlv + no, sizeof(np_tlv) - no, 0x0000, mi, mio);
-
-    uint8_t pb[48];
-    size_t pbo = 0;
-    pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0000, NULL, 0); /* PlaybackStatus */
-    pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0001, NULL, 0); /* PlaybackElapsedTimeInMs */
-    pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0002, NULL, 0); /* PlaybackQueueIndex */
-    pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0003, NULL, 0); /* PlaybackQueueCount */
-    pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0009, NULL, 0); /* PlaybackAppName */
-    no += put_tlv(np_tlv + no, sizeof(np_tlv) - no, 0x0001, pb, pbo);
-    st->np_started = 1;
-    if (send_ctrl_msg(st, 0x5000, np_tlv, no) != 0) return -1;
-
-    /* 3. StartMediaLibraryInformation (0x4C00) for music library & playlists */
-    st->ml_started = 1;
-    return send_ctrl_msg(st, 0x4C00, NULL, 0);
+        uint8_t pb[48];
+        size_t pbo = 0;
+        pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0000, NULL, 0);
+        pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0001, NULL, 0);
+        pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0002, NULL, 0);
+        pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0003, NULL, 0);
+        pbo += put_tlv(pb + pbo, sizeof(pb) - pbo, 0x0009, NULL, 0);
+        no += put_tlv(np_tlv + no, sizeof(np_tlv) - no, 0x0001, pb, pbo);
+        st->np_started = 1;
+        if (send_ctrl_msg(st, 0x5000, np_tlv, no) != 0) return -1;
+    }
+    return 0;
 }
 
 static void emit_tbt_if_ready(wc_iap2_t *st, const char *cur_road)
@@ -396,24 +398,22 @@ static void handle_media_library_info(wc_iap2_t *st, const uint8_t *msg, size_t 
         o += plen;
     }
     if (st->ml_uid[0]) {
-        wc_log("iAP2 MediaLibrary discovered: name='%s' uid='%s' -> subscribing 0x4C02", st->ml_name, st->ml_uid);
+        wc_log("iAP2 MediaLibrary discovered: name='%s' uid='%s' -> subscribing 0x4C03", st->ml_name, st->ml_uid);
         uint8_t tlvs[256];
         size_t to = 0;
         to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0000, st->ml_uid, strlen(st->ml_uid) + 1);
-        /* Request MediaItemProperties (0x0002): Title(0x01), Album(0x06), Artist(0x0C) */
         uint8_t mip[32];
         size_t mo = 0;
         mo += put_tlv(mip + mo, sizeof(mip) - mo, 0x0001, NULL, 0);
         mo += put_tlv(mip + mo, sizeof(mip) - mo, 0x0006, NULL, 0);
         mo += put_tlv(mip + mo, sizeof(mip) - mo, 0x000C, NULL, 0);
         to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0002, mip, mo);
-        /* Request MediaPlaylistProperties (0x0003): Name(0x01), ContainedMediaItems(0x06) */
         uint8_t mpp[24];
         size_t po = 0;
         po += put_tlv(mpp + po, sizeof(mpp) - po, 0x0001, NULL, 0);
         po += put_tlv(mpp + po, sizeof(mpp) - po, 0x0006, NULL, 0);
         to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0003, mpp, po);
-        send_ctrl_msg(st, 0x4C02, tlvs, to);
+        send_ctrl_msg(st, 0x4C03, tlvs, to);
     }
 }
 
@@ -479,6 +479,16 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
     uint16_t mid  = rd_be16(msg + 4);
     if (mlen < 6 || mlen > len) return -1;
 
+    /* Log EVERY incoming iAP2 Control message ID + short hex preview (never silently drop unknown IDs!) */
+    if (mid != 0x5201 && mid != 0x5202 && mid != 0x5001) {
+        char hx[120] = "";
+        for (size_t i = 6; i < mlen && i < 30; i++) {
+            char b[4]; snprintf(b, sizeof b, "%02x ", msg[i]);
+            strncat(hx, b, sizeof(hx) - strlen(hx) - 1);
+        }
+        wc_log("iAP2 RX mid=0x%04x len=%u payload=[%s]", mid, (unsigned)(mlen - 6), hx);
+    }
+
     /* --- 1. Authentication (0xAA00..0xAA05) --- */
     if (mid == 0xAA00) {
         uint8_t cert[2048];
@@ -526,13 +536,14 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
         return -1;
     }
 
-    /* --- 2. Identification (0x1D00..0x1D03) --- */
+    /* --- 2. Identification (0x1D00..0x1D03 with automatic fallback retry) --- */
     if (mid == 0x1D00) {
-        return send_ident_info(st);
+        st->ident_level = 0;
+        return send_ident_info(st, st->ident_level);
     }
     if (mid == 0x1D02) {
         st->ident_ok = 1;
-        wc_log("iAP2 IdentificationAccepted (0x1D02)! Subscribing RouteGuidance(0x5200) + NowPlaying(0x5000) + MediaLibrary(0x4C00)");
+        wc_log("iAP2 IdentificationAccepted (0x1D02 level=%d)! Subscribing HUD TBT + NowPlaying", st->ident_level);
         return send_start_subscriptions(st);
     }
     if (mid == 0x1D03) {
@@ -547,7 +558,11 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
             strncat(hx, tmp, sizeof(hx) - strlen(hx) - 1);
             o += plen;
         }
-        wc_log("iAP2 IdentificationRejected (0x1D03) rejected_tlvs=[%s]", hx[0] ? hx + 1 : "none");
+        wc_log("iAP2 IdentificationRejected (0x1D03 level=%d) rejected_tlvs=[%s]", st->ident_level, hx[0] ? hx + 1 : "none");
+        if (st->ident_level < 2) {
+            st->ident_level++;
+            return send_ident_info(st, st->ident_level);
+        }
         return -1;
     }
 
@@ -638,7 +653,7 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
         handle_media_library_info(st, msg, mlen);
         return 0;
     }
-    if (mid == 0x4C03) {
+    if (mid == 0x4C04) {
         handle_media_library_update(st, msg, mlen);
         return 0;
     }
@@ -767,7 +782,7 @@ int wc_iap2_selftest_hud(wc_hud_emit_fn emit, void *ctx)
     pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x5201);
     wc_iap2_on_ctrl_msg(&st, pkt, o);
 
-    /* 5. MediaLibraryUpdate (0x4C03) playlist + NowPlayingUpdate (0x5001) -> mmeta + mstat */
+    /* 5. MediaLibraryUpdate (0x4C04) playlist + NowPlayingUpdate (0x5001) -> mmeta + mstat */
     uint8_t ml_pl[64], ml_item[128];
     size_t plo = put_tlv(ml_pl, sizeof ml_pl, 0x0001, "DriveMix", 9);
     size_t ito = 0;
@@ -776,7 +791,7 @@ int wc_iap2_selftest_hud(wc_hud_emit_fn emit, void *ctx)
     o = 6;
     o += put_tlv(pkt + o, sizeof(pkt) - o, 0x0003, ml_pl, plo);
     o += put_tlv(pkt + o, sizeof(pkt) - o, 0x0002, ml_item, ito);
-    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x4C03);
+    pkt[0] = 0x40; pkt[1] = 0x40; wr_be16(pkt + 2, (uint16_t)o); wr_be16(pkt + 4, 0x4C04);
     wc_iap2_on_ctrl_msg(&st, pkt, o);
 
     uint8_t mi[128], pb[64];
@@ -815,7 +830,7 @@ static int mock_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
         else if (mid == 0x5200) t->rgi_seen++;
         else if (mid == 0x5000) t->np_seen++;
         else if (mid == 0x4C00) t->ml_seen++;
-        else if (mid == 0x4C02) t->ml_sub_seen++;
+        else if (mid == 0x4C03) t->ml_sub_seen++;
     }
     return 0;
 }
@@ -858,15 +873,15 @@ int wc_iap2_selftest_full_session(void)
     uint8_t m5[6] = { 0x40, 0x40, 0x00, 0x06, 0xAA, 0x05 };
     if (wc_iap2_on_ctrl_msg(&st, m5, sizeof m5) != 0 || !st.auth_ok) { wc_mfi_free(&m); return -5; }
 
-    /* Step 3: 0x1D00 -> 0x1D01, 0x1D02 -> 0x5200 + 0x5000 + 0x4C00 */
+    /* Step 3: 0x1D00 -> 0x1D01, 0x1D02 -> 0x5200 + 0x5000 */
     uint8_t d0[6] = { 0x40, 0x40, 0x00, 0x06, 0x1D, 0x00 };
     uint8_t d2[6] = { 0x40, 0x40, 0x00, 0x06, 0x1D, 0x02 };
     if (wc_iap2_on_ctrl_msg(&st, d0, sizeof d0) != 0) { wc_mfi_free(&m); return -6; }
-    if (wc_iap2_on_ctrl_msg(&st, d2, sizeof d2) != 0 || !st.ident_ok || !st.rgi_started || !st.np_started || !st.ml_started) {
+    if (wc_iap2_on_ctrl_msg(&st, d2, sizeof d2) != 0 || !st.ident_ok || !st.rgi_started || !st.np_started) {
         wc_mfi_free(&m); return -7;
     }
 
-    /* Step 4: 0x4C01 MediaLibraryInformation -> auto-subscribes 0x4C02 */
+    /* Step 4: 0x4C01 MediaLibraryInformation -> auto-subscribes 0x4C03 */
     uint8_t ml_info[64], sub[48];
     size_t so = 0;
     so += put_tlv(sub + so, sizeof(sub) - so, 0x0000, "iPhoneMusic", 12);
@@ -877,7 +892,7 @@ int wc_iap2_selftest_full_session(void)
 
     wc_mfi_free(&m);
     if (!(mt.syn_seen == 1 && mt.cert_seen == 1 && mt.sig_seen == 1 && mt.ident_seen == 1 &&
-          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_seen == 1 && mt.ml_sub_seen == 1))
+          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_sub_seen == 1))
         return -9;
     return 0;
 }

@@ -7,11 +7,6 @@ LOG=${DHWC_LOG:-$D/dhwc.log}
 export DHWC_LOG=$LOG
 export AAHU_HUD_MODE=wc
 export AAHU_HUD_LOG=$D/hud.log
-# Enable stock cluster media (track/artist/playlist on 0x0114+0x048F) when audio is wired (not BT),
-# while aa-hud.py permanently yields to any active stock BT/Radio/DMB source so HUD icons never blink!
-if [ "${WC_BT_AUDIO:-0}" = "0" ] && [ "${WC_CLUSTER_MEDIA:-1}" != "0" ]; then
-  export AAHU_CLUSTER_MEDIA=1
-fi
 
 # Rotate dhwc.log at 512KB
 if [ -f "$LOG" ]; then
@@ -48,6 +43,11 @@ load_conf() {
 }
 load_conf "$D/wc.conf"
 load_conf /navi/WC_INSTALL/wc.conf
+
+# Apply WC_CLUSTER_MEDIA AFTER wc.conf is loaded (fixed config load ordering!)
+if [ "${WC_BT_AUDIO:-0}" = "0" ] && [ "${WC_CLUSTER_MEDIA:-1}" != "0" ]; then
+  export AAHU_CLUSTER_MEDIA=1
+fi
 
 # Discover X11 DISPLAY/XAUTHORITY (same as run-dhcp.sh) so dh-ui.py wc & video sink attach to :0
 export DISPLAY=:0
@@ -125,6 +125,7 @@ fi
 echo $$ > /tmp/dhwc-active
 set -- -p "${WC_DPI:-180}" -s /tmp/dhwc-status.txt -m "$D/mfi" -l "$D/lockdown" -P "$FIFO"
 [ "${WC_PROBE_I2C:-0}" = "1" ] && set -- --probe-i2c "$@"
+[ "${WC_AUTH_ONLY:-0}" = "1" ] && set -- --auth-only "$@"
 [ -n "$VID_CMD" ] && set -- "$@" -V "$VID_CMD"
 [ -n "$AUD_CMD" ] && set -- "$@" -A "$AUD_CMD"
 [ -n "$HUD_CMD" ] && set -- "$@" -H "$HUD_CMD"

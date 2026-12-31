@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -47,14 +48,32 @@ void wc_mfi_free(wc_mfi_t *m)
     }
 }
 
-static int i2c_read_reg(int fd, uint8_t reg, uint8_t *out, size_t n)
+/* Read N bytes from register `reg`; reports distinct write/read errno if out_stage/out_err provided */
+static int i2c_read_reg_ex(int fd, uint8_t reg, uint8_t *out, size_t n, char *out_stage, int *out_err)
 {
-    for (int tries = 0; tries < 4; tries++) {
-        if (write(fd, &reg, 1) == 1 && read(fd, out, n) == (ssize_t)n)
-            return 0;
+    char stg = 'w';
+    int last_e = 0;
+    for (int tries = 0; tries < 6; tries++) {
+        if (write(fd, &reg, 1) == 1) {
+            usleep(1000);
+            if (read(fd, out, n) == (ssize_t)n)
+                return 0;
+            stg = 'r';
+            last_e = errno;
+        } else {
+            stg = 'w';
+            last_e = errno;
+        }
         usleep(5000);
     }
+    if (out_stage) *out_stage = stg;
+    if (out_err) *out_err = last_e;
     return -1;
+}
+
+static int i2c_read_reg(int fd, uint8_t reg, uint8_t *out, size_t n)
+{
+    return i2c_read_reg_ex(fd, reg, out, n, NULL, NULL);
 }
 
 static int i2c_write_reg(int fd, uint8_t reg, const uint8_t *data, size_t n)
@@ -63,7 +82,7 @@ static int i2c_write_reg(int fd, uint8_t reg, const uint8_t *data, size_t n)
     uint8_t buf[257];
     buf[0] = reg;
     if (n) memcpy(buf + 1, data, n);
-    for (int tries = 0; tries < 4; tries++) {
+    for (int tries = 0; tries < 6; tries++) {
         if (write(fd, buf, 1 + n) == (ssize_t)(1 + n))
             return 0;
         usleep(5000);
@@ -71,46 +90,118 @@ static int i2c_write_reg(int fd, uint8_t reg, const uint8_t *data, size_t n)
     return -1;
 }
 
-void wc_mfi_probe_i2c(wc_mfi_t *m)
+static void log_stock_ipod_inventory(void)
 {
-    const int addrs[2] = { 0x10, 0x11 };
-    DIR *d = opendir("/dev");
-    if (!d) { wc_log("MFi I2C probe: /dev unreadable"); return; }
-    struct dirent *de;
-    int buses = 0;
-    while ((de = readdir(d)) != NULL) {
-        if (strncmp(de->d_name, "i2c-", 4) != 0) continue;
-        buses++;
-        char path[64];
-        snprintf(path, sizeof path, "/dev/%s", de->d_name);
-        int fd = open(path, O_RDWR);
-        if (fd < 0) continue;
-        for (int i = 0; i < 2; i++) {
-            if (ioctl(fd, I2C_SLAVE_IOCTL, addrs[i]) < 0) continue;
-            uint8_t info[8];
-            memset(info, 0, sizeof info);
-            if (i2c_read_reg(fd, 0x00, info, 8) == 0) {
-                if ((info[2] == 2 || info[2] == 3) && info[0] != 0x00 && info[0] != 0xFF) {
-                    m->i2c_found = 1;
-                    snprintf(m->i2c_dev, sizeof m->i2c_dev, "%s", path);
-                    m->i2c_addr = addrs[i];
-                    m->dev_ver = info[0];
-                    m->fw_ver = info[1];
-                    m->proto_maj = info[2];
-                    m->proto_min = info[3];
-                    m->dev_id = rd_be32(info + 4);
-                    wc_log("MFi I2C HIT: %s addr=0x%02x dev_ver=0x%02x fw=0x%02x proto=%u.%u dev_id=0x%08x",
-                           m->i2c_dev, m->i2c_addr, m->dev_ver, m->fw_ver, m->proto_maj, m->proto_min, m->dev_id);
-                    break;
-                }
+    const char *dirs[3] = { "/dev", "/app/lib", "/usr/lib" };
+    char found[512] = "";
+    for (int di = 0; di < 3; di++) {
+        DIR *d = opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            const char *nm = de->d_name;
+            if (strcasestr(nm, "ipod") || strcasestr(nm, "iap") ||
+                strcasestr(nm, "mfi") || strcasestr(nm, "apple") || strcasestr(nm, "auth")) {
+                char item[96];
+                snprintf(item, sizeof item, "%s%s/%s", found[0] ? "," : "", dirs[di], nm);
+                if (strlen(found) + strlen(item) + 1 < sizeof found) strcat(found, item);
             }
         }
-        close(fd);
-        if (m->i2c_found) break;
+        closedir(d);
     }
-    closedir(d);
-    if (!m->i2c_found)
-        wc_log("MFi I2C probe: scanned %d /dev/i2c-* bus(es) at 0x10/0x11 -> none detected", buses);
+    wc_log("stock iPod/MFi inventory: [%s]", found[0] ? found : "none");
+}
+
+static int probe_one_bus(wc_mfi_t *m, const char *bus_name, char *detail, size_t detail_sz)
+{
+    const int addrs[2] = { 0x10, 0x11 };
+    char path[64];
+    snprintf(path, sizeof path, "/dev/%s", bus_name);
+    if (access(path, F_OK) != 0) return 0;
+
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        char tmp[64];
+        snprintf(tmp, sizeof tmp, "%s%s:open=%d", detail[0] ? " " : "", bus_name, errno);
+        strncat(detail, tmp, detail_sz - strlen(detail) - 1);
+        return 1;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        /* NEVER use I2C_SLAVE_FORCE: if EBUSY, log it explicitly as a finding! */
+        if (ioctl(fd, I2C_SLAVE_IOCTL, addrs[i]) < 0) {
+            char tmp[64];
+            snprintf(tmp, sizeof tmp, "%s%s@%02x:ioctl=%d", detail[0] ? " " : "", bus_name, addrs[i], errno);
+            strncat(detail, tmp, detail_sz - strlen(detail) - 1);
+            continue;
+        }
+        /* Read registers 0x00..0x07 ONE BYTE AT A TIME (never assume 8-byte auto-increment!) */
+        uint8_t info[8];
+        memset(info, 0, sizeof info);
+        int ok = 1;
+        char stg = 'w';
+        int last_e = 0;
+        for (uint8_t reg = 0; reg < 8; reg++) {
+            if (i2c_read_reg_ex(fd, reg, &info[reg], 1, &stg, &last_e) != 0) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) {
+            wc_log("MFi I2C RAW %s@0x%02x: %02x %02x %02x %02x %02x %02x %02x %02x",
+                   path, addrs[i], info[0], info[1], info[2], info[3], info[4], info[5], info[6], info[7]);
+            if ((info[2] == 2 || info[2] == 3) && info[0] != 0x00 && info[0] != 0xFF) {
+                m->i2c_found = 1;
+                snprintf(m->i2c_dev, sizeof m->i2c_dev, "%s", path);
+                m->i2c_addr = addrs[i];
+                m->dev_ver = info[0];
+                m->fw_ver = info[1];
+                m->proto_maj = info[2];
+                m->proto_min = info[3];
+                m->dev_id = rd_be32(info + 4);
+                wc_log("MFi I2C HIT: %s addr=0x%02x dev_ver=0x%02x fw=0x%02x proto=%u.%u dev_id=0x%08x",
+                       m->i2c_dev, m->i2c_addr, m->dev_ver, m->fw_ver, m->proto_maj, m->proto_min, m->dev_id);
+                break;
+            }
+        } else {
+            char tmp[64];
+            snprintf(tmp, sizeof tmp, "%s%s@%02x:%c=%d", detail[0] ? " " : "", bus_name, addrs[i], stg, last_e);
+            strncat(detail, tmp, detail_sz - strlen(detail) - 1);
+        }
+    }
+    close(fd);
+    return 1;
+}
+
+void wc_mfi_probe_i2c(wc_mfi_t *m)
+{
+    /* Deterministic safe bus order for 2015 Genesis DH:
+     * i2c-1 (UcsDaemon bus, best candidate) -> i2c-0 -> i2c-8 -> i2c-9 (AppCamera bus LAST!) */
+    static const char *ordered[4] = { "i2c-1", "i2c-0", "i2c-8", "i2c-9" };
+    int buses = 0;
+    char detail[512] = "";
+    for (int i = 0; i < 4 && !m->i2c_found; i++) {
+        buses += probe_one_bus(m, ordered[i], detail, sizeof detail);
+    }
+    if (!m->i2c_found) {
+        DIR *d = opendir("/dev");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL && !m->i2c_found) {
+                if (strncmp(de->d_name, "i2c-", 4) != 0) continue;
+                int seen = 0;
+                for (int i = 0; i < 4; i++) {
+                    if (strcmp(de->d_name, ordered[i]) == 0) { seen = 1; break; }
+                }
+                if (!seen) buses += probe_one_bus(m, de->d_name, detail, sizeof detail);
+            }
+            closedir(d);
+        }
+    }
+    if (!m->i2c_found) {
+        wc_log("MFi I2C probe: scanned %d /dev/i2c-* bus(es) in safe order (1,0,8,9) -> none (%s)", buses, detail);
+        log_stock_ipod_inventory();
+    }
 }
 
 void wc_mfi_probe_sw(wc_mfi_t *m, const char *mfi_dir)
@@ -136,7 +227,6 @@ void wc_mfi_probe_sw(wc_mfi_t *m, const char *mfi_dir)
     if (nr != (size_t)sc.st_size) { free(cbuf); return; }
     cbuf[nr] = 0;
 
-    /* Support raw DER (.p7b/.der) and PEM-encoded X.509 / PKCS7 certificate */
     if (strstr((char *)cbuf, "-----BEGIN ")) {
         mbedtls_pem_context pem;
         mbedtls_pem_init(&pem);
@@ -191,7 +281,6 @@ int wc_mfi_is_ready(const wc_mfi_t *m)
 int wc_mfi_get_cert(wc_mfi_t *m, uint8_t *out, size_t cap, size_t *out_len)
 {
     if (!m || !out || !out_len) return -1;
-    /* Use one consistent backend: I2C if detected, otherwise SW (never mix cert & key across backends!) */
     if (m->i2c_found) {
         int rc = -1;
         int fd = open(m->i2c_dev, O_RDWR);
@@ -237,10 +326,10 @@ int wc_mfi_sign_challenge(wc_mfi_t *m, const uint8_t *challenge, size_t clen,
             uint8_t len_be[2];
             wr_be16(len_be, (uint16_t)clen);
             uint8_t start_cmd = 0x01;
+            uint8_t st = 0xFF, err_reg = 0xFF;
             if (i2c_write_reg(fd, 0x20, len_be, 2) == 0 &&
                 i2c_write_reg(fd, 0x21, challenge, clen) == 0 &&
                 i2c_write_reg(fd, 0x10, &start_cmd, 1) == 0) {
-                uint8_t st = 0;
                 for (int w = 0; w < 50; w++) {
                     usleep(10000);
                     if (i2c_read_reg(fd, 0x10, &st, 1) == 0 && (st & 0x70) == 0x10) {
@@ -256,6 +345,11 @@ int wc_mfi_sign_challenge(wc_mfi_t *m, const uint8_t *challenge, size_t clen,
                         break;
                     }
                 }
+            }
+            if (rc != 0) {
+                i2c_read_reg(fd, 0x05, &err_reg, 1);
+                wc_log("MFi I2C sign FAILED: clen=%u status_reg(0x10)=0x%02x err_reg(0x05)=0x%02x",
+                       (unsigned)clen, st, err_reg);
             }
         }
         close(fd);
@@ -283,7 +377,6 @@ int wc_mfi_selftest(void)
     wc_mfi_init(&m);
     if (!m.rng_inited) { wc_mfi_free(&m); return -1; }
 
-    /* Generate an ephemeral in-memory RSA-1024 key (fast on Atom/emulated i386) and verify sign + verify */
     mbedtls_pk_init(&m.pk);
     m.pk_inited = 1;
     if (mbedtls_pk_setup(&m.pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0) {
