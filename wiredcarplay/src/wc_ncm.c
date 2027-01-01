@@ -75,6 +75,18 @@ void wc_ncm_set_tx_params(wc_ncm_t *n, uint32_t max_ntb_out, uint16_t div, uint1
     n->ndp_out_align = (align >= 4 && align <= 64) ? align : 4;
 }
 
+void wc_ncm_set_hap_identity(wc_ncm_t *n, const uint8_t pk[32], const char *pi)
+{
+    if (!n) return;
+    if (pk) {
+        memcpy(n->hap_pk, pk, 32);
+        n->has_hap_pk = 1;
+    }
+    if (pi && pi[0]) {
+        snprintf(n->hap_pi, sizeof n->hap_pi, "%s", pi);
+    }
+}
+
 int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
 {
     if (!n || !n->usb_tx || eth_len < 14 || eth_len > WC_NCM_MTU + 18) return -1;
@@ -136,14 +148,15 @@ static int send_ip6_pkt(wc_ncm_t *n, const uint8_t dst_mac[6], const uint8_t dst
     return wc_ncm_send_eth(n, eth, 14 + 40 + plen);
 }
 
-static int send_tcp_seg(wc_ncm_t *n, wc_tcp_conn_t *c, uint8_t flags, const uint8_t *data, size_t dlen)
+static int send_tcp_seg_at(wc_ncm_t *n, wc_tcp_conn_t *c, uint32_t seq, uint8_t flags,
+                           const uint8_t *data, size_t dlen)
 {
     if (20 + dlen > 1440) return -1;
     uint8_t seg[1460];
     memset(seg, 0, 20);
     wr_be16(seg + 0, c->local_port);
     wr_be16(seg + 2, c->peer_port);
-    wr_be32(seg + 4, c->tx_seq);
+    wr_be32(seg + 4, seq);
     wr_be32(seg + 8, c->rx_ack);
     seg[12] = (20 / 4) << 4;
     seg[13] = flags;
@@ -151,12 +164,24 @@ static int send_tcp_seg(wc_ncm_t *n, wc_tcp_conn_t *c, uint8_t flags, const uint
     if (dlen) memcpy(seg + 20, data, dlen);
     uint16_t ck = ip6_checksum(n->local_ip6, c->peer_ip6, IP6_NH_TCP, seg, 20 + dlen);
     wr_be16(seg + 16, ck);
-    int rc = send_ip6_pkt(n, c->peer_mac, c->peer_ip6, IP6_NH_TCP, seg, 20 + dlen);
-    if (rc == 0) {
-        if (flags & (TCP_SYN | TCP_FIN)) c->tx_seq++;
-        c->tx_seq += (uint32_t)dlen;
+    return send_ip6_pkt(n, c->peer_mac, c->peer_ip6, IP6_NH_TCP, seg, 20 + dlen);
+}
+
+static int tcp_flush_unsent(wc_ncm_t *n, wc_tcp_conn_t *c)
+{
+    while (c->tx_sent < c->tx_unacked) {
+        if (c->tx_sent >= (size_t)c->peer_win) break; /* Respect peer TCP receive window */
+        size_t win_avail = (size_t)c->peer_win - c->tx_sent;
+        size_t unsent = c->tx_unacked - c->tx_sent;
+        size_t chunk = (unsent < win_avail) ? unsent : win_avail;
+        if (chunk > 1360) chunk = 1360;
+        int rc = send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK | TCP_PSH, c->tx_buf + c->tx_sent, chunk);
+        if (rc != 0) return rc;
+        c->tx_sent += chunk;
+        c->tx_seq += (uint32_t)chunk;
+        c->tx_last_ms = wc_mono_ms();
     }
-    return rc;
+    return 0;
 }
 
 int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port)
@@ -177,13 +202,18 @@ int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port)
     c->local_port = n->next_ephem_port++;
     if (n->next_ephem_port < 49152 || n->next_ephem_port > 65000) n->next_ephem_port = 49152;
     c->tx_seq = 0x20000U + (uint32_t)(cid * 1000);
+    c->tx_una_seq = c->tx_seq;
+    c->peer_win = 16384;
+    c->syn_pending = 1;
     c->rx_ack = 0;
     c->created_ms = wc_mono_ms();
+    c->tx_last_ms = c->created_ms;
     c->established = 0;
-    if (send_tcp_seg(n, c, TCP_SYN, NULL, 0) != 0) {
+    if (send_tcp_seg_at(n, c, c->tx_una_seq, TCP_SYN, NULL, 0) != 0) {
         c->used = 0;
         return -1;
     }
+    c->tx_seq = c->tx_una_seq + 1;
     wc_log("NCM TCP outbound SYN sent: cid=%d local_port=%u -> peer_port=%u", cid, c->local_port, peer_port);
     return cid;
 }
@@ -192,22 +222,75 @@ void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id)
 {
     if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return;
     wc_tcp_conn_t *c = &n->conns[conn_id];
-    send_tcp_seg(n, c, TCP_RST, NULL, 0);
+    (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_RST, NULL, 0);
     c->used = 0;
     c->established = 0;
+    c->tx_unacked = 0;
+    c->tx_sent = 0;
+    c->syn_pending = 0;
 }
 
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len)
 {
     if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return -1;
+    if (len == 0) return 0;
+    if (!data) return -1;
     wc_tcp_conn_t *c = &n->conns[conn_id];
-    size_t off = 0;
-    while (off < len) {
-        size_t chunk = (len - off > 1360) ? 1360 : (len - off);
-        if (send_tcp_seg(n, c, TCP_ACK | TCP_PSH, data + off, chunk) != 0) return -1;
-        off += chunk;
+    if (c->tx_unacked + len > WC_TCP_TX_WIN) return -1;
+    size_t prev_unacked = c->tx_unacked;
+    size_t prev_sent = c->tx_sent;
+    uint32_t prev_seq = c->tx_seq;
+    memcpy(c->tx_buf + c->tx_unacked, data, len);
+    c->tx_unacked += len;
+    if (c->tx_sent == 0) c->tx_last_ms = wc_mono_ms();
+    int rc = tcp_flush_unsent(n, c);
+    if (rc != 0 && c->tx_sent == prev_sent) {
+        /* Nothing left the wire on fatal USB error -> roll back cleanly and signal caller */
+        c->tx_unacked = prev_unacked;
+        c->tx_seq = prev_seq;
+        return -1;
     }
     return 0;
+}
+
+void wc_ncm_tcp_tick(wc_ncm_t *n, uint64_t now_ms)
+{
+    if (!n) return;
+    for (int i = 0; i < WC_NCM_MAX_TCP; i++) {
+        wc_tcp_conn_t *c = &n->conns[i];
+        if (!c->used) continue;
+        uint64_t rto = 250ULL << (c->rto_cnt < 3 ? c->rto_cnt : 3);
+        if (c->syn_pending) {
+            if (c->tx_last_ms != 0 && (now_ms - c->tx_last_ms >= rto) && c->rto_cnt < 5) {
+                uint8_t fl = c->outbound ? TCP_SYN : (TCP_SYN | TCP_ACK);
+                if (send_tcp_seg_at(n, c, c->tx_una_seq, fl, NULL, 0) == 0) {
+                    c->rto_cnt++;
+                    c->tx_last_ms = now_ms;
+                }
+            }
+            continue;
+        }
+        if (c->tx_unacked > 0 && c->tx_last_ms != 0 && (now_ms - c->tx_last_ms >= rto)) {
+            if (c->rto_cnt >= 6) continue;
+            if (c->tx_sent > 0) {
+                size_t rlen = (c->tx_sent > 1360) ? 1360 : c->tx_sent;
+                if (send_tcp_seg_at(n, c, c->tx_una_seq, TCP_ACK | TCP_PSH, c->tx_buf, rlen) == 0) {
+                    c->rto_cnt++;
+                    c->tx_last_ms = now_ms;
+                }
+            } else if (c->peer_win == 0) {
+                /* RFC 9293 zero-window 1-byte persist probe */
+                if (send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK | TCP_PSH, c->tx_buf, 1) == 0) {
+                    c->tx_sent = 1;
+                    c->tx_seq += 1;
+                    c->rto_cnt++;
+                    c->tx_last_ms = now_ms;
+                }
+            } else {
+                (void)tcp_flush_unsent(n, c);
+            }
+        }
+    }
 }
 
 static size_t dns_put_name(uint8_t *dst, size_t cap, const char *dot_name)
@@ -272,22 +355,32 @@ static int send_mdns_svc(wc_ncm_t *n, const char *svc_type, const char *inst_nam
     wr_be16(dns + o, (uint16_t)(6 + tgtl)); o += 2;
     memcpy(dns + o, rdbuf, 6 + tgtl); o += 6 + tgtl;
 
-    /* 3. TXT inst_name (RFC 6763 CarPlay service capability keys: MFi-SAP CarPlay bit32+bit37!) */
+    /* 3. TXT inst_name (RFC 6763 CarPlay HAP/CoreUtils capability keys: bit38 ON, bit14 FairPlay OFF) */
     o += dns_put_name(dns + o, sizeof(udp) - 8 - o, inst_name);
     wr_be16(dns + o, 16); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
-    char devid[32];
+    char devid[32], pk_txt[80], pi_txt[64];
     snprintf(devid, sizeof devid, "deviceid=%02X:%02X:%02X:%02X:%02X:%02X",
              n->local_mac[0], n->local_mac[1], n->local_mac[2], n->local_mac[3], n->local_mac[4], n->local_mac[5]);
-    const char *txts[6] = {
-        devid,
-        "features=0x44004280,0x23",
-        "flags=0x4",
-        "model=DH92,1",
-        "srcvers=366.0",
-        "vv=2"
-    };
+    const char *txts[8];
+    int ntxt = 0;
+    txts[ntxt++] = devid;
+    txts[ntxt++] = "features=0x44000280,0x63";
+    txts[ntxt++] = "flags=0x4";
+    txts[ntxt++] = "model=DH92,1";
+    txts[ntxt++] = "srcvers=366.0";
+    txts[ntxt++] = "vv=2";
+    if (n->has_hap_pk) {
+        int po = snprintf(pk_txt, sizeof pk_txt, "pk=");
+        for (int i = 0; i < 32 && po + 2 < (int)sizeof pk_txt; i++)
+            po += snprintf(pk_txt + po, sizeof(pk_txt) - (size_t)po, "%02x", n->hap_pk[i]);
+        txts[ntxt++] = pk_txt;
+    }
+    if (n->hap_pi[0]) {
+        snprintf(pi_txt, sizeof pi_txt, "pi=%s", n->hap_pi);
+        txts[ntxt++] = pi_txt;
+    }
     size_t to = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < ntxt; i++) {
         size_t l = strlen(txts[i]);
         rdbuf[to++] = (uint8_t)l;
         memcpy(rdbuf + to, txts[i], l);
@@ -424,51 +517,98 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
         c->peer_port = sport;
         c->local_port = dport;
         c->tx_seq = 0x10000U + (uint32_t)(cid * 1000);
+        c->tx_una_seq = c->tx_seq;
         c->rx_ack = seq + 1;
+        c->peer_win = rd_be16(tcp + 14);
+        if (c->peer_win == 0) c->peer_win = 16384;
+        c->syn_pending = 1;
+        c->tx_last_ms = wc_mono_ms();
         c->established = 1;
         wc_log("NCM TCP SYN accepted: cid=%d peer_port=%u -> local_port=%u", cid, sport, dport);
         if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, dport, 1);
-        send_tcp_seg(n, c, TCP_SYN | TCP_ACK, NULL, 0);
+        (void)send_tcp_seg_at(n, c, c->tx_una_seq, TCP_SYN | TCP_ACK, NULL, 0);
+        c->tx_seq = c->tx_una_seq + 1;
         return;
     }
     if (cid < 0) return;
     wc_tcp_conn_t *c = &n->conns[cid];
     if (flags & TCP_RST) {
         c->used = 0;
+        c->tx_unacked = 0;
+        c->tx_sent = 0;
+        c->syn_pending = 0;
         if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->outbound ? c->peer_port : dport, 0);
         return;
     }
     if (c->outbound && !c->established && (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) {
+        c->syn_pending = 0;
+        c->tx_una_seq = c->tx_seq;
         c->rx_ack = seq + 1;
+        c->peer_win = rd_be16(tcp + 14);
+        if (c->peer_win == 0) c->peer_win = 16384;
         c->established = 1;
-        send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+        (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK, NULL, 0);
         wc_log("NCM TCP outbound established: cid=%d peer_port=%u", cid, c->peer_port);
         if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->peer_port, 1);
         return;
     }
+
+    c->peer_win = rd_be16(tcp + 14);
+    if (flags & TCP_ACK) {
+        uint32_t ack = rd_be32(tcp + 8);
+        int32_t delta = (int32_t)(ack - c->tx_una_seq);
+        if (c->syn_pending && delta >= 1) {
+            c->syn_pending = 0;
+            c->tx_una_seq += 1;
+            delta -= 1;
+            c->rto_cnt = 0;
+            c->dup_acks = 0;
+        }
+        if (delta > 0 && (size_t)delta <= c->tx_sent) {
+            size_t rem = c->tx_unacked - (size_t)delta;
+            if (rem > 0) memmove(c->tx_buf, c->tx_buf + delta, rem);
+            c->tx_unacked = rem;
+            c->tx_sent -= (size_t)delta;
+            c->tx_una_seq += (uint32_t)delta;
+            c->dup_acks = 0;
+            c->rto_cnt = 0;
+            c->tx_last_ms = wc_mono_ms();
+            if (c->tx_sent < c->tx_unacked) (void)tcp_flush_unsent(n, c);
+        } else if (delta == 0 && dlen == 0 && !(flags & (TCP_SYN | TCP_FIN)) && c->tx_sent > 0) {
+            if (++c->dup_acks == 3) {
+                size_t rlen = (c->tx_sent > 1360) ? 1360 : c->tx_sent;
+                (void)send_tcp_seg_at(n, c, c->tx_una_seq, TCP_ACK | TCP_PSH, c->tx_buf, rlen);
+                c->tx_last_ms = wc_mono_ms();
+            }
+        }
+    }
+
     if (dlen > 0) {
         if (seq == c->rx_ack) {
             c->rx_ack += (uint32_t)dlen;
-            send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+            (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK, NULL, 0);
             if (n->tcp_rx) n->tcp_rx(n->tcp_ctx, cid, c->outbound ? c->peer_port : dport, data, dlen);
         } else if ((int32_t)(c->rx_ack - seq) > 0 && (uint32_t)(c->rx_ack - seq) < (uint32_t)dlen) {
             /* Trim overlapping TCP retransmission prefix cleanly */
             uint32_t skip = c->rx_ack - seq;
             size_t rem = dlen - skip;
             c->rx_ack += (uint32_t)rem;
-            send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+            (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK, NULL, 0);
             if (n->tcp_rx) n->tcp_rx(n->tcp_ctx, cid, c->outbound ? c->peer_port : dport, data + skip, rem);
         } else {
             if (++n->ooo_tcp_cnt <= 5) {
                 wc_log("NCM TCP OOO dport=%u got_seq=%u want_ack=%u dlen=%u", dport, seq, c->rx_ack, (unsigned)dlen);
             }
-            send_tcp_seg(n, c, TCP_ACK, NULL, 0);
+            (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK, NULL, 0);
         }
     }
     if ((flags & TCP_FIN) && (seq + (uint32_t)dlen == c->rx_ack)) {
         c->rx_ack++;
-        send_tcp_seg(n, c, TCP_FIN | TCP_ACK, NULL, 0);
+        (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_FIN | TCP_ACK, NULL, 0);
+        c->tx_seq++;
         c->used = 0;
+        c->tx_unacked = 0;
+        c->tx_sent = 0;
         if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->outbound ? c->peer_port : dport, 0);
     }
 }
@@ -731,5 +871,42 @@ int wc_ncm_selftest(void)
         return -6;
     if (rd_le16(mk.last_ntb + rd_le16(mk.last_ntb + 10) + 8) != 28U)
         return -7;
+
+    /* 5. Verify TCP unacked queue + 3x Dup-ACK fast retransmit + full ACK drain */
+    if (n.conns[0].tx_unacked != 34 || n.conns[0].tx_sent != 34)
+        return -8;
+    int prev_tx = mk.tx_count;
+    for (int da = 0; da < 3; da++) {
+        uint8_t ack_seg[20];
+        memset(ack_seg, 0, 20);
+        wr_be16(ack_seg + 0, 50000);
+        wr_be16(ack_seg + 2, 7000);
+        wr_be32(ack_seg + 4, 101 + (uint32_t)strlen(req));
+        wr_be32(ack_seg + 8, n.conns[0].tx_una_seq);
+        ack_seg[12] = (20 / 4) << 4;
+        ack_seg[13] = TCP_ACK;
+        wr_be16(ack_seg + 14, 16384);
+        wr_be16(ack_seg + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, ack_seg, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, ack_seg, 20);
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+    }
+    if (mk.tx_count != prev_tx + 1) /* 3rd dup-ACK triggered exact 1 fast retransmit */
+        return -9;
+    {
+        uint8_t ack_all[20];
+        memset(ack_all, 0, 20);
+        wr_be16(ack_all + 0, 50000);
+        wr_be16(ack_all + 2, 7000);
+        wr_be32(ack_all + 4, 101 + (uint32_t)strlen(req));
+        wr_be32(ack_all + 8, n.conns[0].tx_seq);
+        ack_all[12] = (20 / 4) << 4;
+        ack_all[13] = TCP_ACK;
+        wr_be16(ack_all + 14, 16384);
+        wr_be16(ack_all + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, ack_all, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, ack_all, 20);
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+    }
+    if (n.conns[0].tx_unacked != 0 || n.conns[0].tx_sent != 0 || n.conns[0].tx_una_seq != n.conns[0].tx_seq)
+        return -10;
     return 0;
 }

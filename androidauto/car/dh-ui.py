@@ -1274,8 +1274,8 @@ def find_verified_pid(proc_name):
     return pids[0] if pids else 0
 
 def _navi_pause_enabled():
-    # Default ON (user-approved): freezing background AppNavi frees ~39% Atom CPU & stops OEM map/voice
-    # contention while AA/CarPlay is on screen; resumed immediately on stock screen, AppCamera, or exit.
+    # Default ON (user-approved): throttling background AppNavi (nice +10 / CPU 0; zero SIGSTOP/SIGCONT)
+    # frees Atom CPU & stops OEM map/voice contention while AA/CarPlay is on screen; restored on stock screen/camera.
     # Opt-out kill-switch: drop an empty 'disable-navi-pause' file in AA_INSTALL / CP_INSTALL (or /rw_data/*).
     for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
         if os.path.exists(d + 'disable-navi-pause') or os.path.exists(d + 'disable-navi-pause.txt'):
@@ -3470,7 +3470,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.5 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.6 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4188,7 +4188,7 @@ def main():
                 elif ev.window == root and ev.type == 2:
                     note_dis_keypress(ev)
 
-            # Tail dhcp.log chronologically for CarPlay Exit, iPhone disconnect, & fresh iPhone connect/streaming
+            # Tail dhcp.log / dhwc.log chronologically for CarPlay Exit, iPhone disconnect, & fresh iPhone connect/streaming
             cp_ev = ''
             if tailer is not None:
                 for line in tailer.poll_lines():
@@ -4211,7 +4211,7 @@ def main():
                 else:
                     cp_unplug_ts = time.time()
             elif cp_phone_plugged and MODE in ('cp', 'wc'):
-                # Clear aa_manual_exit on fresh phone reconnect (>=5s after disconnect/unplug) so CarPlay auto-switches like AA
+                # Clear aa_manual_exit ONLY after genuine >=5s disconnect/unplug (never override deliberate DIS HOME exit!)
                 if cp_unplug_ts > 0.0 and (time.time() - cp_unplug_ts >= 5.0):
                     aa_manual_exit = False
                 cp_unplug_ts = 0.0
@@ -4281,10 +4281,11 @@ def main():
                     del win_cls_cache[old_w]
 
             top_view_win = 0
-            # Only scan /proc for gst-launch at <=1Hz when waiting to tag a brand-new video window!
+            # Scan /proc for gst-launch at 5Hz (0.2s) ONLY while user_active awaits first video window; keep 1Hz otherwise!
             need_gst_scan = (user_active or (not stock_dismissed)) and (prev_real_video == 0)
             if need_gst_scan:
-                if (now_usb - last_gst_scan_ts >= 1.0) or (now_usb < last_gst_scan_ts):
+                gst_iv = 0.2 if user_active else 1.0
+                if (now_usb - last_gst_scan_ts >= gst_iv) or (now_usb < last_gst_scan_ts):
                     last_gst_scan_ts = now_usb
                     gst_scan_cached = has_gst_process()
                 gst_running = gst_scan_cached
@@ -4516,12 +4517,13 @@ def main():
                     state['trigger_activate'] = True
                 auto_activate_pending = False
 
-            # Handle floating button / auto-resume activation (retain trigger across 0.5s cooldown so aahu clears dismissed=0)
+            # Handle floating button / auto-resume activation (keep 0.5s cooldown on AA so aahu clears dismissed=0; 0.25s on CP/WC)
             just_activated = False
+            act_cd = 0.25 if MODE in ('cp', 'wc') else 0.5
             if state['trigger_activate']:
                 if user_active:
                     state['trigger_activate'] = False
-                elif time.time() - last_deactivate_ts >= 0.5:
+                elif time.time() - last_deactivate_ts >= act_cd:
                     state['trigger_activate'] = False
                     log('activating %s via switch/auto' % MODE)
                     log_alsa_snap('activate')
@@ -4530,6 +4532,7 @@ def main():
                     user_active = True
                     state['user_active'] = True
                     just_activated = True
+                    last_gst_scan_ts = 0.0
                     vr_intercept_active = False
                     bt_vr_intercept_active = False
                     aa_manual_exit = False

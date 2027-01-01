@@ -6,6 +6,7 @@
 
 #define WC_NCM_MAX_TCP 8
 #define WC_NCM_MTU     1500
+#define WC_TCP_TX_WIN  8192
 
 typedef int  (*wc_ncm_usb_tx_fn)(void *ctx, const uint8_t *ntb, size_t len);
 typedef void (*wc_ncm_tcp_rx_fn)(void *ctx, int conn_id, uint16_t dport, const uint8_t *data, size_t len);
@@ -21,9 +22,18 @@ typedef struct {
     uint16_t peer_port;
     uint16_t local_port;
     uint32_t tx_seq;
+    uint32_t tx_una_seq;
     uint32_t rx_ack;
+    uint16_t peer_win;
+    uint8_t  syn_pending;
+    uint8_t  dup_acks;
+    uint8_t  rto_cnt;
     uint64_t created_ms;
+    uint64_t tx_last_ms;
     int established;
+    size_t tx_unacked;
+    size_t tx_sent;
+    uint8_t tx_buf[WC_TCP_TX_WIN];
 } wc_tcp_conn_t;
 
 typedef struct {
@@ -48,6 +58,9 @@ typedef struct {
     uint32_t ooo_tcp_cnt;
     uint32_t mdns_rx_logs;
     int non_ip6_logged;
+    int has_hap_pk;
+    uint8_t hap_pk[32];
+    char hap_pi[48];
 
     wc_tcp_conn_t conns[WC_NCM_MAX_TCP];
 
@@ -71,6 +84,9 @@ void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
 /* Apply negotiated CDC-NCM GET_NTB_PARAMETERS TX alignment/divisor/remainder. */
 void wc_ncm_set_tx_params(wc_ncm_t *n, uint32_t max_ntb_out, uint16_t div, uint16_t rem, uint16_t align);
 
+/* Attach real accessory Ed25519 LTPK + pi UUID for mDNS _airplay._tcp TXT records. */
+void wc_ncm_set_hap_identity(wc_ncm_t *n, const uint8_t pk[32], const char *pi);
+
 /* Pack one Ethernet frame into CDC-NCM NTB16 and transmit via usb_tx. */
 int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len);
 
@@ -83,8 +99,11 @@ int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port);
 /* Close/abort a userspace TCP connection slot (used for SYN timeout recovery). */
 void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id);
 
-/* Send payload on an established userspace TCP connection. */
+/* Send payload on an established userspace TCP connection (with ACK/window/retransmit queue). */
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len);
+
+/* Drive userspace TCP RTO retransmission & zero-window persist probes. */
+void wc_ncm_tcp_tick(wc_ncm_t *n, uint64_t now_ms);
 
 /* Send UDP datagram to discovered peer IPv6 (used for CarPlay timing/NTP :7013 & mic RTP). */
 int wc_ncm_udp_send_peer(wc_ncm_t *n, uint16_t sport, uint16_t dport, const uint8_t *data, size_t len);

@@ -6,13 +6,15 @@
  *  - wc_mfi.c     : Unified MFi signer (opt-in I2C CP2.0C/3.0 + SW accessory.p7b/accessory.pk8)
  *  - wc_iap2.c    : iAP2 Link (0xFF 0x5A) + Auth + CarPlay Ident + live 0x5200..0x5202 -> aa-hud.py
  *  - wc_ncm.c     : Zero-kernel-dep userspace CDC-NCM (NTB16 <= 16KB) + IPv6/NDP/mDNS/TCP/UDP
- *  - wc_airplay.c : CarPlay AirPlay RTSP :7000 + ChaCha20-Poly1305 + segmented AVCC->Annex-B+AUD
+ *  - wc_hap.c     : Pure-C99 HAP/CoreUtils SRP-6a(3072/SHA-512) + Ed25519 + X25519 + AEAD framing
+ *  - wc_airplay.c : CarPlay AirPlay RTSP :7000/:7001 + HAP + ChaCha20-Poly1305 + AVCC->Annex-B+AUD
  *  - wc_usbmux.c  : usbmux v2 + lockdownd(62078) Pair/StartSession/TLS + StartService(carkit)
  *  - dhwc.c       : USB Host 0xC0/0x52 wIndex=4 + X11 AppCamera/DHSwitchHostWC guard + nonblocking sinks + handback
  */
 #define _GNU_SOURCE
 #include "wc_common.h"
 #include "wc_mfi.h"
+#include "wc_hap.h"
 #include "wc_iap2.h"
 #include "wc_ncm.h"
 #include "wc_airplay.h"
@@ -175,7 +177,10 @@ static void reap_pgrp(pid_t p)
     kill(-p, SIGTERM);
     kill(p, SIGTERM);
     for (int i = 0; i < 15; i++) {
-        if (waitpid(p, NULL, WNOHANG) == p) return;
+        if (waitpid(p, NULL, WNOHANG) == p) {
+            kill(-p, SIGKILL); /* Ensure any non-exec decoder descendants in pgrp are gone too */
+            return;
+        }
         usleep(20000);
     }
     kill(-p, SIGKILL);
@@ -706,23 +711,45 @@ static int sysfs_apple_info(char *out, size_t sz)
     return found;
 }
 
-static int usb_bulk_write_16k(libusb_device_handle *h, uint8_t ep, const uint8_t *buf, size_t len, unsigned tmo_ms)
+static int usb_bulk_write_16k_ex(libusb_device_handle *h, uint8_t ep, const uint8_t *buf, size_t len,
+                                 unsigned tmo_ms, int max_tmo_retries)
 {
     size_t off = 0;
+    int retries = 0;
     while (off < len) {
         int chunk = (int)((len - off > MAX_USB_BULK) ? MAX_USB_BULK : (len - off));
         int xfer = 0;
         int rc = U.bulk_transfer(h, ep, (uint8_t *)(buf + off), chunk, &xfer, tmo_ms);
-        if (rc != 0) return (rc < 0) ? rc : -1;
-        if (xfer <= 0) return -1;
-        off += (size_t)xfer;
+        if (rc == 0) {
+            if (xfer <= 0) return -1;
+            off += (size_t)xfer;
+            retries = 0;
+            continue;
+        }
+        if (rc == -7) {
+            if (xfer > 0) off += (size_t)xfer;
+            if (off >= len) break;
+            if (retries < max_tmo_retries) {
+                retries++;
+                continue;
+            }
+        }
+        return (rc < 0) ? rc : -1;
     }
     if (len > 0 && (len % 512) == 0) {
         int z = 0;
         int rc = U.bulk_transfer(h, ep, NULL, 0, &z, tmo_ms);
+        if (rc == -7 && max_tmo_retries > 0) {
+            rc = U.bulk_transfer(h, ep, NULL, 0, &z, tmo_ms);
+        }
         if (rc != 0) return (rc < 0) ? rc : -1;
     }
     return 0;
+}
+
+static int usb_bulk_write_16k(libusb_device_handle *h, uint8_t ep, const uint8_t *buf, size_t len, unsigned tmo_ms)
+{
+    return usb_bulk_write_16k_ex(h, ep, buf, len, tmo_ms, 0);
 }
 
 typedef struct {
@@ -1093,8 +1120,13 @@ typedef struct {
     wc_mux_t mux;
     int rtsp_conn_id;
     int event_conn_id;
+    int video_conn_id;
     int ctrl_conn_id;
     uint16_t ctrl_peer_port;
+    int ncm_link_up;
+    int out_err_streak;
+    int rtsp_tx_desync;
+    int event_tx_desync;
     volatile int mic_want;
     volatile int active;
     volatile int abort;
@@ -1106,23 +1138,86 @@ static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
 static int live_ncm_usb_tx(void *ctx, const uint8_t *ntb, size_t len)
 {
     live_sess_t *s = (live_sess_t *)ctx;
-    /* Bounded 200ms timeout so a stalled OUT pipe never freezes main loop for 2s under g_sess_lock */
-    return usb_bulk_write_16k(s->h, s->cfg.ncm_out, ntb, len, 200);
+    int tx_proven = (s->ncm.tx_ok_cnt > 0);
+    int rx_seen = (s->ncm.rx_ntb_cnt > 0 || s->ncm_link_up);
+    /* Opus P1 #4: 50ms probe before RX, 150ms/0-retry until first TX succeeds, 350ms/1-retry once TX is proven */
+    unsigned tmo = tx_proven ? 350U : (rx_seen ? 150U : 50U);
+    int rc = usb_bulk_write_16k_ex(s->h, s->cfg.ncm_out, ntb, len, tmo, tx_proven ? 1 : 0);
+    if (rc == 0) {
+        s->out_err_streak = 0;
+    } else if (s->ncm.rx_ntb_cnt > 0 && ++s->out_err_streak >= 5) {
+        s->out_err_streak = 0;
+        if (U.clear_halt) {
+            int chr = U.clear_halt(s->h, s->cfg.ncm_out);
+            wc_log("NCM OUT clear_halt(0x%02x) after 5 TX errors rc=%d", s->cfg.ncm_out, chr);
+        }
+    }
+    return rc;
 }
 
 static int live_ap_tx(void *ctx, const uint8_t *data, size_t len)
 {
     live_sess_t *s = (live_sess_t *)ctx;
-    if (s->rtsp_conn_id < 0) return -1;
-    return wc_ncm_tcp_send(&s->ncm, s->rtsp_conn_id, data, len);
+    if (s->rtsp_conn_id < 0 || s->rtsp_tx_desync) return -1;
+    int rc = wc_ncm_tcp_send(&s->ncm, s->rtsp_conn_id, data, len);
+    if (rc != 0) {
+        wc_log("ERROR: RTSP(:7000) TCP TX failed (len=%u enc=%d) -> marking stream for clean reset",
+               (unsigned)len, s->ap.hap.ctrl_ch.active);
+        s->rtsp_tx_desync = 1;
+    }
+    return rc;
 }
 
 static int live_ap_event_tx(void *ctx, const uint8_t *data, size_t len)
 {
     live_sess_t *s = (live_sess_t *)ctx;
-    int cid = (s->event_conn_id >= 0) ? s->event_conn_id : s->rtsp_conn_id;
-    if (cid < 0) return -1;
-    return wc_ncm_tcp_send(&s->ncm, cid, data, len);
+    /* NEVER fall back :7001 event TX onto :7000 (would corrupt :7000 HAP ChaCha20-Poly1305 stream!) */
+    if (s->event_conn_id < 0 || s->event_tx_desync) return -1;
+    int rc = wc_ncm_tcp_send(&s->ncm, s->event_conn_id, data, len);
+    if (rc != 0) {
+        wc_log("ERROR: Event(:7001) TCP TX failed (len=%u enc=%d) -> marking stream for clean reset",
+               (unsigned)len, s->ap.hap.event_ch.active);
+        s->event_tx_desync = 1;
+    }
+    return rc;
+}
+
+static void close_dependent_streams_locked(live_sess_t *s)
+{
+    if (s->event_conn_id >= 0) {
+        int ecid = s->event_conn_id;
+        s->event_conn_id = -1;
+        s->event_tx_desync = 0;
+        wc_airplay_on_event_close(&s->ap);
+        wc_ncm_tcp_close(&s->ncm, ecid);
+    }
+    if (s->video_conn_id >= 0) {
+        int vcid = s->video_conn_id;
+        s->video_conn_id = -1;
+        wc_ncm_tcp_close(&s->ncm, vcid);
+    }
+}
+
+static void check_hap_desync_locked(live_sess_t *s)
+{
+    if (s->rtsp_tx_desync) {
+        int cid = s->rtsp_conn_id;
+        int was_streaming = s->ap.streaming;
+        s->rtsp_tx_desync = 0;
+        s->rtsp_conn_id = -1;
+        s->mic_want = 0;
+        close_dependent_streams_locked(s);
+        wc_airplay_on_rtsp_close(&s->ap);
+        if (cid >= 0) wc_ncm_tcp_close(&s->ncm, cid);
+        if (was_streaming) g_vid_close_req = 1;
+    }
+    if (s->event_tx_desync) {
+        int cid = s->event_conn_id;
+        s->event_tx_desync = 0;
+        s->event_conn_id = -1;
+        wc_airplay_on_event_close(&s->ap);
+        if (cid >= 0) wc_ncm_tcp_close(&s->ncm, cid);
+    }
 }
 
 static void live_ncm_ctrl_srv_cb(void *ctx, uint16_t peer_ctrl_port)
@@ -1157,14 +1252,20 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
     }
     if (dport == 7000) {
         if (is_open) {
+            if (s->rtsp_conn_id >= 0 && s->rtsp_conn_id != conn_id) {
+                wc_ncm_tcp_close(&s->ncm, s->rtsp_conn_id);
+            }
+            close_dependent_streams_locked(s);
             s->rtsp_conn_id = conn_id;
-            s->ap.rx_buf.n = 0;
+            s->rtsp_tx_desync = 0;
+            wc_airplay_on_rtsp_open(&s->ap);
         } else if (s->rtsp_conn_id == conn_id) {
             int was_streaming = s->ap.streaming;
             s->rtsp_conn_id = -1;
-            s->ap.rx_buf.n = 0;
-            s->ap.streaming = 0;
+            s->rtsp_tx_desync = 0;
             s->mic_want = 0;
+            close_dependent_streams_locked(s);
+            wc_airplay_on_rtsp_close(&s->ap);
             if (was_streaming) {
                 wc_log("AirPlay RTSP :7000 closed without TEARDOWN -> session ended");
                 g_vid_close_req = 1;
@@ -1172,14 +1273,27 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
         }
     } else if (dport == s->ap.event_port) {
         if (is_open) {
+            if (s->event_conn_id >= 0 && s->event_conn_id != conn_id) {
+                wc_ncm_tcp_close(&s->ncm, s->event_conn_id);
+            }
             s->event_conn_id = conn_id;
-            s->ap.event_rx_buf.n = 0;
-            wc_log("AirPlay Event Channel (:7001) connected (cid=%d)", conn_id);
+            s->event_tx_desync = 0;
+            wc_airplay_on_event_open(&s->ap);
+            wc_log("AirPlay Event Channel (:7001) connected (cid=%d enc=%d)", conn_id, s->ap.hap.event_ch.active);
         } else if (s->event_conn_id == conn_id) {
             s->event_conn_id = -1;
-            s->ap.event_rx_buf.n = 0;
+            s->event_tx_desync = 0;
+            wc_airplay_on_event_close(&s->ap);
         }
     } else if (dport == s->ap.video_port) {
+        if (is_open) {
+            if (s->video_conn_id >= 0 && s->video_conn_id != conn_id) {
+                wc_ncm_tcp_close(&s->ncm, s->video_conn_id);
+            }
+            s->video_conn_id = conn_id;
+        } else if (s->video_conn_id == conn_id) {
+            s->video_conn_id = -1;
+        }
         s->ap.vid_rx_buf.n = 0;
         pthread_mutex_lock(&g_vid.lock);
         g_wait_idr = 1;
@@ -1197,12 +1311,23 @@ static void live_ncm_tcp_rx(void *ctx, int conn_id, uint16_t dport, const uint8_
     }
     if (dport == 7000) {
         s->rtsp_conn_id = conn_id;
-        wc_airplay_on_rtsp_data(&s->ap, data, len);
+        if (wc_airplay_on_rtsp_data(&s->ap, data, len) < 0) {
+            wc_log("ERROR: RTSP(:7000) RX decrypt/protocol failure (enc=%d) -> closing :7000 for clean reconnect",
+                   s->ap.hap.ctrl_ch.active);
+            s->rtsp_tx_desync = 1;
+        }
     } else if (dport == s->ap.video_port) {
-        wc_airplay_on_video_data(&s->ap, data, len);
+        s->video_conn_id = conn_id;
+        if (wc_airplay_on_video_data(&s->ap, data, len) < 0) {
+            wc_log("ERROR: Video(:%u) RX decrypt/framing failure -> resetting RTSP session", s->ap.video_port);
+            s->rtsp_tx_desync = 1;
+        }
     } else if (dport == s->ap.event_port) {
         s->event_conn_id = conn_id;
-        wc_airplay_on_event_data(&s->ap, data, len);
+        if (wc_airplay_on_event_data(&s->ap, data, len) < 0) {
+            wc_log("ERROR: Event(:7001) RX decrypt/protocol failure -> closing :7001");
+            s->event_tx_desync = 1;
+        }
     }
 }
 
@@ -1429,6 +1554,7 @@ static void *fifo_reader_thread(void *arg)
                 } else if (sscanf(buf, "n %d", &nv) == 1) {
                     wc_airplay_send_night_mode(&s->ap, g_night_mode);
                 }
+                check_hap_desync_locked(s);
             }
             pthread_mutex_unlock(&g_sess_lock);
             size_t rem = blen - (size_t)((nl - buf) + 1);
@@ -1481,7 +1607,8 @@ static int ncm_bringup_pair(libusb_device_handle *h, const cp_ncm_pair_t *p,
     *out_claimed_data = ncm_claim_if_retry(h, p->data_if, detached_ifs, n_detached, max_det);
     /* CDC-NCM 1.0: establish alt=0 on data interface BEFORE negotiating NTB parameters */
     if (*out_claimed_data) {
-        (void)U.set_interface_alt_setting(h, p->data_if, 0);
+        int a0 = U.set_interface_alt_setting(h, p->data_if, 0);
+        if (a0 != 0) wc_log("CDC-NCM if=%d pre-negotiate alt=0 rc=%d", p->data_if, a0);
     }
     if (*out_claimed_ctrl) {
         uint8_t ntb[28];
@@ -1512,7 +1639,7 @@ static int ncm_bringup_pair(libusb_device_handle *h, const cp_ncm_pair_t *p,
                 pf = U.control_transfer(h, 0x21, 0x43, 0x000F, (uint16_t)p->ctrl_if, NULL, 0, 1000);
             }
             wc_log("CDC-NCM if=%d SET_ETHERNET_PACKET_FILTER(0x0F) rc=%d int_ep=0x%02x", p->ctrl_if, pf, p->int_ep);
-            if (sr >= 0) params_ok = 1;
+            if (sr == 4) params_ok = 1;
         } else {
             wc_log("CDC-NCM if=%d GET_NTB_PARAMETERS failed rc=%d", p->ctrl_if, nr);
         }
@@ -1533,15 +1660,24 @@ static int ncm_bringup_pair(libusb_device_handle *h, const cp_ncm_pair_t *p,
     return (*out_claimed_ctrl && *out_claimed_data && params_ok && *out_alt_ok) ? 0 : -1;
 }
 
-static void ncm_teardown_pair(libusb_device_handle *h, const cp_ncm_pair_t *p, int *claimed_ctrl, int *claimed_data)
+static void ncm_teardown_pair(libusb_device_handle *h, int expected_cfg, const cp_ncm_pair_t *p,
+                              int *claimed_ctrl, int *claimed_data)
 {
+    /* Verify configuration was not stolen (e.g. reset to cfg=2) before touching interfaces;
+     * prevents kernel usbfs 'did not claim interface N before use' warning! */
+    int cur_c = -1;
+    int cfg_ok = (h && U.get_configuration(h, &cur_c) == 0 && cur_c == expected_cfg);
     if (*claimed_data) {
-        (void)U.set_interface_alt_setting(h, p->data_if, 0);
-        U.release_interface(h, p->data_if);
+        if (cfg_ok) {
+            (void)U.set_interface_alt_setting(h, p->data_if, 0);
+            U.release_interface(h, p->data_if);
+        }
         *claimed_data = 0;
     }
     if (*claimed_ctrl) {
-        U.release_interface(h, p->ctrl_if);
+        if (cfg_ok) {
+            U.release_interface(h, p->ctrl_if);
+        }
         *claimed_ctrl = 0;
     }
 }
@@ -1626,11 +1762,17 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
 
         int opened_after_w4 = 0;
         int sysfs_seen = 0;
-        /* Wait up to 30s (120 x 250ms) so user has time to tap "Allow CarPlay" on iPhone,
-         * and refresh libusb context every 2.5s whenever sysfs sees the phone but libusb does not! */
-        for (int w = 0; w < 120 && g_running; w++) {
-            usleep(250000);
-            int do_diag = (w == 4 || (w > 0 && (w % 10) == 0));
+        /* Fast 80ms poll up to 30s elapsed so user has time to tap "Allow CarPlay" on iPhone,
+         * refreshing libusb context every 2.0s whenever sysfs sees the phone but libusb does not! */
+        uint64_t w4_t0 = wc_mono_ms();
+        uint64_t last_diag_ms = 0;
+        while (g_running) {
+            uint64_t el = wc_mono_ms() - w4_t0;
+            if (el >= 30000ULL) break;
+            usleep(80000);
+            el = wc_mono_ms() - w4_t0;
+            int do_diag = (el >= 1000ULL && (last_diag_ms == 0 || (el - last_diag_ms >= 2000ULL)));
+            if (do_diag) last_diag_ms = el;
             h = open_apple_usb_ex(serial, NULL, 0, &dd, do_diag);
             if (!h) {
                 if (do_diag) {
@@ -1638,12 +1780,13 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     int sp = sysfs_apple_info(sinfo, sizeof sinfo);
                     if (sp) {
                         sysfs_seen = 1;
-                        wc_log("post-w4 wait %dms: %s (libusb miss -> refreshing ctx)", (w + 1) * 250, sinfo);
+                        wc_log("post-w4 wait %llums: %s (libusb miss -> refreshing ctx)",
+                               (unsigned long long)el, sinfo);
                         usb_reinit_ctx();
                         h = open_apple_usb_ex(serial, NULL, 0, &dd, 1);
                     } else {
-                        wc_log("post-w4 wait %dms: iPhone not in sysfs", (w + 1) * 250);
-                        if (w >= 40) break; /* Gone from sysfs >10s -> stop waiting */
+                        wc_log("post-w4 wait %llums: iPhone not in sysfs", (unsigned long long)el);
+                        if (el >= 10000ULL) break; /* Gone from sysfs >=10s -> stop waiting */
                     }
                 }
                 if (!h) continue;
@@ -1682,12 +1825,18 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
            cfg.active_ncm, cfg.num_ncm_pairs,
            cfg.ncm_ctrl_if, cfg.ncm_data_if, cfg.ncm_data_alt, cfg.ncm_in, cfg.ncm_out);
 
-    /* Detach ALL active-config kernel drivers BEFORE set_configuration(), then target interfaces AFTER */
+    /* Detach active-config kernel drivers; skip redundant set_configuration when already in cfg_val */
     detach_active_config_drivers(h);
-    int sc = U.set_configuration(h, cfg.cfg_val);
     int ver_cfg = -1;
     U.get_configuration(h, &ver_cfg);
-    wc_log("set_configuration(%d) rc=%d verified_cfg=%d", cfg.cfg_val, sc, ver_cfg);
+    if (ver_cfg != cfg.cfg_val) {
+        int sc = U.set_configuration(h, cfg.cfg_val);
+        U.get_configuration(h, &ver_cfg);
+        detach_active_config_drivers(h);
+        wc_log("set_configuration(%d) rc=%d verified_cfg=%d", cfg.cfg_val, sc, ver_cfg);
+    } else {
+        wc_log("already in CarPlay configuration=%d (skipping redundant set_configuration)", ver_cfg);
+    }
 
     if (ver_cfg != cfg.cfg_val) {
         wc_set_status("SET_CFG_FAIL want=%d got=%d", cfg.cfg_val, ver_cfg);
@@ -1706,7 +1855,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     if ((!claimed_ctrl || !claimed_data || !alt_ok) && cfg.num_ncm_pairs > 1) {
         wc_log("NCM pair[%d] bring-up failed (ctrl=%d data=%d alt=%d) -> trying alternate pair[%d]",
                cfg.active_ncm, claimed_ctrl, claimed_data, alt_ok, 1 - cfg.active_ncm);
-        ncm_teardown_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
+        ncm_teardown_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
         cfg.active_ncm = 1 - cfg.active_ncm;
         sync_active_ncm_fields(&cfg);
         ncm_bringup_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
@@ -1791,6 +1940,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->mfi = mfi;
             sess->rtsp_conn_id = -1;
             sess->event_conn_id = -1;
+            sess->video_conn_id = -1;
             sess->ctrl_conn_id = -1;
             static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x20, 0x15, 0x01 };
             wc_ncm_init(&sess->ncm, hu_mac, ntb_out_max,
@@ -1802,6 +1952,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->ncm.ctrl_srv_ctx = sess;
             wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
                             live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, &sess->ap.aud_sr);
+            wc_airplay_set_store_dir(&sess->ap, lockdown_dir);
+            wc_ncm_set_hap_identity(&sess->ncm, sess->ap.hap.acc_ltpk, WC_HAP_ACC_PI);
             sess->ap.event_tx_fn = live_ap_event_tx;
             sess->ap.event_tx_ctx = sess;
             sess->ap.udp_tx_fn = live_ap_udp_tx;
@@ -1828,36 +1980,72 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     mic_started = 1;
             }
 
-            wc_log("NCM+iAP2 session started: CDC-NCM/IPv6 (int=0x%02x) + mDNS(:5353) + AirPlay(:7000) + iAP2(%d) + mic(%d) bt_audio=%d",
+            wc_log("NCM+iAP2 session started: CDC-NCM/IPv6 (int=0x%02x) + mDNS(:5353) + AirPlay/HAP(:7000/:7001) + iAP2(%d) + mic(%d) bt_audio=%d",
                    cfg.ncm_int_ep, iap2_started, mic_started, bt_audio_opt);
             wc_set_status("NCM_READY cfg=%d iap2=%d mic=%d", cfg.cfg_val, iap2_started, mic_started);
 
-            pthread_mutex_lock(&g_sess_lock);
-            wc_ncm_send_mdns_announce(&sess->ncm, 7000);
-            pthread_mutex_unlock(&g_sess_lock);
-
-            uint64_t last_mdns = wc_mono_ms();
-            uint64_t last_timing = last_mdns;
+            uint64_t ncm_start_ms = wc_mono_ms();
+            uint64_t last_mdns = 0;
+            uint64_t link_up_t0 = 0;
+            int mdns_burst_idx = 0;
+            static const uint16_t mdns_burst_offs[4] = { 0, 150, 400, 900 };
+            uint64_t last_timing = ncm_start_ms;
             uint64_t last_int_poll = 0;
             uint64_t last_kf_ms = 0;
             uint64_t last_kf_try_ms = 0;
-            uint64_t ncm_start_ms = last_mdns;
             int warned_no_ntb = 0;
             int in_err_logs = 0;
             int mdns_fail_streak = 0;
             const char *exit_reason = "signal";
             uint8_t rxbuf[MAX_USB_BULK];
+            size_t rx_used = 0;
+            int rx_idle_slices = 0;
             uint8_t intbuf[64];
             int errs = 0;
             while (g_running && errs < 20) {
                 int xfer = 0;
-                int br = U.bulk_transfer(h, cfg.ncm_in, rxbuf, (int)sizeof rxbuf, &xfer, 120);
-                if ((br == 0 || br == -7) && xfer > 0) {
-                    errs = 0;
-                    pthread_mutex_lock(&g_sess_lock);
-                    wc_ncm_on_ntb(&sess->ncm, rxbuf, (size_t)xfer);
-                    pthread_mutex_unlock(&g_sess_lock);
-                } else if (br != 0 && br != -7) {
+                int br = U.bulk_transfer(h, cfg.ncm_in, rxbuf + rx_used, (int)(sizeof(rxbuf) - rx_used), &xfer, 40);
+                if (br == 0 || br == -7) {
+                    if (xfer > 0) {
+                        errs = 0;
+                        rx_idle_slices = 0;
+                        rx_used += (size_t)xfer;
+                    } else if (rx_used > 0 && ++rx_idle_slices >= 5) {
+                        /* Drop abandoned partial transfer after >200ms idle so next NTH16 aligns cleanly */
+                        rx_used = 0;
+                        rx_idle_slices = 0;
+                    }
+                    /* Consume complete NTB16 blocks (short-packet completion, validated wBlockLength, or 16KB full) */
+                    while (rx_used > 0) {
+                        size_t blk = 0;
+                        if (rx_used >= 12 && rd_le32(rxbuf) == 0x484D434EU) {
+                            uint16_t wbl = rd_le16(rxbuf + 8);
+                            if (wbl >= 12 && wbl <= sizeof(rxbuf)) {
+                                if (rx_used >= (size_t)wbl) blk = (size_t)wbl;
+                                else if (br == 0) blk = rx_used; /* Short packet ended NTB early */
+                            } else if (wbl == 0 && (br == 0 || rx_used == sizeof(rxbuf))) {
+                                blk = rx_used;
+                            } else if (wbl > sizeof(rxbuf) || (wbl > 0 && wbl < 12)) {
+                                blk = rx_used; /* Let wc_ncm_on_ntb log & discard malformed header */
+                            }
+                        } else if (br == 0 || rx_used == sizeof(rxbuf)) {
+                            blk = rx_used;
+                        }
+                        if (blk == 0) break; /* Partial multi-packet NTB on 40ms slice boundary -> read rest next! */
+                        pthread_mutex_lock(&g_sess_lock);
+                        wc_ncm_on_ntb(&sess->ncm, rxbuf, blk);
+                        check_hap_desync_locked(sess);
+                        pthread_mutex_unlock(&g_sess_lock);
+                        if (blk >= rx_used) {
+                            rx_used = 0;
+                        } else {
+                            memmove(rxbuf, rxbuf + blk, rx_used - blk);
+                            rx_used -= blk;
+                        }
+                    }
+                } else {
+                    rx_used = 0;
+                    rx_idle_slices = 0;
                     errs++;
                     if (++in_err_logs <= 5) {
                         int cur_cfg = -1;
@@ -1894,18 +2082,18 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                         uint16_t wlen = rd_le16(intbuf + 6);
                         wc_log("CDC-NCM INT notify (%dB): type=0x%02x notif=0x%02x wVal=%u wIdx=%u wLen=%u",
                                ix, intbuf[0], intbuf[1], wval, widx, wlen);
-                        /* Re-announce mDNS immediately on validated NETWORK_CONNECTION=1 */
-                        if (intbuf[0] == 0xA1 && intbuf[1] == 0x00 && wval == 1 && !sess->ap.streaming) {
-                            pthread_mutex_lock(&g_sess_lock);
-                            int mr = wc_ncm_send_mdns_announce(&sess->ncm, 7000);
-                            pthread_mutex_unlock(&g_sess_lock);
-                            wc_log("CDC-NCM link-up -> immediate mDNS announce rc=%d", mr);
-                            last_mdns = now;
+                        if (intbuf[0] == 0xA1 && intbuf[1] == 0x00) {
+                            sess->ncm_link_up = (wval == 1) ? 1 : 0;
                         }
                     }
                 }
-                /* Reclaim leaked outbound _carplay-ctrl._tcp SYN slot after 5s with no SYN-ACK */
+                if (link_up_t0 == 0 && (sess->ncm_link_up || sess->ncm.rx_ntb_cnt > 0 || sess->iap2.ident_ok)) {
+                    link_up_t0 = now;
+                    mdns_burst_idx = 0;
+                }
+                /* Reclaim leaked outbound _carplay-ctrl._tcp SYN slot after 5s & drive TCP RTO retransmissions */
                 pthread_mutex_lock(&g_sess_lock);
+                wc_ncm_tcp_tick(&sess->ncm, now);
                 if (sess->ctrl_conn_id >= 0 && sess->ctrl_conn_id < WC_NCM_MAX_TCP) {
                     wc_tcp_conn_t *cc = &sess->ncm.conns[sess->ctrl_conn_id];
                     if (!cc->established && cc->created_ms != 0 && (now - cc->created_ms >= 5000)) {
@@ -1914,7 +2102,14 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                         sess->ctrl_conn_id = -1;
                     }
                 }
+                int streaming_now = sess->ap.streaming;
                 pthread_mutex_unlock(&g_sess_lock);
+                if (sess->ncm.rx_ntb_cnt > 0 && sess->ncm.tx_ok_cnt == 0 && sess->ncm.tx_err_cnt >= 10) {
+                    wc_log("NCM OUT pipe stalled (rx_ntb=%u tx_ok=0 tx_err=%u) -> resetting Apple USB for clean retry",
+                           sess->ncm.rx_ntb_cnt, sess->ncm.tx_err_cnt);
+                    exit_reason = "out_stalled";
+                    break;
+                }
                 /* Release plughw:0,0 & MICOM 0x70 speaker mix after 2s audio silence so OEM Navi voice works! */
                 int aud_idle = 0;
                 pthread_mutex_lock(&g_aud.lock);
@@ -1934,6 +2129,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 }
                 int wait_idr_now = 0;
                 pthread_mutex_lock(&g_vid.lock);
+                if (streaming_now && g_video_shown && !g_vid_hide_req) {
+                    /* Pre-warm video decoder outside xwin_thread so camera monitor never forks! */
+                    (void)pipe_ensure_locked(&g_vid, video_cmd);
+                }
                 wait_idr_now = (g_video_shown && g_wait_idr);
                 pthread_mutex_unlock(&g_vid.lock);
                 if ((g_need_kf && (now - last_kf_try_ms >= 300)) || (wait_idr_now && (now - last_kf_ms >= 1500))) {
@@ -1943,16 +2142,27 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                         g_need_kf = 0;
                         last_kf_ms = now;
                     }
+                    check_hap_desync_locked(sess);
                     pthread_mutex_unlock(&g_sess_lock);
                 }
-                uint64_t mdns_gap = (mdns_fail_streak >= 3) ? 4000ULL : 2000ULL;
-                if (!sess->ap.streaming && (now - last_mdns >= mdns_gap)) {
-                    pthread_mutex_lock(&g_sess_lock);
-                    int mr = wc_ncm_send_mdns_announce(&sess->ncm, 7000);
-                    pthread_mutex_unlock(&g_sess_lock);
-                    if (mr == 0) mdns_fail_streak = 0;
-                    else mdns_fail_streak++;
-                    last_mdns = now;
+                /* Fast non-repeating mDNS burst (+0/+150/+400/+900ms) once NCM link/iAP2 is up, then 2s/4s */
+                if (link_up_t0 != 0 && !sess->ap.streaming && sess->rtsp_conn_id < 0) {
+                    int want_mdns = 0;
+                    if (mdns_burst_idx < 4 && (now - link_up_t0 >= mdns_burst_offs[mdns_burst_idx])) {
+                        want_mdns = 1;
+                        mdns_burst_idx++;
+                    } else if (mdns_burst_idx >= 4) {
+                        uint64_t mdns_gap = (mdns_fail_streak >= 3) ? 4000ULL : 2000ULL;
+                        if (now - last_mdns >= mdns_gap) want_mdns = 1;
+                    }
+                    if (want_mdns) {
+                        pthread_mutex_lock(&g_sess_lock);
+                        int mr = wc_ncm_send_mdns_announce(&sess->ncm, 7000);
+                        pthread_mutex_unlock(&g_sess_lock);
+                        if (mr == 0) mdns_fail_streak = 0;
+                        else mdns_fail_streak++;
+                        last_mdns = now;
+                    }
                 }
                 if (sess->ap.peer_timing_port != 0 && (now - last_timing >= 3000)) {
                     pthread_mutex_lock(&g_sess_lock);
@@ -1972,11 +2182,15 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             wc_log("NCM loop exit (reason=%s errs=%d usb_rx=%u ntb_rx=%u bad_rx=%u eth_rx=%u tx_ok=%u tx_err=%u)",
                    exit_reason, errs, sess->ncm.rx_usb_cnt, sess->ncm.rx_ntb_cnt,
                    sess->ncm.rx_bad_cnt, sess->ncm.rx_eth_cnt, sess->ncm.tx_ok_cnt, sess->ncm.tx_err_cnt);
-            if ((strcmp(exit_reason, "config_theft") == 0 || strcmp(exit_reason, "bulk_in_err_limit") == 0) &&
+            int need_handback_before_retry = (strcmp(exit_reason, "out_stalled") == 0);
+            if ((strcmp(exit_reason, "config_theft") == 0 ||
+                 strcmp(exit_reason, "bulk_in_err_limit") == 0 ||
+                 need_handback_before_retry) &&
                 g_running && ++g_cfg_theft_retries <= 3) {
-                wc_log("scheduling automatic session retry (%d/3) without requiring replug", g_cfg_theft_retries);
-                retry_without_replug = 1;
-            } else if (sess->ncm.rx_ntb_cnt > 0) {
+                wc_log("scheduling automatic session retry (%d/3, reason=%s) without requiring replug",
+                       g_cfg_theft_retries, exit_reason);
+                retry_without_replug = need_handback_before_retry ? 2 : 1;
+            } else if (sess->ncm.rx_ntb_cnt > 0 && sess->ncm.tx_ok_cnt > 0) {
                 g_cfg_theft_retries = 0;
             }
 
@@ -2010,9 +2224,18 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         wc_set_status("NCM_INCOMPLETE cfg=%d", cfg.cfg_val);
     }
 
-    if (claimed_mux)  U.release_interface(h, cfg.mux_if);
-    ncm_teardown_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
+    if (claimed_mux) {
+        int cur_c = -1;
+        if (U.get_configuration(h, &cur_c) == 0 && cur_c == cfg.cfg_val) {
+            U.release_interface(h, cfg.mux_if);
+        }
+        claimed_mux = 0;
+    }
+    ncm_teardown_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
     if (retry_without_replug) {
+        if (retry_without_replug == 2) {
+            handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
+        }
         U.close(h);
         for (int w = 0; w < 15 && g_running; w++) usleep(100000);
         return 0;
@@ -2037,6 +2260,12 @@ static int run_full_stack_selftest(void)
         fprintf(stderr, "FAIL wc_mfi_selftest rc=%d\n", rc); return 1;
     }
     fprintf(stderr, "PASS wc_mfi_selftest (RSA sign/verify + cert)\n");
+    uint64_t t_hap0 = wc_mono_ms();
+    if ((rc = wc_hap_selftest()) != 0) {
+        fprintf(stderr, "FAIL wc_hap_selftest rc=%d\n", rc); return 6;
+    }
+    fprintf(stderr, "PASS wc_hap_selftest (RFC8032 Ed25519 + SRP-6a 3072/SHA512 + PairSetup/Verify + AEAD, %llums)\n",
+            (unsigned long long)(wc_mono_ms() - t_hap0));
     if ((rc = wc_iap2_selftest_full_session()) != 0) {
         fprintf(stderr, "FAIL wc_iap2_selftest_full_session rc=%d\n", rc); return 2;
     }
@@ -2105,7 +2334,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.5 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.6 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

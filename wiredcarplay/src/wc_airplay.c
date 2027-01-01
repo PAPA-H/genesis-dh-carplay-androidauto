@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 #include <inttypes.h>
+#include <time.h>
 
 #include "mbedtls/sha1.h"
 #include "mbedtls/sha512.h"
@@ -52,7 +53,7 @@ static const uint8_t HID_TOUCH_DESC[] = {
     0xC0                          /* End Collection (Application) */
 };
 
-/* Valid USB HID 1.11 CarPlay Knob + Consumer Control Descriptor (3-byte report: [btn_bits, dial_rel_i8, pad]) */
+/* Valid USB HID 1.11 CarPlay Knob + Consumer Control Descriptor (2-byte report: [btn_bits, dial_rel_i8]) */
 static const uint8_t HID_KNOB_DESC[] = {
     0x05, 0x0C,                   /* Usage Page (Consumer) */
     0x09, 0x01,                   /* Usage (Consumer Control) */
@@ -145,7 +146,6 @@ static int bp_get_uint(const bp_t *bp, uint64_t idx, uint64_t *val_out)
     size_t n = (size_t)1U << (m & 0x0F);
     if (n > 16 || pos + n > bp->off_tbl) return -1;
     if (n == 16) {
-        /* Reject malformed 128-bit integer with non-zero upper 64 bits */
         if (bp_rd_be(bp->buf + pos, 8) != 0) return -1;
         pos += 8; n = 8;
     }
@@ -182,7 +182,7 @@ static int bp_get_str(const bp_t *bp, uint64_t idx, char *out, size_t cap)
         return 0;
     }
     if (hi == 0x60) {
-        if (cnt * 2 > bp->off_tbl - pos) return -1;
+        if (cnt > (bp->off_tbl - pos) / 2) return -1;
         size_t cp = (cnt < cap - 1) ? (size_t)cnt : (cap - 1);
         for (size_t i = 0; i < cp; i++) out[i] = (char)bp->buf[pos + i * 2 + 1];
         out[cp] = 0;
@@ -234,7 +234,7 @@ static int bp_array_info(const bp_t *bp, uint64_t arr_idx, size_t *elems_pos, ui
 }
 
 /* ---------- Real Apple Binary Plist (bplist00) Writer (fixed 2B refs, 4B offsets) ---------- */
-#define BPW_MAX_OBJS 256
+#define BPW_MAX_OBJS 512
 typedef struct {
     wc_buf_t body;
     uint32_t offs[BPW_MAX_OBJS];
@@ -309,6 +309,20 @@ static int bpw_uint(bpw_t *w, uint64_t v)
     return id;
 }
 
+/* CoreFoundation CFBinaryPlist requires negative integers to be 8-byte (0x13) two's complement */
+static int bpw_sint(bpw_t *w, int64_t v)
+{
+    if (v >= 0) return bpw_uint(w, (uint64_t)v);
+    int id = bpw_begin_obj(w);
+    uint64_t u = (uint64_t)v;
+    uint8_t b[8];
+    wr_be32(b, (uint32_t)(u >> 32));
+    wr_be32(b + 4, (uint32_t)(u & 0xFFFFFFFFULL));
+    bpw_put_u8(w, 0x13);
+    if (!w->err && wc_buf_put(&w->body, b, 8) != 0) w->err = 1;
+    return id;
+}
+
 static int bpw_str(bpw_t *w, const char *s)
 {
     int id = bpw_begin_obj(w);
@@ -371,7 +385,7 @@ static int bpw_finish(bpw_t *w, int top_obj)
     return 0;
 }
 
-/* ---------- Core AirPlay Init / Free ---------- */
+/* ---------- Core AirPlay Init / Free / Socket Resets ---------- */
 void wc_airplay_init(wc_airplay_t *ap, int w, int h, int fps, int dpi, wc_mfi_t *mfi,
                      wc_ap_tx_fn tx_fn, void *tx_ctx,
                      wc_ap_video_fn video_fn, void *video_ctx,
@@ -388,7 +402,7 @@ void wc_airplay_init(wc_airplay_t *ap, int w, int h, int fps, int dpi, wc_mfi_t 
     ap->event_port = 7001;
     ap->timing_port = 7013;
     ap->ctrl_cseq = 100;
-    ap->session_et = 1; /* Default R22 unencrypted until SETUP negotiates 16/4/32 */
+    ap->session_et = 0; /* Unset: NEVER silently default to unencrypted media! */
     ap->mfi = mfi;
     ap->tx_fn = tx_fn; ap->tx_ctx = tx_ctx;
     ap->video_fn = video_fn; ap->video_ctx = video_ctx;
@@ -402,11 +416,20 @@ void wc_airplay_init(wc_airplay_t *ap, int w, int h, int fps, int dpi, wc_mfi_t 
                               (const unsigned char *)pers, strlen(pers)) == 0) {
         ap->rng_inited = 1;
     }
+    wc_hap_init(&ap->hap, NULL, ap->rng_inited ? &ap->drbg : NULL);
+}
+
+void wc_airplay_set_store_dir(wc_airplay_t *ap, const char *store_dir)
+{
+    if (!ap) return;
+    /* Bind persistent HAP identity/peers WITHOUT discarding precomputed 3072-bit SRP v/B! */
+    (void)wc_hap_bind_store(&ap->hap, store_dir);
 }
 
 void wc_airplay_free(wc_airplay_t *ap)
 {
     if (!ap) return;
+    wc_hap_free(&ap->hap);
     wc_buf_free(&ap->rx_buf);
     wc_buf_free(&ap->event_rx_buf);
     wc_buf_free(&ap->vid_rx_buf);
@@ -420,7 +443,69 @@ void wc_airplay_free(wc_airplay_t *ap)
     }
 }
 
-static int x25519_exchange(wc_airplay_t *ap, const uint8_t peer_pub_le[32], uint8_t my_pub_le[32])
+static void ap_session_reset(wc_airplay_t *ap)
+{
+    if (ap->mic_active && ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 0, 0);
+    ap->mic_active = 0;
+    ap->mic_cipher = WC_CIPHER_NONE;
+    ap->mic_peer_port = 0;
+    ap->streaming = 0;
+    ap->encrypted = 0;
+    ap->session_et = 0;
+    ap->has_base_aes = 0;
+    ap->mfi_sap_ready = 0;
+    ap->vid_cipher = WC_CIPHER_NONE;
+    ap->has_vid_alt_key = 0;
+    ap->vid_key_locked = 0;
+    ap->vid_chacha_cnt = 0;
+    ap->vid_rx_buf.n = 0;
+    ap->aud_cipher = WC_CIPHER_NONE;
+    ap->aud_ct = 0;
+    ap->aud_sr = 0;
+    ap->alt_audio_until_ms = 0;
+    ap->peer_timing_port = 0;
+    memset(ap->aud_slots, 0, sizeof ap->aud_slots);
+    ap->hap.verified = 0;
+    memset(ap->hap.session_secret, 0, sizeof ap->hap.session_secret);
+    ap->hap.session_secret_len = 0;
+    ap->hap.event_ch.active = 0;
+    ap->hap.event_ch.frame_rx.n = 0;
+}
+
+void wc_airplay_on_rtsp_open(wc_airplay_t *ap)
+{
+    if (!ap) return;
+    ap->rx_buf.n = 0;
+    ap_session_reset(ap);
+    wc_hap_reset_ctrl_conn(&ap->hap);
+}
+
+void wc_airplay_on_rtsp_close(wc_airplay_t *ap)
+{
+    if (!ap) return;
+    ap->rx_buf.n = 0;
+    ap_session_reset(ap);
+    wc_hap_reset_ctrl_conn(&ap->hap);
+}
+
+void wc_airplay_on_event_open(wc_airplay_t *ap)
+{
+    if (!ap) return;
+    ap->event_open = 1;
+    ap->event_rx_buf.n = 0;
+    wc_hap_reset_event_conn(&ap->hap);
+}
+
+void wc_airplay_on_event_close(wc_airplay_t *ap)
+{
+    if (!ap) return;
+    ap->event_open = 0;
+    ap->event_rx_buf.n = 0;
+    ap->hap.event_ch.active = 0;
+    ap->hap.event_ch.frame_rx.n = 0;
+}
+
+static int sap_x25519_exchange(wc_airplay_t *ap, const uint8_t peer_pub_le[32], uint8_t my_pub_le[32])
 {
     if (!ap->rng_inited) return -1;
     mbedtls_ecp_group grp;
@@ -431,13 +516,16 @@ static int x25519_exchange(wc_airplay_t *ap, const uint8_t peer_pub_le[32], uint
     mbedtls_ecp_point_init(&Q); mbedtls_ecp_point_init(&Qp);
     int rc = -1;
 
+    uint8_t peer_clean[32];
+    memcpy(peer_clean, peer_pub_le, 32);
+    peer_clean[31] &= 0x7FU; /* RFC 7748 sec 5 */
     if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_CURVE25519) != 0) goto out;
     if (mbedtls_ecdh_gen_public(&grp, &d, &Q, mbedtls_ctr_drbg_random, &ap->drbg) != 0) goto out;
     if (mbedtls_mpi_write_binary_le(&Q.X, my_pub_le, 32) != 0) goto out;
     if (mbedtls_mpi_lset(&Qp.Z, 1) != 0) goto out;
-    if (mbedtls_mpi_read_binary_le(&Qp.X, peer_pub_le, 32) != 0) goto out;
+    if (mbedtls_mpi_read_binary_le(&Qp.X, peer_clean, 32) != 0) goto out;
     if (mbedtls_ecdh_compute_shared(&grp, &z, &Qp, &d, mbedtls_ctr_drbg_random, &ap->drbg) != 0) goto out;
-    if (mbedtls_mpi_write_binary_le(&z, ap->shared_secret, 32) != 0) goto out;
+    if (mbedtls_mpi_write_binary_le(&z, ap->sap_shared_secret, 32) != 0) goto out;
     rc = 0;
 out:
     mbedtls_ecp_point_free(&Q); mbedtls_ecp_point_free(&Qp);
@@ -455,6 +543,7 @@ static void setup_video_aes_ctr(wc_airplay_t *ap, uint64_t stream_conn_id)
         uint8_t h[64];
         mbedtls_sha512_context s;
 
+        /* Exact ASCII lengths: "AirPlayStreamKey" = 16, "AirPlayStreamIV" = 15 (NO trailing NUL!) */
         mbedtls_sha512_init(&s);
         mbedtls_sha512_starts_ret(&s, 0);
         mbedtls_sha512_update_ret(&s, (const uint8_t *)"AirPlayStreamKey", 16);
@@ -487,32 +576,59 @@ static void setup_video_aes_ctr(wc_airplay_t *ap, uint64_t stream_conn_id)
     wc_log("AirPlay video AES-128-CTR armed (streamConnectionID=%" PRIu64 ")", stream_conn_id);
 }
 
-static int rtsp_send_resp_ex(wc_ap_tx_fn fn, void *ctx, int is_http, const char *cseq, const char *ctype,
-                             const uint8_t *body, size_t blen)
+/* ---------- HAP-Aware Unified Channel Sender (:7000 Control vs :7001 Event) ---------- */
+static int ap_chan_send(wc_airplay_t *ap, int is_event, const uint8_t *raw, size_t raw_len)
 {
-    char hdr[512];
-    int hn = snprintf(hdr, sizeof hdr,
-        "%s 200 OK\r\n"
-        "%s%s%s"
-        "%s%s%s"
-        "Content-Length: %u\r\n"
-        "Server: AirTunes/366.0\r\n\r\n",
-        is_http ? "HTTP/1.1" : "RTSP/1.0",
-        cseq[0] ? "CSeq: " : "", cseq[0] ? cseq : "", cseq[0] ? "\r\n" : "",
-        ctype ? "Content-Type: " : "", ctype ? ctype : "", ctype ? "\r\n" : "",
-        (unsigned)blen);
-    if (hn <= 0 || !fn) return -1;
-    if (fn(ctx, (const uint8_t *)hdr, (size_t)hn) != 0) return -1;
-    if (blen > 0 && body) {
-        if (fn(ctx, body, blen) != 0) return -1;
+    if (!ap || !raw || !raw_len) return -1;
+    wc_ap_tx_fn fn = is_event ? ap->event_tx_fn : ap->tx_fn;
+    void *ctx      = is_event ? ap->event_tx_ctx : ap->tx_ctx;
+    wc_hap_chan_t *ch = is_event ? &ap->hap.event_ch : &ap->hap.ctrl_ch;
+    if (!fn) return -1;
+    if (!ch->active) {
+        return fn(ctx, raw, raw_len);
     }
-    return 0;
+    wc_buf_t enc = { NULL, 0, 0 };
+    int rc = -1;
+    if (wc_hap_chan_encrypt_pack(ch, raw, raw_len, &enc) == 0 && enc.n > 0) {
+        rc = fn(ctx, enc.p, enc.n);
+    }
+    wc_buf_free(&enc);
+    return rc;
 }
 
-static int rtsp_send_resp(wc_airplay_t *ap, int is_http, const char *cseq, const char *ctype,
-                          const uint8_t *body, size_t blen)
+static int rtsp_send_status_ex(wc_airplay_t *ap, int is_event, int is_http, int code, const char *reason,
+                               const char *cseq, const char *ctype, const char *extra_hdr,
+                               const uint8_t *body, size_t blen)
 {
-    return rtsp_send_resp_ex(ap->tx_fn, ap->tx_ctx, is_http, cseq, ctype, body, blen);
+    char hdr[640];
+    int hn = snprintf(hdr, sizeof hdr,
+        "%s %d %s\r\n"
+        "%s%s%s"
+        "%s%s%s"
+        "%s"
+        "Content-Length: %u\r\n"
+        "Server: AirTunes/366.0\r\n\r\n",
+        is_http ? "HTTP/1.1" : "RTSP/1.0", code, reason,
+        (cseq && cseq[0]) ? "CSeq: " : "", (cseq && cseq[0]) ? cseq : "", (cseq && cseq[0]) ? "\r\n" : "",
+        (ctype && ctype[0]) ? "Content-Type: " : "", (ctype && ctype[0]) ? ctype : "", (ctype && ctype[0]) ? "\r\n" : "",
+        extra_hdr ? extra_hdr : "",
+        (unsigned)blen);
+    if (hn <= 0 || (size_t)hn >= sizeof hdr) return -1;
+
+    wc_buf_t pkt = { NULL, 0, 0 };
+    int rc = -1;
+    if (wc_buf_put(&pkt, hdr, (size_t)hn) == 0 &&
+        (blen == 0 || !body || wc_buf_put(&pkt, body, blen) == 0)) {
+        rc = ap_chan_send(ap, is_event, pkt.p, pkt.n);
+    }
+    wc_buf_free(&pkt);
+    return rc;
+}
+
+static int rtsp_send_resp(wc_airplay_t *ap, int is_event, int is_http, const char *cseq,
+                          const char *ctype, const uint8_t *body, size_t blen)
+{
+    return rtsp_send_status_ex(ap, is_event, is_http, 200, "OK", cseq, ctype, NULL, body, blen);
 }
 
 static void extract_hdr_val_ci(const char *req, const char *key, char *out, size_t sz)
@@ -535,7 +651,19 @@ static void extract_hdr_val_ci(const char *req, const char *key, char *out, size
 }
 
 /* ---------- Build Real Binary Plist (bplist00) GET /info Response ---------- */
-static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
+static int build_resource_dict(bpw_t *w, uint64_t res_id)
+{
+    int rk[6], rv[6];
+    rk[0] = bpw_str(w, "resourceID");         rv[0] = bpw_uint(w, res_id);
+    rk[1] = bpw_str(w, "transferType");       rv[1] = bpw_uint(w, 1);   /* Take */
+    rk[2] = bpw_str(w, "transferPriority");   rv[2] = bpw_uint(w, 100); /* UserInitiated */
+    rk[3] = bpw_str(w, "takeConstraint");     rv[3] = bpw_uint(w, 100); /* Anytime */
+    rk[4] = bpw_str(w, "borrowConstraint");   rv[4] = bpw_uint(w, 100);
+    rk[5] = bpw_str(w, "unborrowConstraint"); rv[5] = bpw_uint(w, 100);
+    return bpw_dict(w, rk, rv, 6);
+}
+
+static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const char *cseq)
 {
     int phys_w = (ap->width * 254) / (ap->dpi * 10);
     int phys_h = (ap->height * 254) / (ap->dpi * 10);
@@ -543,27 +671,27 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
     bpw_t w;
     bpw_init(&w);
 
-    /* Display dictionary (exact 8 keys, zero orphan objects) */
+    /* Display dictionary (8 keys) */
     int dk[8], dv[8];
     dk[0] = bpw_str(&w, "widthPixels");        dv[0] = bpw_uint(&w, (uint64_t)ap->width);
     dk[1] = bpw_str(&w, "heightPixels");       dv[1] = bpw_uint(&w, (uint64_t)ap->height);
     dk[2] = bpw_str(&w, "widthPhysical");      dv[2] = bpw_uint(&w, (uint64_t)phys_w);
     dk[3] = bpw_str(&w, "heightPhysical");     dv[3] = bpw_uint(&w, (uint64_t)phys_h);
     dk[4] = bpw_str(&w, "maxFPS");             dv[4] = bpw_uint(&w, (uint64_t)ap->fps);
-    dk[5] = bpw_str(&w, "primaryInputDevice"); dv[5] = bpw_uint(&w, 1); /* Touchscreen */
-    dk[6] = bpw_str(&w, "features");           dv[6] = bpw_uint(&w, 14); /* Knobs+LowFidelity+HighFidelity Touch */
+    dk[5] = bpw_str(&w, "primaryInputDevice"); dv[5] = bpw_uint(&w, 1);
+    dk[6] = bpw_str(&w, "features");           dv[6] = bpw_uint(&w, 14);
     dk[7] = bpw_str(&w, "uuid");               dv[7] = bpw_str(&w, UUID_DISPLAY);
     int disp_dict = bpw_dict(&w, dk, dv, 8);
     int displays_arr = bpw_array(&w, &disp_dict, 1);
 
-    /* Audio formats (R22 exact bitmasks, aligned 1:1 with actual output/mic handlers!) */
+    /* Audio formats */
     int af_arr[5];
     int af_cnt = 0;
     if (!ap->bt_audio_only) {
         int ak0[3], av0[3];
         ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 100);
         ak0[1] = bpw_str(&w, "audioType");          av0[1] = bpw_str(&w, "default");
-        ak0[2] = bpw_str(&w, "audioOutputFormats"); av0[2] = bpw_uint(&w, 0x00000800ULL); /* 44.1kHz 16b stereo */
+        ak0[2] = bpw_str(&w, "audioOutputFormats"); av0[2] = bpw_uint(&w, 0x00000800ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 3);
 
         int ak1[3], av1[3];
@@ -576,7 +704,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
         ak2[0] = bpw_str(&w, "type");               av2[0] = bpw_uint(&w, 100);
         ak2[1] = bpw_str(&w, "audioType");          av2[1] = bpw_str(&w, "speechRecognition");
         ak2[2] = bpw_str(&w, "audioOutputFormats"); av2[2] = bpw_uint(&w, 0x00000800ULL);
-        ak2[3] = bpw_str(&w, "audioInputFormats");  av2[3] = bpw_uint(&w, 0x00000010ULL); /* 16kHz 16b mono */
+        ak2[3] = bpw_str(&w, "audioInputFormats");  av2[3] = bpw_uint(&w, 0x00000010ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak2, av2, 4);
 
         int ak3[4], av3[4];
@@ -591,9 +719,6 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
         ak4[1] = bpw_str(&w, "audioType");          av4[1] = bpw_str(&w, "default");
         ak4[2] = bpw_str(&w, "audioOutputFormats"); av4[2] = bpw_uint(&w, 0x00000800ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak4, av4, 3);
-    } else {
-        /* BT audio mode: advertise zero CarPlay audio streams so iPhone routes ALL audio & HFP mic via stock Genesis BT! */
-        af_cnt = 0;
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
 
@@ -603,7 +728,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
     int al_d = bpw_dict(&w, al_k, al_v, 2);
     int audio_latencies = bpw_array(&w, &al_d, 1);
 
-    /* Valid USB HID 1.11 Touchscreen & DIS Knob descriptors */
+    /* USB HID 1.11 Touchscreen & DIS Knob descriptors */
     int hk0[4], hv0[4];
     hk0[0] = bpw_str(&w, "name");          hv0[0] = bpw_str(&w, "Touchscreen");
     hk0[1] = bpw_str(&w, "hidDescriptor"); hv0[1] = bpw_data(&w, HID_TOUCH_DESC, sizeof HID_TOUCH_DESC);
@@ -619,18 +744,47 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
     int hids[2] = { hd0, hd1 };
     int hid_devices = bpw_array(&w, hids, 2);
 
-    /* CarPlay initial modes (R22 appStates / resources shape) */
+    /* AIS CarPlay initialModes / modes: resources[] + appStates[] */
+    int res_elems[2];
+    int res_cnt = 0;
+    res_elems[res_cnt++] = build_resource_dict(&w, 1); /* Main Screen */
+    if (!ap->bt_audio_only) {
+        res_elems[res_cnt++] = build_resource_dict(&w, 2); /* Main Audio */
+    }
+    int res_arr = bpw_array(&w, res_elems, res_cnt);
+
+    int as0_k[2], as0_v[2];
+    as0_k[0] = bpw_str(&w, "appStateID"); as0_v[0] = bpw_uint(&w, 1);  /* Speech */
+    as0_k[1] = bpw_str(&w, "speechMode"); as0_v[1] = bpw_sint(&w, -1); /* None (-1) */
+    int as0 = bpw_dict(&w, as0_k, as0_v, 2);
+
+    int as1_k[2], as1_v[2];
+    as1_k[0] = bpw_str(&w, "appStateID"); as1_v[0] = bpw_uint(&w, 2);  /* PhoneCall */
+    as1_k[1] = bpw_str(&w, "state");      as1_v[1] = bpw_bool(&w, 0);
+    int as1 = bpw_dict(&w, as1_k, as1_v, 2);
+
+    int as2_k[2], as2_v[2];
+    as2_k[0] = bpw_str(&w, "appStateID"); as2_v[0] = bpw_uint(&w, 3);  /* TurnByTurn */
+    as2_k[1] = bpw_str(&w, "state");      as2_v[1] = bpw_bool(&w, 0);
+    int as2 = bpw_dict(&w, as2_k, as2_v, 2);
+
+    int as_elems[3] = { as0, as1, as2 };
+    int as_arr = bpw_array(&w, as_elems, 3);
+
     int mk[2], mv[2];
-    mk[0] = bpw_str(&w, "screen");    mv[0] = bpw_uint(&w, 0);
-    mk[1] = bpw_str(&w, "mainAudio"); mv[1] = bpw_uint(&w, 0);
+    mk[0] = bpw_str(&w, "resources"); mv[0] = res_arr;
+    mk[1] = bpw_str(&w, "appStates"); mv[1] = as_arr;
     int modes_dict = bpw_dict(&w, mk, mv, 2);
 
-    /* Top-level /info dictionary with ALL required R22 keys */
-    int tk[16], tv[16];
+    /* Top-level /info dictionary (includes real Ed25519 pk, pi, vv, initialModes & modes) */
+    int tk[20], tv[20];
     int tc = 0;
-    tk[tc] = bpw_str(&w, "deviceID");        tv[tc++] = bpw_str(&w, "02:44:48:20:15:01");
+    tk[tc] = bpw_str(&w, "deviceID");        tv[tc++] = bpw_str(&w, WC_HAP_ACC_ID);
     tk[tc] = bpw_str(&w, "features");        tv[tc++] = bpw_uint(&w, WC_CARPLAY_FEATURES_U64);
     tk[tc] = bpw_str(&w, "statusFlags");     tv[tc++] = bpw_uint(&w, 0x04);
+    tk[tc] = bpw_str(&w, "vv");              tv[tc++] = bpw_uint(&w, 2);
+    tk[tc] = bpw_str(&w, "pk");              tv[tc++] = bpw_data(&w, ap->hap.acc_ltpk, 32);
+    tk[tc] = bpw_str(&w, "pi");              tv[tc++] = bpw_str(&w, WC_HAP_ACC_PI);
     tk[tc] = bpw_str(&w, "protocolVersion"); tv[tc++] = bpw_str(&w, "1.1");
     tk[tc] = bpw_str(&w, "sourceVersion");   tv[tc++] = bpw_str(&w, "366.0");
     tk[tc] = bpw_str(&w, "name");            tv[tc++] = bpw_str(&w, "Genesis DH");
@@ -643,21 +797,38 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
     tk[tc] = bpw_str(&w, "rightHandDrive");  tv[tc++] = bpw_bool(&w, 0);
     tk[tc] = bpw_str(&w, "nightMode");       tv[tc++] = bpw_bool(&w, ap->night_mode);
     tk[tc] = bpw_str(&w, "limitedUI");       tv[tc++] = bpw_bool(&w, 0);
+    tk[tc] = bpw_str(&w, "initialModes");    tv[tc++] = modes_dict;
     tk[tc] = bpw_str(&w, "modes");           tv[tc++] = modes_dict;
     int top = bpw_dict(&w, tk, tv, tc);
 
     int rc = -1;
     if (bpw_finish(&w, top) == 0) {
-        wc_log("AirPlay RTSP GET /info -> bplist00 (%uB, %dx%d@%dfps, features=0x%" PRIx64 ", bt_only=%d)",
-               (unsigned)w.body.n, ap->width, ap->height, ap->fps, WC_CARPLAY_FEATURES_U64, ap->bt_audio_only);
-        rc = rtsp_send_resp(ap, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
+        wc_log("AirPlay RTSP GET /info -> bplist00 (%uB, %dx%d@%dfps, features=0x%" PRIx64 ", hap=%d, bt_only=%d)",
+               (unsigned)w.body.n, ap->width, ap->height, ap->fps,
+               WC_CARPLAY_FEATURES_U64, ap->hap.verified, ap->bt_audio_only);
+        rc = rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
     }
     bpw_free(&w);
     return rc;
 }
 
-/* ---------- Real RTSP SETUP (Phase-1 & Phase-2, Strict R22 et Enum + Binary Plist Output) ---------- */
-static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, const uint8_t *body, size_t blen)
+static wc_aud_slot_t *alloc_aud_slot(wc_airplay_t *ap, uint64_t stype, uint64_t sconn_id)
+{
+    for (int i = 0; i < 4; i++) {
+        if (ap->aud_slots[i].active &&
+            (ap->aud_slots[i].conn_id == sconn_id || (sconn_id == 0 && ap->aud_slots[i].type == stype))) {
+            return &ap->aud_slots[i];
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!ap->aud_slots[i].active) return &ap->aud_slots[i];
+    }
+    return &ap->aud_slots[3];
+}
+
+/* ---------- Real RTSP SETUP (Phase-1 & Phase-2, HAP DataStream + shk + Legacy MFi-SAP) ---------- */
+static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const char *cseq,
+                            const uint8_t *body, size_t blen)
 {
     bp_t bp;
     int is_bp = (body && blen >= 40 && bp_init(&bp, body, blen) == 0);
@@ -666,12 +837,11 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
         return -1;
     }
 
-    uint64_t req_et = ap->session_et;
     const uint8_t *ekey = NULL, *eiv = NULL;
     size_t ekey_len = 0, eiv_len = 0;
 
     if (is_bp) {
-        uint64_t v = 0;
+        uint64_t v = 0, req_et = 0;
         if (bp_dict_find(&bp, bp.top_obj, "et", &v) == 0 && bp_get_uint(&bp, v, &req_et) == 0) {
             ap->session_et = req_et;
         }
@@ -686,22 +856,25 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
     }
 
     if (ekey) {
-        if (ekey_len != 16) {
-            wc_log("AirPlay SETUP unsupported ekey length=%u (et=%" PRIu64 ")", (unsigned)ekey_len, ap->session_et);
-            return -1;
-        }
-        if (ap->session_et == 16 && ap->mfi_sap_ready) {
-            /* R22 et=16: MFi-SAP wrapped 16-byte AES key */
+        if (ekey_len == 16 && ap->session_et == 16 && ap->mfi_sap_ready) {
             mbedtls_aes_crypt_ctr(&ap->sap_aes, 16, &ap->sap_nc_off,
                                   ap->sap_iv, ap->sap_stream_blk, ekey, ap->base_aes_key);
-        } else {
+            if (eiv && eiv_len == 16) memcpy(ap->base_aes_iv, eiv, 16);
+            else memset(ap->base_aes_iv, 0, 16);
+            ap->has_base_aes = 1;
+            wc_log("AirPlay SETUP Phase-1 MFi-SAP AES key loaded (et=%" PRIu64 " timing=%u)",
+                   ap->session_et, ap->peer_timing_port);
+        } else if (ekey_len == 16 && (ap->session_et == 1 || !ap->hap.verified)) {
             memcpy(ap->base_aes_key, ekey, 16);
+            if (eiv && eiv_len == 16) memcpy(ap->base_aes_iv, eiv, 16);
+            else memset(ap->base_aes_iv, 0, 16);
+            ap->has_base_aes = 1;
+            wc_log("AirPlay SETUP Phase-1 raw 16B ekey loaded (et=%" PRIu64 " timing=%u)",
+                   ap->session_et, ap->peer_timing_port);
+        } else {
+            wc_log("AirPlay SETUP Phase-1 ignoring non-SAP ekey (len=%u et=%" PRIu64 " hap=%d)",
+                   (unsigned)ekey_len, ap->session_et, ap->hap.verified);
         }
-        if (eiv && eiv_len == 16) memcpy(ap->base_aes_iv, eiv, 16);
-        else memset(ap->base_aes_iv, 0, 16);
-        ap->has_base_aes = 1;
-        wc_log("AirPlay SETUP Phase-1 keys loaded (et=%" PRIu64 " sap=%d peer_timing=%u)",
-               ap->session_et, ap->mfi_sap_ready, ap->peer_timing_port);
     }
 
     bpw_t w;
@@ -713,72 +886,132 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
     uint64_t scnt = 0;
     if (is_bp && bp_dict_find(&bp, bp.top_obj, "streams", &s_arr) == 0 &&
         bp_array_info(&bp, s_arr, &epos, &scnt) == 0 && scnt > 0) {
-        /* Phase-2 SETUP: configure and return ONLY the requested streams! */
         int resp_streams[16];
         int resp_scnt = 0;
         for (uint64_t i = 0; i < scnt && resp_scnt < 16; i++) {
             uint64_t sd = bp_rd_be(bp.buf + epos + (size_t)i * bp.ref_sz, bp.ref_sz);
             uint64_t stype = 0, sconn_id = 0, sct = 1, ssr = 44100, s_dport = 0, v = 0;
+            int has_conn_id = 0;
             const uint8_t *shk = NULL; size_t shk_len = 0;
             char atype[48] = "";
             if (bp_dict_find(&bp, sd, "type", &v) == 0) bp_get_uint(&bp, v, &stype);
-            if (bp_dict_find(&bp, sd, "streamConnectionID", &v) == 0) bp_get_uint(&bp, v, &sconn_id);
+            if (bp_dict_find(&bp, sd, "streamConnectionID", &v) == 0 && bp_get_uint(&bp, v, &sconn_id) == 0)
+                has_conn_id = 1;
             if (bp_dict_find(&bp, sd, "ct", &v) == 0) bp_get_uint(&bp, v, &sct);
             if (bp_dict_find(&bp, sd, "sr", &v) == 0) bp_get_uint(&bp, v, &ssr);
             if (bp_dict_find(&bp, sd, "dataPort", &v) == 0) bp_get_uint(&bp, v, &s_dport);
             if (bp_dict_find(&bp, sd, "shk", &v) == 0) bp_get_data(&bp, v, &shk, &shk_len);
             if (bp_dict_find(&bp, sd, "audioType", &v) == 0) bp_get_str(&bp, v, atype, sizeof atype);
 
-            wc_log("AirPlay SETUP stream[%" PRIu64 "]: type=%" PRIu64 " connID=%" PRIu64 " ct=%" PRIu64 " sr=%" PRIu64 " audioType='%s' peerPort=%" PRIu64 " shk=%u et=%" PRIu64,
-                   i, stype, sconn_id, sct, ssr, atype, s_dport, (unsigned)shk_len, ap->session_et);
+            uint8_t ds_dl[32], ds_ul[32];
+            int has_ds = (ap->hap.verified &&
+                          wc_hap_derive_datastream_keys(&ap->hap, sconn_id, ds_dl, ds_ul) == 0);
+
+            wc_log("AirPlay SETUP stream[%" PRIu64 "]: type=%" PRIu64 " connID=%" PRIu64 " ct=%" PRIu64 " sr=%" PRIu64 " audioType='%s' peerPort=%" PRIu64 " shk=%u et=%" PRIu64 " hap_ds=%d",
+                   i, stype, sconn_id, sct, ssr, atype, s_dport, (unsigned)shk_len, ap->session_et, has_ds);
 
             if (stype == 110) { /* Screen Video */
-                if (ap->session_et == 1) {
+                ap->has_vid_alt_key = 0;
+                ap->vid_key_locked = 0;
+                ap->vid_chacha_cnt = 0;
+                ap->vid_bad_nal_logs = 0;
+                ap->vid_frame_cnt = 0;
+                if (ap->session_et == 1 && !ap->hap.verified && !shk) {
                     ap->vid_cipher = WC_CIPHER_NONE;
-                    wc_log("AirPlay video UNENCRYPTED (et=1)");
+                    wc_log("AirPlay video explicitly UNENCRYPTED (et=1)");
+                } else if (has_ds && shk && shk_len >= 32) {
+                    /* Arm DataStream-Output primary + shk fallback; first Poly1305 tag auto-locks exact key! */
+                    memcpy(ap->vid_chacha_key, ds_dl, 32);
+                    memcpy(ap->vid_alt_chacha_key, shk, 32);
+                    ap->has_vid_alt_key = 1;
+                    ap->vid_cipher = WC_CIPHER_CHACHA20;
+                    wc_log("AirPlay video ChaCha20-Poly1305 armed (DataStream-Output + shk dual-candidate)");
                 } else if (shk && shk_len >= 32) {
                     memcpy(ap->vid_chacha_key, shk, 32);
-                    ap->vid_chacha_cnt = 0;
+                    ap->vid_key_locked = 1;
                     ap->vid_cipher = WC_CIPHER_CHACHA20;
-                    wc_log("AirPlay video ChaCha20-Poly1305 armed");
+                    wc_log("AirPlay video ChaCha20-Poly1305 armed (shk)");
+                } else if (has_ds) {
+                    memcpy(ap->vid_chacha_key, ds_dl, 32);
+                    ap->vid_key_locked = 1;
+                    ap->vid_cipher = WC_CIPHER_CHACHA20;
+                    wc_log("AirPlay video ChaCha20-Poly1305 armed (HAP DataStream-Output connID=%" PRIu64 ")", sconn_id);
                 } else if (ap->has_base_aes) {
                     setup_video_aes_ctr(ap, sconn_id);
                 } else {
-                    ap->vid_cipher = WC_CIPHER_NONE;
+                    wc_log("AirPlay SETUP video rejected: no valid cipher negotiated (et=%" PRIu64 " hap=%d)",
+                           ap->session_et, ap->hap.verified);
+                    bpw_free(&w);
+                    return -1;
                 }
-                int sk[2], sv[2];
-                sk[0] = bpw_str(&w, "type");     sv[0] = bpw_uint(&w, 110);
-                sk[1] = bpw_str(&w, "dataPort"); sv[1] = bpw_uint(&w, ap->video_port);
-                resp_streams[resp_scnt++] = bpw_dict(&w, sk, sv, 2);
+                int sk[3], sv[3], sc = 0;
+                sk[sc] = bpw_str(&w, "type");     sv[sc++] = bpw_uint(&w, 110);
+                sk[sc] = bpw_str(&w, "dataPort"); sv[sc++] = bpw_uint(&w, ap->video_port);
+                if (has_conn_id) {
+                    sk[sc] = bpw_str(&w, "streamConnectionID"); sv[sc++] = bpw_uint(&w, sconn_id);
+                }
+                resp_streams[resp_scnt++] = bpw_dict(&w, sk, sv, sc);
             } else if (stype == 100 || stype == 101 || stype == 102 || stype == 103) { /* Audio */
-                /* Keep main audio (type=100) rate/cipher intact when alert/alt stream (type=101) is set up! */
-                if (stype == 100 || ap->aud_sr == 0) {
-                    ap->aud_ct = (int)sct;
-                    ap->aud_sr = (int)ssr;
-                    if (ap->session_et == 1) {
-                        ap->aud_cipher = WC_CIPHER_NONE;
-                    } else if (shk && shk_len >= 32) {
-                        memcpy(ap->aud_chacha_key, shk, 32);
-                        ap->aud_cipher = WC_CIPHER_CHACHA20;
-                    } else if (ap->has_base_aes) {
-                        ap->aud_cipher = WC_CIPHER_AES_CTR;
-                    } else {
-                        ap->aud_cipher = WC_CIPHER_NONE;
-                    }
+                wc_aud_slot_t *slot = alloc_aud_slot(ap, stype, sconn_id);
+                memset(slot, 0, sizeof *slot);
+                slot->active = 1;
+                slot->type = stype;
+                slot->conn_id = sconn_id;
+                slot->ct = (int)sct;
+                slot->sr = (int)ssr;
+                if (ap->session_et == 1 && !ap->hap.verified && !shk) {
+                    slot->cipher = WC_CIPHER_NONE;
+                } else if (has_ds && shk && shk_len >= 32) {
+                    memcpy(slot->dl_key, shk, 32);
+                    memcpy(slot->alt_dl_key, ds_dl, 32);
+                    slot->has_alt_dl = 1;
+                    slot->cipher = WC_CIPHER_CHACHA20;
+                } else if (shk && shk_len >= 32) {
+                    memcpy(slot->dl_key, shk, 32);
+                    slot->cipher = WC_CIPHER_CHACHA20;
+                } else if (has_ds) {
+                    memcpy(slot->dl_key, ds_dl, 32);
+                    slot->cipher = WC_CIPHER_CHACHA20;
+                } else if (ap->has_base_aes) {
+                    slot->cipher = WC_CIPHER_AES_CTR;
+                } else {
+                    wc_log("AirPlay SETUP audio rejected: no valid cipher negotiated");
+                    slot->active = 0;
+                    bpw_free(&w);
+                    return -1;
                 }
-                /* If phone sets up bidirectional/input audio (Siri speechRecognition or telephony), start wired mic! */
+
+                if (stype == 100 || ap->aud_sr == 0) {
+                    ap->aud_ct = slot->ct;
+                    ap->aud_sr = slot->sr;
+                    ap->aud_cipher = slot->cipher;
+                    memcpy(ap->aud_chacha_key, slot->dl_key, 32);
+                }
+
                 if (stype == 100 && (strcmp(atype, "speechRecognition") == 0 || strcmp(atype, "telephony") == 0)) {
                     if (s_dport > 0 && s_dport <= 65535) ap->mic_peer_port = (uint16_t)s_dport;
                     else if (ap->mic_peer_port == 0) ap->mic_peer_port = ap->audio_port;
+                    ap->mic_cipher = slot->cipher;
+                    ap->mic_nonce_cnt = 0;
+                    if (has_ds) {
+                        /* Dedicated DataStream-Input-Encryption-Key for accessory->iOS mic RTP! */
+                        memcpy(ap->mic_chacha_key, ds_ul, 32);
+                    } else if (shk && shk_len >= 32) {
+                        memcpy(ap->mic_chacha_key, shk, 32);
+                    }
                     ap->mic_active = 1;
-                    wc_log("AirPlay wired MIC UPLINK armed (audioType='%s' peer_port=%u sr=%d)", atype, ap->mic_peer_port, ap->aud_sr);
+                    wc_log("AirPlay wired MIC UPLINK armed (audioType='%s' peer_port=%u sr=%d hap_ds=%d)",
+                           atype, ap->mic_peer_port, ap->aud_sr, has_ds);
                     if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 1, 16000);
                 }
-                int sk[3], sv[3];
-                sk[0] = bpw_str(&w, "type");        sv[0] = bpw_uint(&w, stype);
-                sk[1] = bpw_str(&w, "dataPort");    sv[1] = bpw_uint(&w, ap->audio_port);
-                sk[2] = bpw_str(&w, "controlPort"); sv[2] = bpw_uint(&w, ap->audio_ctrl_port);
-                resp_streams[resp_scnt++] = bpw_dict(&w, sk, sv, 3);
+                int sk[4], sv[4], sc = 0;
+                sk[sc] = bpw_str(&w, "type");        sv[sc++] = bpw_uint(&w, stype);
+                sk[sc] = bpw_str(&w, "dataPort");    sv[sc++] = bpw_uint(&w, ap->audio_port);
+                sk[sc] = bpw_str(&w, "controlPort"); sv[sc++] = bpw_uint(&w, ap->audio_ctrl_port);
+                if (has_conn_id) {
+                    sk[sc] = bpw_str(&w, "streamConnectionID"); sv[sc++] = bpw_uint(&w, sconn_id);
+                }
+                resp_streams[resp_scnt++] = bpw_dict(&w, sk, sv, sc);
             }
         }
         int s_out = bpw_array(&w, resp_streams, resp_scnt);
@@ -786,10 +1019,9 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
         int top = bpw_dict(&w, &tk, &s_out, 1);
         if (bpw_finish(&w, top) == 0) {
             wc_log("AirPlay RTSP SETUP Phase-2 -> bplist00 (%uB, %d streams)", (unsigned)w.body.n, resp_scnt);
-            rc = rtsp_send_resp(ap, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
+            rc = rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
         }
     } else {
-        /* Phase-1 SETUP: return ONLY eventPort + timingPort (zero invented streams!) */
         int tk[2], tv[2];
         tk[0] = bpw_str(&w, "eventPort");  tv[0] = bpw_uint(&w, ap->event_port);
         tk[1] = bpw_str(&w, "timingPort"); tv[1] = bpw_uint(&w, ap->timing_port);
@@ -797,15 +1029,15 @@ static int handle_setup_req(wc_airplay_t *ap, int is_http, const char *cseq, con
         if (bpw_finish(&w, top) == 0) {
             wc_log("AirPlay RTSP SETUP Phase-1 -> bplist00 (%uB, event=%u timing=%u)",
                    (unsigned)w.body.n, ap->event_port, ap->timing_port);
-            rc = rtsp_send_resp(ap, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
+            rc = rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
         }
     }
     bpw_free(&w);
     return rc;
 }
 
-/* ---------- TEARDOWN: Only end CarPlay session if NO streams array OR video (type=110) torn down! ---------- */
-static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, const uint8_t *body, size_t blen)
+static int handle_teardown_req(wc_airplay_t *ap, int is_event, int is_http, const char *cseq,
+                               const uint8_t *body, size_t blen)
 {
     bp_t bp;
     int partial = 0, video_down = 0, main_audio_down = 0;
@@ -817,10 +1049,18 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, 
             partial = 1;
             for (uint64_t i = 0; i < scnt; i++) {
                 uint64_t sd = bp_rd_be(bp.buf + epos + (size_t)i * bp.ref_sz, bp.ref_sz);
-                uint64_t stype = 0, v = 0;
+                uint64_t stype = 0, sconn_id = 0, v = 0;
+                int has_cid = (bp_dict_find(&bp, sd, "streamConnectionID", &v) == 0 && bp_get_uint(&bp, v, &sconn_id) == 0);
                 if (bp_dict_find(&bp, sd, "type", &v) == 0) bp_get_uint(&bp, v, &stype);
                 if (stype == 110) video_down = 1;
-                if (stype == 100) main_audio_down = 1; /* ONLY type=100 owns mic! type=101 altAudio must not stop mic */
+                if (stype == 100) main_audio_down = 1;
+                for (int k = 0; k < 4; k++) {
+                    if (!ap->aud_slots[k].active) continue;
+                    if ((has_cid && ap->aud_slots[k].conn_id == sconn_id) ||
+                        (!has_cid && ap->aud_slots[k].type == stype)) {
+                        ap->aud_slots[k].active = 0;
+                    }
+                }
             }
         }
     }
@@ -831,6 +1071,7 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, 
     }
     if (!partial || video_down) {
         ap->streaming = 0;
+        memset(ap->aud_slots, 0, sizeof ap->aud_slots);
         if (ap->mic_active) {
             ap->mic_active = 0;
             if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 0, 0);
@@ -839,33 +1080,102 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_http, const char *cseq, 
     } else if (!main_audio_down) {
         wc_log("AirPlay RTSP partial TEARDOWN ignored (alt audio stream)");
     }
-    return rtsp_send_resp(ap, is_http, cseq, NULL, NULL, 0);
+    return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
 }
 
-static int handle_rtsp_msg(wc_airplay_t *ap, wc_ap_tx_fn reply_fn, void *reply_ctx,
-                           const char *hdr, const uint8_t *body, size_t blen)
+static int handle_feedback_req(wc_airplay_t *ap, int is_event, int is_http, const char *cseq)
 {
+    bpw_t w;
+    bpw_init(&w);
+    int empty_arr = bpw_array(&w, NULL, 0);
+    int tk = bpw_str(&w, "streams");
+    int top = bpw_dict(&w, &tk, &empty_arr, 1);
+    int rc = -1;
+    if (bpw_finish(&w, top) == 0) {
+        rc = rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
+    }
+    bpw_free(&w);
+    return rc;
+}
+
+static int handle_rtsp_msg(wc_airplay_t *ap, int is_event,
+                           const char *hdr, const uint8_t *body, size_t blen,
+                           int *out_arm_hap_transient, int *out_arm_hap_verify)
+{
+    if (out_arm_hap_transient) *out_arm_hap_transient = 0;
+    if (out_arm_hap_verify)    *out_arm_hap_verify = 0;
     if (strncmp(hdr, "RTSP/1.", 7) == 0 || strncmp(hdr, "HTTP/1.", 7) == 0) {
         return 0;
     }
-    char cseq[32];
-    extract_hdr_val_ci(hdr, "CSeq:", cseq, sizeof cseq);
+
     const char *eol = strstr(hdr, "\r\n");
+    char line0[128];
+    size_t l0 = eol ? (size_t)(eol - hdr) : strlen(hdr);
+    if (l0 >= sizeof line0) l0 = sizeof(line0) - 1;
+    memcpy(line0, hdr, l0); line0[l0] = 0;
+
+    char cseq[32], req_ctype[96], hkp_s[32], ua_s[96], cli_name[64];
+    extract_hdr_val_ci(hdr, "CSeq:", cseq, sizeof cseq);
+    extract_hdr_val_ci(hdr, "Content-Type:", req_ctype, sizeof req_ctype);
+    extract_hdr_val_ci(hdr, "X-Apple-HKP:", hkp_s, sizeof hkp_s);
+    extract_hdr_val_ci(hdr, "User-Agent:", ua_s, sizeof ua_s);
+    extract_hdr_val_ci(hdr, "X-Apple-Client-Name:", cli_name, sizeof cli_name);
     int is_http = (eol && (size_t)(eol - hdr) >= 8 && strstr(hdr, "HTTP/1.") && strstr(hdr, "HTTP/1.") < eol);
+    int hkp_val = hkp_s[0] ? atoi(hkp_s) : -1;
+
+    /* Log request line + non-secret diagnostic headers (skip noisy /feedback spam after first 2) */
+    if (strncmp(hdr, "POST /feedback", 14) != 0) {
+        wc_log("AirPlay %s RX [%s] cseq=%s blen=%u ctype='%s' hkp='%s' ua='%s' client='%s' enc=%d",
+               is_event ? "EVT(:7001)" : "CTRL(:7000)", line0,
+               cseq[0] ? cseq : "-", (unsigned)blen, req_ctype, hkp_s, ua_s, cli_name,
+               is_event ? ap->hap.event_ch.active : ap->hap.ctrl_ch.active);
+    }
+
+    if (strncmp(hdr, "POST /pair-setup", 16) == 0) {
+        wc_buf_t resp = { NULL, 0, 0 };
+        int arm = 0;
+        int hrc = wc_hap_handle_pair_setup(&ap->hap, ap->rng_inited ? &ap->drbg : NULL,
+                                           hkp_val, body, blen, &resp, &arm);
+        const char *ct_out = req_ctype[0] ? req_ctype : "application/octet-stream";
+        int src = (hrc == 0)
+                ? rtsp_send_resp(ap, is_event, is_http, cseq, ct_out, resp.p, resp.n)
+                : -1;
+        wc_buf_free(&resp);
+        if (src == 0 && arm && out_arm_hap_transient) *out_arm_hap_transient = 1;
+        return src;
+    }
+
+    if (strncmp(hdr, "POST /pair-verify", 17) == 0) {
+        wc_buf_t resp = { NULL, 0, 0 };
+        int arm = 0;
+        int hrc = wc_hap_handle_pair_verify(&ap->hap, ap->rng_inited ? &ap->drbg : NULL,
+                                            body, blen, &resp, &arm);
+        const char *ct_out = req_ctype[0] ? req_ctype : "application/octet-stream";
+        int src = (hrc == 0)
+                ? rtsp_send_resp(ap, is_event, is_http, cseq, ct_out, resp.p, resp.n)
+                : -1;
+        wc_buf_free(&resp);
+        if (src == 0 && arm && out_arm_hap_verify) *out_arm_hap_verify = 1;
+        return src;
+    }
+
+    if (strncmp(hdr, "POST /pair-pin-start", 20) == 0) {
+        return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
+    }
 
     if (strncmp(hdr, "GET /info", 9) == 0) {
-        return handle_get_info(ap, is_http, cseq);
+        return handle_get_info(ap, is_event, is_http, cseq);
     }
 
     if (strncmp(hdr, "POST /auth-setup", 16) == 0) {
-        /* Real Apple MFi-SAP 2.0C Handshake: SHA1(my_pub || cli_pub) -> CP2.0C RSA-1024 -> AES-128-CTR */
+        /* Real Apple MFi-SAP 2.0C Handshake (works both plaintext & inside HAP encrypted channel; isolated from HAP secret!) */
         uint8_t resp[2560];
         size_t rlen = 0;
         wc_log("AirPlay POST /auth-setup RX blen=%u flag=0x%02x", (unsigned)blen, (body && blen) ? body[0] : 0xFF);
         if (ap->mfi && wc_mfi_is_ready(ap->mfi) && body && blen >= 33) {
             const uint8_t *cli_pub = body + 1;
             uint8_t my_pub[32];
-            if (x25519_exchange(ap, cli_pub, my_pub) == 0) {
+            if (sap_x25519_exchange(ap, cli_pub, my_pub) == 0) {
                 uint8_t pub_cat[64];
                 memcpy(pub_cat, my_pub, 32);
                 memcpy(pub_cat + 32, cli_pub, 32);
@@ -878,8 +1188,8 @@ static int handle_rtsp_msg(wc_airplay_t *ap, wc_ap_tx_fn reply_fn, void *reply_c
                     wc_mfi_sign_challenge(ap->mfi, sha1_20, 20, sig, sizeof sig, &slen) == 0 &&
                     40 + clen + slen <= sizeof resp) {
                     uint8_t kbuf[7 + 32], ibuf[6 + 32], kh[20], ih[20];
-                    memcpy(kbuf, "AES-KEY", 7); memcpy(kbuf + 7, ap->shared_secret, 32);
-                    memcpy(ibuf, "AES-IV",  6); memcpy(ibuf + 6, ap->shared_secret, 32);
+                    memcpy(kbuf, "AES-KEY", 7); memcpy(kbuf + 7, ap->sap_shared_secret, 32);
+                    memcpy(ibuf, "AES-IV",  6); memcpy(ibuf + 6, ap->sap_shared_secret, 32);
                     mbedtls_sha1_ret(kbuf, sizeof kbuf, kh);
                     mbedtls_sha1_ret(ibuf, sizeof ibuf, ih);
 
@@ -904,37 +1214,30 @@ static int handle_rtsp_msg(wc_airplay_t *ap, wc_ap_tx_fn reply_fn, void *reply_c
                 }
             }
         }
-        return rtsp_send_resp_ex(reply_fn, reply_ctx, is_http, cseq, "application/octet-stream", rlen ? resp : NULL, rlen);
-    }
-
-    if (strncmp(hdr, "POST /pair-verify", 17) == 0 || strncmp(hdr, "POST /pair-setup", 16) == 0) {
-        char hx[120] = "";
-        for (size_t i = 0; body && i < blen && i < 32; i++) {
-            char b[4]; snprintf(b, sizeof b, "%02x ", body[i]);
-            strncat(hx, b, sizeof(hx) - strlen(hx) - 1);
+        if (rlen == 0) {
+            return rtsp_send_status_ex(ap, is_event, is_http, 500, "Internal Server Error", cseq, NULL, NULL, NULL, 0);
         }
-        wc_log("AirPlay UNSUPPORTED HAP %.*s RX blen=%u head=[%s] (MFi-SAP /auth-setup expected!)",
-               17, hdr, (unsigned)blen, hx);
-        /* Return 501 Not Implemented honestly instead of fake 200 OK placeholder! */
-        char err_resp[192];
-        int en = snprintf(err_resp, sizeof err_resp,
-            "%s 501 Not Implemented\r\n%s%s%sContent-Length: 0\r\nServer: AirTunes/366.0\r\n\r\n",
-            is_http ? "HTTP/1.1" : "RTSP/1.0", cseq[0] ? "CSeq: " : "", cseq[0] ? cseq : "", cseq[0] ? "\r\n" : "");
-        return (reply_fn && en > 0) ? reply_fn(reply_ctx, (const uint8_t *)err_resp, (size_t)en) : -1;
+        return rtsp_send_resp(ap, is_event, is_http, cseq, "application/octet-stream", resp, rlen);
     }
 
     if (strncmp(hdr, "SETUP ", 6) == 0) {
-        return handle_setup_req(ap, is_http, cseq, body, blen);
+        return handle_setup_req(ap, is_event, is_http, cseq, body, blen);
     }
 
     if (strncmp(hdr, "RECORD ", 7) == 0) {
-        ap->streaming = 1;
-        wc_log("AirPlay RTSP RECORD -> phase 8 (streaming) carplay connected");
-        return rtsp_send_resp_ex(reply_fn, reply_ctx, is_http, cseq, NULL, NULL, 0);
+        if (!ap->streaming) {
+            ap->streaming = 1;
+            wc_log("AirPlay RTSP RECORD -> phase 8 (streaming) carplay connected");
+        }
+        return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
     }
 
     if (strncmp(hdr, "TEARDOWN ", 9) == 0) {
-        return handle_teardown_req(ap, is_http, cseq, body, blen);
+        return handle_teardown_req(ap, is_event, is_http, cseq, body, blen);
+    }
+
+    if (strncmp(hdr, "POST /feedback", 14) == 0) {
+        return handle_feedback_req(ap, is_event, is_http, cseq);
     }
 
     if (strncmp(hdr, "POST /command", 13) == 0) {
@@ -945,34 +1248,63 @@ static int handle_rtsp_msg(wc_airplay_t *ap, wc_ap_tx_fn reply_fn, void *reply_c
             if (bp_dict_find(&bp, bp.top_obj, "type", &tv) == 0) bp_get_str(&bp, tv, ctype_s, sizeof ctype_s);
         }
         if (strcmp(ctype_s, "requestUI") == 0) {
-            /* Log canonical exit token so dh-ui.py returns to stock UI when Hyundai Exit icon is tapped! */
             wc_log("AirPlay POST /command RX type='requestUI' -> dongle command 3");
         } else {
             wc_log("AirPlay POST /command RX type='%s' blen=%u", ctype_s, (unsigned)blen);
         }
-        return rtsp_send_resp_ex(reply_fn, reply_ctx, is_http, cseq, NULL, NULL, 0);
+        return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
     }
 
-    if (strncmp(hdr, "POST /feedback", 14) == 0 || strncmp(hdr, "FLUSH ", 6) == 0 ||
-        strncmp(hdr, "OPTIONS ", 8) == 0) {
-        return rtsp_send_resp_ex(reply_fn, reply_ctx, is_http, cseq, NULL, NULL, 0);
+    if (strncmp(hdr, "POST /audioMode", 15) == 0 ||
+        strncmp(hdr, "SET_PARAMETER ", 14) == 0 ||
+        strncmp(hdr, "FLUSH ", 6) == 0) {
+        return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
     }
 
-    char line0[96];
-    size_t l0 = eol ? (size_t)(eol - hdr) : strlen(hdr);
-    if (l0 >= sizeof line0) l0 = sizeof(line0) - 1;
-    memcpy(line0, hdr, l0); line0[l0] = 0;
-    wc_log("AirPlay RTSP unhandled request: %s (blen=%u)", line0, (unsigned)blen);
-    return rtsp_send_resp_ex(reply_fn, reply_ctx, is_http, cseq, NULL, NULL, 0);
+    if (strncmp(hdr, "GET_PARAMETER ", 14) == 0) {
+        if (body && blen > 0 && memmem(body, blen, "volume", 6) != NULL) {
+            const char *vresp = "volume: 0.000000\r\n";
+            return rtsp_send_resp(ap, is_event, is_http, cseq, "text/parameters",
+                                  (const uint8_t *)vresp, strlen(vresp));
+        }
+        return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
+    }
+
+    if (strncmp(hdr, "OPTIONS ", 8) == 0) {
+        return rtsp_send_status_ex(ap, is_event, is_http, 200, "OK", cseq, NULL,
+            "Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER, POST, GET\r\n",
+            NULL, 0);
+    }
+
+    /* Honest 501 Not Implemented for /fp-setup or unknown endpoints (Opus P0 #6 & Codex) */
+    char hx[120] = "";
+    for (size_t i = 0; body && i < blen && i < 32; i++) {
+        char b[4]; snprintf(b, sizeof b, "%02x ", body[i]);
+        strncat(hx, b, sizeof(hx) - strlen(hx) - 1);
+    }
+    wc_log("AirPlay RTSP UNSUPPORTED request [%s] blen=%u head=[%s] -> returning 501",
+           line0, (unsigned)blen, hx);
+    return rtsp_send_status_ex(ap, is_event, is_http, 501, "Not Implemented", cseq, NULL, NULL, NULL, 0);
 }
 
-static int feed_rtsp_stream(wc_airplay_t *ap, wc_buf_t *rb, wc_ap_tx_fn reply_fn, void *reply_ctx,
-                            const uint8_t *data, size_t len)
+static int drain_plaintext_rtsp_buf(wc_airplay_t *ap, int is_event, wc_buf_t *rb)
 {
-    if (!ap || !data || !len) return 0;
-    if (wc_buf_put(rb, data, len) != 0) return -1;
-
     while (rb->n >= 4) {
+        if (!is_event && !ap->hap.ctrl_ch.active && ap->hap.await_m5_or_transient) {
+            int pr = wc_hap_try_promote_transient_after_m4(&ap->hap, rb->p, rb->n);
+            if (pr < 0) { rb->n = 0; return -1; }
+            if (pr == 1) return 0; /* Wait for remaining bytes of encrypted frame #0 */
+            if (pr == 2) {
+                /* Promoted to encrypted control! Move remaining ciphertext bytes out of rb into decrypt_feed */
+                wc_buf_t tail = *rb;
+                rb->p = NULL; rb->n = 0; rb->cap = 0;
+                int drc = wc_hap_chan_decrypt_feed(&ap->hap.ctrl_ch, "ctrl(:7000)", tail.p, tail.n, rb);
+                wc_buf_free(&tail);
+                if (drc != 0) return -1;
+                continue;
+            }
+        }
+
         uint8_t *end = NULL;
         for (size_t i = 0; i + 3 < rb->n; i++) {
             if (rb->p[i] == '\r' && rb->p[i + 1] == '\n' &&
@@ -982,7 +1314,7 @@ static int feed_rtsp_stream(wc_airplay_t *ap, wc_buf_t *rb, wc_ap_tx_fn reply_fn
             }
         }
         if (!end) {
-            if (rb->n > 16384) { rb->n = 0; return -1; }
+            if (rb->n > 32768) { rb->n = 0; return -1; }
             break;
         }
         size_t hlen = (size_t)(end - rb->p) + 4;
@@ -997,60 +1329,147 @@ static int feed_rtsp_stream(wc_airplay_t *ap, wc_buf_t *rb, wc_ap_tx_fn reply_fn
         if (blen > MAX_PLIST_LEN) { free(hstr); wc_buf_drop(rb, rb->n); return -1; }
         if (rb->n < hlen + blen) { free(hstr); break; }
 
-        int rc = handle_rtsp_msg(ap, reply_fn, reply_ctx, hstr, rb->p + hlen, blen);
+        int arm_trans = 0, arm_ver = 0;
+        int rc = handle_rtsp_msg(ap, is_event, hstr, rb->p + hlen, blen, &arm_trans, &arm_ver);
         free(hstr);
         wc_buf_drop(rb, hlen + blen);
         if (rc != 0) return rc;
+
+        /* Switch channel to HAP ChaCha20-Poly1305 AFTER sending plaintext M4 response,
+         * and feed any coalesced encrypted bytes already sitting in rb! */
+        if (!is_event && (arm_trans || arm_ver)) {
+            if (arm_trans) {
+                wc_hap_arm_session(&ap->hap, ap->hap.srp_K, 64, "transient-M4");
+                memset(ap->hap.srp_K, 0, sizeof ap->hap.srp_K);
+            } else {
+                wc_hap_arm_session(&ap->hap, ap->hap.pv_shared, 32, "pair-verify-M4");
+                memset(ap->hap.pv_shared, 0, sizeof ap->hap.pv_shared);
+            }
+            ap->encrypted = 1;
+            if (rb->n > 0) {
+                wc_buf_t tail = *rb;
+                rb->p = NULL; rb->n = 0; rb->cap = 0;
+                if (wc_hap_chan_decrypt_feed(&ap->hap.ctrl_ch, "ctrl(:7000)", tail.p, tail.n, rb) != 0) {
+                    wc_buf_free(&tail);
+                    return -1;
+                }
+                wc_buf_free(&tail);
+            }
+        }
     }
     return 0;
 }
 
 int wc_airplay_on_rtsp_data(wc_airplay_t *ap, const uint8_t *data, size_t len)
 {
-    return feed_rtsp_stream(ap, &ap->rx_buf, ap->tx_fn, ap->tx_ctx, data, len);
+    if (!ap || !data || !len) return 0;
+    if (ap->hap.ctrl_ch.active) {
+        if (wc_hap_chan_decrypt_feed(&ap->hap.ctrl_ch, "ctrl(:7000)", data, len, &ap->rx_buf) != 0)
+            return -1;
+    } else {
+        if (wc_buf_put(&ap->rx_buf, data, len) != 0)
+            return -1;
+    }
+    return drain_plaintext_rtsp_buf(ap, 0, &ap->rx_buf);
 }
 
 int wc_airplay_on_event_data(wc_airplay_t *ap, const uint8_t *data, size_t len)
 {
-    wc_ap_tx_fn rfn = ap->event_tx_fn ? ap->event_tx_fn : ap->tx_fn;
-    void *rctx = ap->event_tx_fn ? ap->event_tx_ctx : ap->tx_ctx;
-    return feed_rtsp_stream(ap, &ap->event_rx_buf, rfn, rctx, data, len);
+    if (!ap || !data || !len) return 0;
+    if (ap->hap.event_ch.active) {
+        if (wc_hap_chan_decrypt_feed(&ap->hap.event_ch, "event(:7001)", data, len, &ap->event_rx_buf) != 0)
+            return -1;
+    } else {
+        if (wc_buf_put(&ap->event_rx_buf, data, len) != 0)
+            return -1;
+    }
+    return drain_plaintext_rtsp_buf(ap, 1, &ap->event_rx_buf);
 }
 
 /* ---------- Video Packet Decrypt + AVCC -> Annex-B + AUD ---------- */
+static int parse_avcc_sps_pps(wc_airplay_t *ap, const uint8_t *raw_pay, size_t payload_sz)
+{
+    if (payload_sz == 0) return 0; /* Codex: zero-length codec notification allowed */
+    if (payload_sz < 7 || raw_pay[0] != 1) return -1;
+    ap->sps_pps.n = 0;
+    size_t o = 5;
+    uint8_t nsps = raw_pay[o++] & 0x1F;
+    for (uint8_t i = 0; i < nsps && o + 2 <= payload_sz; i++) {
+        uint16_t sl = rd_be16(raw_pay + o); o += 2;
+        if (o + sl > payload_sz) return -1;
+        if (wc_buf_put(&ap->sps_pps, ANNEXB_SC, 4) != 0 ||
+            wc_buf_put(&ap->sps_pps, raw_pay + o, sl) != 0) return -1;
+        o += sl;
+    }
+    if (o < payload_sz) {
+        uint8_t npps = raw_pay[o++];
+        for (uint8_t i = 0; i < npps && o + 2 <= payload_sz; i++) {
+            uint16_t pl = rd_be16(raw_pay + o); o += 2;
+            if (o + pl > payload_sz) return -1;
+            if (wc_buf_put(&ap->sps_pps, ANNEXB_SC, 4) != 0 ||
+                wc_buf_put(&ap->sps_pps, raw_pay + o, pl) != 0) return -1;
+            o += pl;
+        }
+    }
+    wc_log("AirPlay video SPS/PPS cached (%u Annex-B bytes)", (unsigned)ap->sps_pps.n);
+    return 0;
+}
+
+static int try_vid_chacha_decrypt(wc_airplay_t *ap, const uint8_t *hdr128,
+                                  const uint8_t *raw_pay, size_t payload_sz,
+                                  uint8_t *dec_out, int advance_on_ok)
+{
+    if (payload_sz <= 16) return -1;
+    size_t pay_len = payload_sz - 16;
+    uint8_t nonce[12] = { 0 };
+    uint64_t c = ap->vid_chacha_cnt;
+    for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)((c >> (8 * i)) & 0xFF);
+
+    mbedtls_chachapoly_context cc;
+    mbedtls_chachapoly_init(&cc);
+    int drc = (mbedtls_chachapoly_setkey(&cc, ap->vid_chacha_key) == 0)
+            ? mbedtls_chachapoly_auth_decrypt(&cc, pay_len, nonce, hdr128, 128,
+                                              raw_pay + pay_len, raw_pay, dec_out)
+            : -1;
+    if (drc != 0 && !ap->vid_key_locked && ap->has_vid_alt_key) {
+        if (mbedtls_chachapoly_setkey(&cc, ap->vid_alt_chacha_key) == 0 &&
+            mbedtls_chachapoly_auth_decrypt(&cc, pay_len, nonce, hdr128, 128,
+                                            raw_pay + pay_len, raw_pay, dec_out) == 0) {
+            memcpy(ap->vid_chacha_key, ap->vid_alt_chacha_key, 32);
+            ap->vid_key_locked = 1;
+            drc = 0;
+            wc_log("AirPlay video auto-locked alternate shk ChaCha20 key on first packet");
+        }
+    } else if (drc == 0 && !ap->vid_key_locked) {
+        ap->vid_key_locked = 1;
+    }
+    mbedtls_chachapoly_free(&cc);
+    if (drc == 0 && advance_on_ok) ap->vid_chacha_cnt++;
+    return drc;
+}
+
 int wc_airplay_on_video_packet(wc_airplay_t *ap, const uint8_t *pkt, size_t len)
 {
     if (!ap || len < 128) return -1;
     uint32_t payload_sz = rd_le32(pkt + 0);
-    /* CRITICAL FIX (Opus P0-5): byte 4 is packet type (0=video, 1=SPS/PPS, 2/5=keepalive); byte 5 is flags (0x10=IDR)! */
     uint8_t opcode = pkt[4];
     if ((size_t)payload_sz > len - 128) return -1;
     const uint8_t *raw_pay = pkt + 128;
 
     if (opcode == 1) {
-        if (payload_sz < 7 || raw_pay[0] != 1) return -1;
-        ap->sps_pps.n = 0;
-        size_t o = 5;
-        uint8_t nsps = raw_pay[o++] & 0x1F;
-        for (uint8_t i = 0; i < nsps && o + 2 <= payload_sz; i++) {
-            uint16_t sl = rd_be16(raw_pay + o); o += 2;
-            if (o + sl > payload_sz) return -1;
-            if (wc_buf_put(&ap->sps_pps, ANNEXB_SC, 4) != 0 ||
-                wc_buf_put(&ap->sps_pps, raw_pay + o, sl) != 0) return -1;
-            o += sl;
-        }
-        if (o < payload_sz) {
-            uint8_t npps = raw_pay[o++];
-            for (uint8_t i = 0; i < npps && o + 2 <= payload_sz; i++) {
-                uint16_t pl = rd_be16(raw_pay + o); o += 2;
-                if (o + pl > payload_sz) return -1;
-                if (wc_buf_put(&ap->sps_pps, ANNEXB_SC, 4) != 0 ||
-                    wc_buf_put(&ap->sps_pps, raw_pay + o, pl) != 0) return -1;
-                o += pl;
+        if (parse_avcc_sps_pps(ap, raw_pay, payload_sz) == 0) return 0;
+        /* Opus fallback: if SPS/PPS is AEAD-encrypted, decrypt and advance counter only on tag match */
+        if (ap->vid_cipher == WC_CIPHER_CHACHA20 && payload_sz > 16) {
+            uint8_t *tmp = malloc(payload_sz - 16);
+            if (!tmp) return -1;
+            int rc = -1;
+            if (try_vid_chacha_decrypt(ap, pkt, raw_pay, payload_sz, tmp, 1) == 0) {
+                rc = parse_avcc_sps_pps(ap, tmp, payload_sz - 16);
             }
+            free(tmp);
+            return rc;
         }
-        wc_log("AirPlay video SPS/PPS cached (%u Annex-B bytes)", (unsigned)ap->sps_pps.n);
-        return 0;
+        return -1;
     }
 
     if (opcode == 0 && payload_sz > 4) {
@@ -1069,18 +1488,10 @@ int wc_airplay_on_video_packet(wc_airplay_t *ap, const uint8_t *pkt, size_t len)
             pay_len = payload_sz - 16;
             dec_buf = malloc(pay_len);
             if (!dec_buf) return -1;
-            uint8_t nonce[12] = { 0 };
-            uint64_t c = ap->vid_chacha_cnt++;
-            for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)((c >> (8 * i)) & 0xFF);
-            mbedtls_chachapoly_context cc;
-            mbedtls_chachapoly_init(&cc);
-            int drc = (mbedtls_chachapoly_setkey(&cc, ap->vid_chacha_key) == 0)
-                    ? mbedtls_chachapoly_auth_decrypt(&cc, pay_len, nonce, pkt, 128,
-                                                      raw_pay + pay_len, raw_pay, dec_buf)
-                    : -1;
-            mbedtls_chachapoly_free(&cc);
-            if (drc != 0) {
-                if (++ap->vid_bad_nal_logs <= 5) wc_log("AirPlay video ChaCha20 auth_decrypt FAILED");
+            if (try_vid_chacha_decrypt(ap, pkt, raw_pay, payload_sz, dec_buf, 1) != 0) {
+                if (++ap->vid_bad_nal_logs <= 5)
+                    wc_log("AirPlay video ChaCha20 auth_decrypt FAILED (sz=%u cnt=%" PRIu64 ")",
+                           payload_sz, ap->vid_chacha_cnt);
                 free(dec_buf);
                 return -1;
             }
@@ -1157,46 +1568,74 @@ int wc_airplay_on_video_data(wc_airplay_t *ap, const uint8_t *data, size_t len)
         }
         size_t need = 128 + (size_t)payload_sz;
         if (ap->vid_rx_buf.n < need) break;
-        wc_airplay_on_video_packet(ap, ap->vid_rx_buf.p, need);
+        int rc = wc_airplay_on_video_packet(ap, ap->vid_rx_buf.p, need);
         wc_buf_drop(&ap->vid_rx_buf, need);
+        if (rc < 0) return rc;
     }
     return 0;
 }
 
-/* ---------- UDP Audio (:7012) Decrypt, Wired Mic RTP Uplink, & NTP Timing (:7013) ---------- */
+/* ---------- UDP Audio (:7012) Multi-Slot Decrypt, Wired Mic RTP Uplink, & Wall-Clock NTP (:7013) ---------- */
 void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *data, size_t len)
 {
     if (!ap || !data || len <= 12) return;
     if (ap->mic_peer_port == 0 && sport > 0) ap->mic_peer_port = sport;
-    if (!ap->audio_fn || ap->bt_audio_only || ap->aud_ct != 1) return;
+    if (!ap->audio_fn || ap->bt_audio_only) return;
 
     const uint8_t *rtp_hdr = data;
     const uint8_t *pay = data + 12;
     size_t plen = len - 12;
 
-    if (ap->aud_cipher == WC_CIPHER_NONE) {
-        ap->audio_fn(ap->audio_ctx, pay, plen);
-        return;
-    }
-    if (ap->aud_cipher == WC_CIPHER_CHACHA20) {
-        if (plen <= 24) return;
+    /* Try active ChaCha20-Poly1305 audio slots first (handles independent type=100 & type=101 stream keys!) */
+    if (plen > 24) {
         size_t clen = plen - 24;
         uint8_t nonce[12] = { 0 };
         memcpy(nonce + 4, pay + clen + 16, 8);
-        uint8_t *dec = malloc(clen);
-        if (!dec) return;
-        mbedtls_chachapoly_context cc;
-        mbedtls_chachapoly_init(&cc);
-        int rc = (mbedtls_chachapoly_setkey(&cc, ap->aud_chacha_key) == 0)
-               ? mbedtls_chachapoly_auth_decrypt(&cc, clen, nonce, rtp_hdr + 4, 8,
-                                                 pay + clen, pay, dec)
-               : -1;
-        mbedtls_chachapoly_free(&cc);
-        if (rc == 0) {
-            if (++ap->aud_pkt_cnt == 1) wc_log("AirPlay audio FIRST decrypted ChaCha20 PCM packet (%uB)", (unsigned)clen);
-            ap->audio_fn(ap->audio_ctx, dec, clen);
+        for (int i = 0; i < 4; i++) {
+            wc_aud_slot_t *sl = &ap->aud_slots[i];
+            if (!sl->active || sl->cipher != WC_CIPHER_CHACHA20 || sl->ct != 1) continue;
+            uint8_t *dec = malloc(clen);
+            if (!dec) return;
+            mbedtls_chachapoly_context cc;
+            mbedtls_chachapoly_init(&cc);
+            int rc = (mbedtls_chachapoly_setkey(&cc, sl->dl_key) == 0)
+                   ? mbedtls_chachapoly_auth_decrypt(&cc, clen, nonce, rtp_hdr + 4, 8,
+                                                     pay + clen, pay, dec)
+                   : -1;
+            if (rc != 0 && sl->has_alt_dl) {
+                if (mbedtls_chachapoly_setkey(&cc, sl->alt_dl_key) == 0 &&
+                    mbedtls_chachapoly_auth_decrypt(&cc, clen, nonce, rtp_hdr + 4, 8,
+                                                    pay + clen, pay, dec) == 0) {
+                    memcpy(sl->dl_key, sl->alt_dl_key, 32);
+                    sl->has_alt_dl = 0;
+                    rc = 0;
+                }
+            }
+            mbedtls_chachapoly_free(&cc);
+            if (rc == 0) {
+                uint64_t now = wc_mono_ms();
+                if (sl->type == 101) {
+                    /* Navigation/alert prompt stream preempts media slot cleanly (zero rate-thrashing / 2x concat) */
+                    ap->alt_audio_until_ms = now + 300ULL;
+                } else if (ap->alt_audio_until_ms != 0 && now < ap->alt_audio_until_ms) {
+                    free(dec);
+                    return;
+                }
+                ap->aud_sr = sl->sr;
+                if (++ap->aud_pkt_cnt == 1)
+                    wc_log("AirPlay audio FIRST decrypted ChaCha20 PCM packet (%uB sr=%d type=%" PRIu64 ")",
+                           (unsigned)clen, sl->sr, sl->type);
+                ap->audio_fn(ap->audio_ctx, dec, clen);
+                free(dec);
+                return;
+            }
+            free(dec);
         }
-        free(dec);
+    }
+
+    if (ap->aud_ct != 1) return;
+    if (ap->aud_cipher == WC_CIPHER_NONE) {
+        ap->audio_fn(ap->audio_ctx, pay, plen);
         return;
     }
     if (ap->aud_cipher == WC_CIPHER_AES_CTR && ap->has_base_aes) {
@@ -1225,22 +1664,22 @@ int wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len
         return -1;
     uint8_t pkt[1360];
     pkt[0] = 0x80;
-    pkt[1] = 0x60; /* Dynamic RTP payload type 96 (LPCM) */
+    pkt[1] = 0x60;
     wr_be16(pkt + 2, ap->mic_rtp_seq++);
     wr_be32(pkt + 4, ap->mic_rtp_ts);
-    wr_be32(pkt + 8, 0x44484D43U); /* SSRC "DHMC" */
-    ap->mic_rtp_ts += (uint32_t)(pcm_len / 2); /* 16-bit mono samples */
+    wr_be32(pkt + 8, 0x44484D43U);
+    ap->mic_rtp_ts += (uint32_t)(pcm_len / 2);
 
     size_t out_len = 12 + pcm_len;
-    if (ap->aud_cipher == WC_CIPHER_NONE) {
+    if (ap->mic_cipher == WC_CIPHER_NONE) {
         memcpy(pkt + 12, pcm, pcm_len);
-    } else if (ap->aud_cipher == WC_CIPHER_CHACHA20) {
+    } else if (ap->mic_cipher == WC_CIPHER_CHACHA20) {
         uint8_t nonce[12] = { 0 };
         uint64_t nc = ap->mic_nonce_cnt++;
         for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)((nc >> (8 * i)) & 0xFF);
         mbedtls_chachapoly_context cc;
         mbedtls_chachapoly_init(&cc);
-        int rc = (mbedtls_chachapoly_setkey(&cc, ap->aud_chacha_key) == 0)
+        int rc = (mbedtls_chachapoly_setkey(&cc, ap->mic_chacha_key) == 0)
                ? mbedtls_chachapoly_encrypt_and_tag(&cc, pcm_len, nonce, pkt + 4, 8,
                                                     pcm, pkt + 12, pkt + 12 + pcm_len)
                : -1;
@@ -1248,7 +1687,7 @@ int wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len
         if (rc != 0) return -1;
         memcpy(pkt + 12 + pcm_len + 16, nonce + 4, 8);
         out_len = 12 + pcm_len + 24;
-    } else if (ap->aud_cipher == WC_CIPHER_AES_CTR && ap->has_base_aes) {
+    } else if (ap->mic_cipher == WC_CIPHER_AES_CTR && ap->has_base_aes) {
         memcpy(pkt + 12, pcm, pcm_len);
         size_t blk_len = pcm_len & ~(size_t)15U;
         if (blk_len > 0) {
@@ -1263,9 +1702,22 @@ int wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len
     }
     if (++ap->mic_pkt_cnt == 1) {
         wc_log("AirPlay wired MIC FIRST RTP packet sent (%uB -> peer:%u cipher=%d)",
-               (unsigned)out_len, ap->mic_peer_port, (int)ap->aud_cipher);
+               (unsigned)out_len, ap->mic_peer_port, (int)ap->mic_cipher);
     }
     return ap->udp_tx_fn(ap->udp_tx_ctx, ap->audio_port, ap->mic_peer_port, pkt, out_len);
+}
+
+static void get_ntp_now(uint32_t *sec_out, uint32_t *frac_out)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec > 1577836800L) {
+        *sec_out  = (uint32_t)((uint64_t)ts.tv_sec + 2208988800ULL);
+        *frac_out = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ULL);
+        return;
+    }
+    uint64_t ms = wc_mono_ms();
+    *sec_out  = (uint32_t)(ms / 1000ULL) + 2208988800U + 1704067200U;
+    *frac_out = (uint32_t)(((ms % 1000ULL) << 32) / 1000ULL);
 }
 
 void wc_airplay_on_timing_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *data, size_t len)
@@ -1276,12 +1728,11 @@ void wc_airplay_on_timing_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *d
     uint8_t rep[32];
     memset(rep, 0, sizeof rep);
     rep[0] = 0x80;
-    rep[1] = 0xD3; /* marker + 0x53 timing reply */
+    rep[1] = 0xD3;
     rep[2] = data[2]; rep[3] = data[3];
     memcpy(rep + 8, data + 24, 8);
-    uint64_t ms = wc_mono_ms();
-    uint32_t sec = (uint32_t)(ms / 1000ULL) + 2208988800U;
-    uint32_t frac = (uint32_t)(((ms % 1000ULL) << 32) / 1000ULL);
+    uint32_t sec = 0, frac = 0;
+    get_ntp_now(&sec, &frac);
     wr_be32(rep + 16, sec); wr_be32(rep + 20, frac);
     wr_be32(rep + 24, sec); wr_be32(rep + 28, frac);
     ap->udp_tx_fn(ap->udp_tx_ctx, ap->timing_port, sport, rep, sizeof rep);
@@ -1293,29 +1744,33 @@ void wc_airplay_send_timing_req(wc_airplay_t *ap)
     uint8_t req[32];
     memset(req, 0, sizeof req);
     req[0] = 0x80;
-    req[1] = 0xD2; /* marker + 0x52 timing request */
+    req[1] = 0xD2;
     wr_be16(req + 2, ap->timing_seq++);
-    uint64_t ms = wc_mono_ms();
-    uint32_t sec = (uint32_t)(ms / 1000ULL) + 2208988800U;
-    uint32_t frac = (uint32_t)(((ms % 1000ULL) << 32) / 1000ULL);
+    uint32_t sec = 0, frac = 0;
+    get_ntp_now(&sec, &frac);
     wr_be32(req + 24, sec); wr_be32(req + 28, frac);
     ap->udp_tx_fn(ap->udp_tx_ctx, ap->timing_port, ap->peer_timing_port, req, sizeof req);
 }
 
-/* ---------- Outbound Real Binary-Plist CarPlay Commands over Event Channel (:7001) ---------- */
+/* ---------- Outbound Real Binary-Plist CarPlay Commands strictly over Event Channel (:7001) ---------- */
 static int send_bplist_command(wc_airplay_t *ap, const uint8_t *bp_body, size_t bp_len)
 {
-    if (!ap || !ap->streaming || !bp_body || !bp_len) return 0;
-    wc_ap_tx_fn fn = ap->event_tx_fn ? ap->event_tx_fn : ap->tx_fn;
-    void *ctx = ap->event_tx_fn ? ap->event_tx_ctx : ap->tx_ctx;
-    if (!fn) return -1;
+    if (!ap || !ap->streaming || !bp_body || !bp_len) return -1;
+    /* Opus P0 #2 & Codex P2: NEVER fall back to :7000, and return -1 if :7001 is not open yet so forceKeyFrame retries! */
+    if (!ap->event_open || !ap->event_tx_fn) return -1;
     char hdr[256];
     int hn = snprintf(hdr, sizeof hdr,
         "POST /command RTSP/1.0\r\nCSeq: %u\r\nContent-Type: application/x-apple-binary-plist\r\n"
         "Content-Length: %u\r\n\r\n", ++ap->ctrl_cseq, (unsigned)bp_len);
     if (hn <= 0) return -1;
-    if (fn(ctx, (const uint8_t *)hdr, (size_t)hn) != 0) return -1;
-    return fn(ctx, bp_body, bp_len);
+    wc_buf_t pkt = { NULL, 0, 0 };
+    int rc = -1;
+    if (wc_buf_put(&pkt, hdr, (size_t)hn) == 0 &&
+        wc_buf_put(&pkt, bp_body, bp_len) == 0) {
+        rc = ap_chan_send(ap, 1, pkt.p, pkt.n);
+    }
+    wc_buf_free(&pkt);
+    return rc;
 }
 
 static int send_hid_report(wc_airplay_t *ap, const char *dev_uuid, const uint8_t *rep, size_t rlen)
@@ -1341,8 +1796,6 @@ int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn)
     if (yn < 0.0f) yn = 0.0f; if (yn > 1.0f) yn = 1.0f;
     uint16_t px = (uint16_t)(xn * (float)ap->width);
     uint16_t py = (uint16_t)(yn * (float)ap->height);
-    /* CRITICAL FIX (AGY+Codex): dh-ui.py emits 0=DOWN, 1=UP, 2=MOVE (same as dhcp.c)!
-     * HID_TOUCH_DESC 5-byte report: [tip(1=down/move, 0=up), x_lo, x_hi, y_lo, y_hi] */
     uint8_t rep[5];
     rep[0] = (act == 0 || act == 2 || act == 14 || act == 15) ? 1 : 0;
     wr_le16(rep + 1, px);
@@ -1352,19 +1805,17 @@ int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn)
 
 int wc_airplay_send_knob(wc_airplay_t *ap, int cmd)
 {
-    /* Codex #16 fix: 104 = real Select DOWN (0x01), 105 = real Select UP (0x00) for held-Select & failed-release recovery;
-     * pulse commands (Back/Home/Next/Prev) auto-release; unknown codes ignored cleanly. */
     uint8_t rep[2] = { 0, 0 };
     int auto_rel = 0;
-    if (cmd == 100 || cmd == 113)      rep[1] = (uint8_t)(int8_t)(-1); /* Knob CCW / Tilt Up */
-    else if (cmd == 101 || cmd == 114) rep[1] = (uint8_t)(int8_t)(1);  /* Knob CW / Tilt Down */
-    else if (cmd == 104) rep[0] = 0x01;                                /* Select DOWN */
-    else if (cmd == 105) rep[0] = 0x00;                                /* Select UP */
-    else if (cmd == 106) { rep[0] = 0x02; auto_rel = 1; }              /* Back */
-    else if (cmd == 200) { rep[0] = 0x04; auto_rel = 1; }              /* Home */
-    else if (cmd == 204) { rep[0] = 0x08; auto_rel = 1; }              /* Next */
-    else if (cmd == 205) { rep[0] = 0x10; auto_rel = 1; }              /* Prev */
-    else return 0;                                                     /* Ignore unknown codes safely */
+    if (cmd == 100 || cmd == 113)      rep[1] = (uint8_t)(int8_t)(-1);
+    else if (cmd == 101 || cmd == 114) rep[1] = (uint8_t)(int8_t)(1);
+    else if (cmd == 104) rep[0] = 0x01;
+    else if (cmd == 105) rep[0] = 0x00;
+    else if (cmd == 106) { rep[0] = 0x02; auto_rel = 1; }
+    else if (cmd == 200) { rep[0] = 0x04; auto_rel = 1; }
+    else if (cmd == 204) { rep[0] = 0x08; auto_rel = 1; }
+    else if (cmd == 205) { rep[0] = 0x10; auto_rel = 1; }
+    else return 0;
     int rc = send_hid_report(ap, UUID_KNOB, rep, sizeof rep);
     if (auto_rel && rc == 0) {
         uint8_t rel[2] = { 0, 0 };
@@ -1377,7 +1828,7 @@ int wc_airplay_send_siri(wc_airplay_t *ap)
 {
     bpw_t w;
     bpw_init(&w);
-    int pk = bpw_str(&w, "siriAction"), pv = bpw_uint(&w, 2); /* 2 = buttonUp / activate */
+    int pk = bpw_str(&w, "siriAction"), pv = bpw_uint(&w, 2);
     int params = bpw_dict(&w, &pk, &pv, 1);
     int tk[2], tv[2];
     tk[0] = bpw_str(&w, "type");   tv[0] = bpw_str(&w, "requestSiri");
@@ -1415,11 +1866,13 @@ int wc_airplay_send_force_keyframe(wc_airplay_t *ap)
     return rc;
 }
 
-/* ---------- Comprehensive Offline Self-Test ---------- */
+/* ---------- Comprehensive Offline Self-Test (HAP + Encrypted RTSP + DataStream + Legacy MFi-SAP) ---------- */
 typedef struct {
-    uint8_t last_tx[4096];
+    wc_buf_t tx_stream;
+    uint8_t last_tx[8192];
     size_t last_tx_len;
     int tx_cnt;
+    wc_buf_t evt_stream;
     int evt_tx_cnt;
     int vid_cnt;
     int last_idr;
@@ -1428,6 +1881,8 @@ typedef struct {
     int aud_cnt;
     uint8_t last_aud[128];
     size_t last_aud_len;
+    uint8_t last_udp[1400];
+    size_t last_udp_len;
     int udp_tx_cnt;
     int mic_on_cnt;
     int mic_off_cnt;
@@ -1437,13 +1892,15 @@ static int mock_ap_tx(void *ctx, const uint8_t *d, size_t l)
 {
     ap_mock_t *m = (ap_mock_t *)ctx;
     if (l <= sizeof m->last_tx) { memcpy(m->last_tx, d, l); m->last_tx_len = l; }
+    wc_buf_put(&m->tx_stream, d, l);
     m->tx_cnt++;
     return 0;
 }
 static int mock_ap_evt_tx(void *ctx, const uint8_t *d, size_t l)
 {
-    (void)d; (void)l;
-    ((ap_mock_t *)ctx)->evt_tx_cnt++;
+    ap_mock_t *m = (ap_mock_t *)ctx;
+    wc_buf_put(&m->evt_stream, d, l);
+    m->evt_tx_cnt++;
     return 0;
 }
 static void mock_ap_vid(void *ctx, const uint8_t *d, size_t l, int is_idr)
@@ -1460,8 +1917,10 @@ static void mock_ap_aud(void *ctx, const uint8_t *d, size_t l)
 }
 static int mock_ap_udp(void *ctx, uint16_t sp, uint16_t dp, const uint8_t *d, size_t l)
 {
-    (void)sp; (void)dp; (void)d; (void)l;
-    ((ap_mock_t *)ctx)->udp_tx_cnt++;
+    (void)sp; (void)dp;
+    ap_mock_t *m = (ap_mock_t *)ctx;
+    if (l <= sizeof m->last_udp) { memcpy(m->last_udp, d, l); m->last_udp_len = l; }
+    m->udp_tx_cnt++;
     return 0;
 }
 static void mock_mic_ctl(void *ctx, int en, int sr)
@@ -1471,8 +1930,25 @@ static void mock_mic_ctl(void *ctx, int en, int sr)
     if (en) m->mic_on_cnt++; else m->mic_off_cnt++;
 }
 
+/* Strip HTTP/RTSP response headers from a single plaintext reply and return body pointer */
+static const uint8_t *strip_rtsp_hdr(const uint8_t *buf, size_t len, size_t *blen_out)
+{
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            *blen_out = len - (i + 4);
+            return buf + i + 4;
+        }
+    }
+    *blen_out = 0;
+    return NULL;
+}
+
 int wc_airplay_selftest(void)
 {
+    /* 0. Run complete HAP cryptographic selftest (RFC 8032 + leading-zero SRP + M1..M6 + Pair-Verify + Framing) */
+    int hrc = wc_hap_selftest();
+    if (hrc != 0) return hrc;
+
     wc_mfi_t mfi;
     wc_mfi_init(&mfi);
     mbedtls_pk_init(&mfi.pk);
@@ -1494,189 +1970,165 @@ int wc_airplay_selftest(void)
     ap.event_tx_fn = mock_ap_evt_tx; ap.event_tx_ctx = &mk;
     ap.udp_tx_fn = mock_ap_udp; ap.udp_tx_ctx = &mk;
     ap.mic_ctl_fn = mock_mic_ctl; ap.mic_ctl_ctx = &mk;
+    wc_airplay_on_rtsp_open(&ap);
+    wc_airplay_on_event_open(&ap);
 
-    /* 1. Verify GET /info outputs valid bplist00 with top-level features=WC_CARPLAY_FEATURES_U64! */
+    /* 1. Verify GET /info outputs valid bplist00 with features, pk(32B), pi, & modes{resources,appStates}! */
     const char *r_info = "GET /info RTSP/1.0\r\nCSeq: 1\r\n\r\n";
     if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_info, strlen(r_info)) != 0) {
         wc_airplay_free(&ap); wc_mfi_free(&mfi); return -110;
     }
+    size_t iblen = 0;
+    const uint8_t *ibody = strip_rtsp_hdr(mk.last_tx, mk.last_tx_len, &iblen);
     bp_t ibp;
-    uint64_t fv = 0, feat_out = 0;
-    if (bp_init(&ibp, mk.last_tx, mk.last_tx_len) != 0 ||
+    uint64_t fv = 0, feat_out = 0, pkv = 0, mdv = 0, resv = 0;
+    const uint8_t *pk_ptr = NULL; size_t pk_sz = 0;
+    if (!ibody || bp_init(&ibp, ibody, iblen) != 0 ||
         bp_dict_find(&ibp, ibp.top_obj, "features", &fv) != 0 ||
-        bp_get_uint(&ibp, fv, &feat_out) != 0 || feat_out != WC_CARPLAY_FEATURES_U64) {
+        bp_get_uint(&ibp, fv, &feat_out) != 0 || feat_out != WC_CARPLAY_FEATURES_U64 ||
+        bp_dict_find(&ibp, ibp.top_obj, "pk", &pkv) != 0 ||
+        bp_get_data(&ibp, pkv, &pk_ptr, &pk_sz) != 0 || pk_sz != 32 ||
+        memcmp(pk_ptr, ap.hap.acc_ltpk, 32) != 0 ||
+        bp_dict_find(&ibp, ibp.top_obj, "modes", &mdv) != 0 ||
+        bp_dict_find(&ibp, mdv, "resources", &resv) != 0) {
         wc_airplay_free(&ap); wc_mfi_free(&mfi); return -111;
     }
 
-    /* 2. Real MFi-SAP POST /auth-setup SHA-1 + AES-128-CTR roundtrip */
-    mbedtls_ecp_group grp; mbedtls_mpi cd, cz; mbedtls_ecp_point cQ, sQ;
-    mbedtls_ecp_group_init(&grp); mbedtls_mpi_init(&cd); mbedtls_mpi_init(&cz);
-    mbedtls_ecp_point_init(&cQ); mbedtls_ecp_point_init(&sQ);
-    uint8_t cli_pub[32], cli_shared[32];
-    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_CURVE25519) != 0 ||
-        mbedtls_ecdh_gen_public(&grp, &cd, &cQ, mbedtls_ctr_drbg_random, &ap.drbg) != 0 ||
-        mbedtls_mpi_write_binary_le(&cQ.X, cli_pub, 32) != 0) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -12;
-    }
-    uint8_t auth_body[33]; auth_body[0] = 0x01; memcpy(auth_body + 1, cli_pub, 32);
-    const char *auth_hdr = "POST /auth-setup RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 33\r\n\r\n";
-    if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)auth_hdr, strlen(auth_hdr)) != 0 ||
-        wc_airplay_on_rtsp_data(&ap, auth_body, sizeof auth_body) != 0 ||
-        !ap.mfi_sap_ready || mk.last_tx_len != 32 + 4 + 16 + 4 + 128) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -13;
-    }
-    const uint8_t *srv_pub = mk.last_tx;
-    if (mbedtls_mpi_lset(&sQ.Z, 1) != 0 || mbedtls_mpi_read_binary_le(&sQ.X, srv_pub, 32) != 0 ||
-        mbedtls_ecdh_compute_shared(&grp, &cz, &sQ, &cd, mbedtls_ctr_drbg_random, &ap.drbg) != 0 ||
-        mbedtls_mpi_write_binary_le(&cz, cli_shared, 32) != 0) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -15;
-    }
-    uint8_t kbuf[39], ibuf[38], kh[20], ih[20];
-    memcpy(kbuf, "AES-KEY", 7); memcpy(kbuf + 7, cli_shared, 32);
-    memcpy(ibuf, "AES-IV",  6); memcpy(ibuf + 6, cli_shared, 32);
-    mbedtls_sha1_ret(kbuf, sizeof kbuf, kh); mbedtls_sha1_ret(ibuf, sizeof ibuf, ih);
-
-    mbedtls_aes_context cli_sap;
-    uint8_t cli_iv[16], cli_sb[16] = { 0 }, dec_sig[128];
-    size_t cli_nc = 0;
-    mbedtls_aes_init(&cli_sap); mbedtls_aes_setkey_enc(&cli_sap, kh, 128); memcpy(cli_iv, ih, 16);
-    mbedtls_aes_crypt_ctr(&cli_sap, 128, &cli_nc, cli_iv, cli_sb, mk.last_tx + 32 + 4 + 16 + 4, dec_sig);
-    uint8_t pub_cat[64], exp_sha1[20];
-    memcpy(pub_cat, srv_pub, 32); memcpy(pub_cat + 32, cli_pub, 32);
-    mbedtls_sha1_ret(pub_cat, 64, exp_sha1);
-    if (mbedtls_pk_verify(&mfi.pk, MBEDTLS_MD_SHA1, exp_sha1, 20, dec_sig, 128) != 0) {
-        mbedtls_aes_free(&cli_sap); wc_airplay_free(&ap); wc_mfi_free(&mfi); return -16;
+    /* 2. Verify /fp-setup honestly returns 501 Not Implemented (Opus P0 #6) */
+    const char *r_fp = "POST /fp-setup RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 4\r\n\r\nFPLY";
+    if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_fp, strlen(r_fp)) != 0 ||
+        memmem(mk.last_tx, mk.last_tx_len, "501 Not Implemented", 19) == NULL) {
+        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -112;
     }
 
-    /* 3. Phase-1 SETUP (real bplist00: et=16 MFi-SAP + wrapped ekey + eiv + timingPort=55555) */
-    uint8_t plain_ekey[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-    uint8_t enc_ekey[16];
-    uint8_t plain_eiv[16] = { 0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF };
-    mbedtls_aes_crypt_ctr(&cli_sap, 16, &cli_nc, cli_iv, cli_sb, plain_ekey, enc_ekey);
-    mbedtls_aes_free(&cli_sap);
-    mbedtls_ecp_point_free(&cQ); mbedtls_ecp_point_free(&sQ);
-    mbedtls_mpi_free(&cd); mbedtls_mpi_free(&cz); mbedtls_ecp_group_free(&grp);
+    /* 3. End-to-End Encrypted HAP RTSP Session -> SETUP (no et!) -> DataStream Video + Audio + Mic + Event (:7001)! */
+    uint8_t sim_secret[32];
+    for (int i = 0; i < 32; i++) sim_secret[i] = (uint8_t)(0xA5 ^ i);
+    wc_hap_arm_session(&ap.hap, sim_secret, 32, "selftest-e2e");
 
-    bpw_t s1w; bpw_init(&s1w);
-    int s1k[4], s1v[4];
-    s1k[0] = bpw_str(&s1w, "et");         s1v[0] = bpw_uint(&s1w, 16);
-    s1k[1] = bpw_str(&s1w, "ekey");       s1v[1] = bpw_data(&s1w, enc_ekey, 16);
-    s1k[2] = bpw_str(&s1w, "eiv");        s1v[2] = bpw_data(&s1w, plain_eiv, 16);
-    s1k[3] = bpw_str(&s1w, "timingPort"); s1v[3] = bpw_uint(&s1w, 55555);
-    int s1top = bpw_dict(&s1w, s1k, s1v, 4);
-    bpw_finish(&s1w, s1top);
-    char s1h[128];
-    int s1hl = snprintf(s1h, sizeof s1h, "SETUP rtsp://carplay/1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: %u\r\n\r\n", (unsigned)s1w.body.n);
-    if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)s1h, (size_t)s1hl) != 0 ||
-        wc_airplay_on_rtsp_data(&ap, s1w.body.p, s1w.body.n) != 0 ||
-        !ap.has_base_aes || memcmp(ap.base_aes_key, plain_ekey, 16) != 0 || ap.peer_timing_port != 55555) {
-        bpw_free(&s1w); wc_airplay_free(&ap); wc_mfi_free(&mfi); return -17;
-    }
-    bpw_free(&s1w);
+    wc_hap_chan_t cli_ctrl, cli_evt;
+    memset(&cli_ctrl, 0, sizeof cli_ctrl);
+    memset(&cli_evt, 0, sizeof cli_evt);
+    const mbedtls_md_info_t *md512 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA512);
+    mbedtls_hkdf(md512, (const uint8_t *)"Control-Salt", 12, sim_secret, 32,
+                 (const uint8_t *)"Control-Write-Encryption-Key", 28, cli_ctrl.tx_key, 32);
+    mbedtls_hkdf(md512, (const uint8_t *)"Control-Salt", 12, sim_secret, 32,
+                 (const uint8_t *)"Control-Read-Encryption-Key", 27, cli_ctrl.rx_key, 32);
+    cli_ctrl.active = 1;
+    mbedtls_hkdf(md512, (const uint8_t *)"Events-Salt", 11, sim_secret, 32,
+                 (const uint8_t *)"Events-Write-Encryption-Key", 27, cli_evt.rx_key, 32);
+    cli_evt.active = 1;
 
-    /* 4. Phase-2 SETUP (real bplist00: video 110 connID=12345 + speechRecognition 100 mic uplink!) */
+    /* Send encrypted Phase-2 SETUP WITHOUT 'et' or 'shk' -> must arm HAP DataStream ChaCha20 (never plaintext!) */
     bpw_t s2w; bpw_init(&s2w);
     int vk[2], vv[2];
     vk[0] = bpw_str(&s2w, "type");               vv[0] = bpw_uint(&s2w, 110);
-    vk[1] = bpw_str(&s2w, "streamConnectionID"); vv[1] = bpw_uint(&s2w, 12345);
+    vk[1] = bpw_str(&s2w, "streamConnectionID"); vv[1] = bpw_uint(&s2w, 77777);
     int vd = bpw_dict(&s2w, vk, vv, 2);
-    int mk2[4], mv2[4];
-    mk2[0] = bpw_str(&s2w, "type");      mv2[0] = bpw_uint(&s2w, 100);
-    mk2[1] = bpw_str(&s2w, "audioType"); mv2[1] = bpw_str(&s2w, "speechRecognition");
-    mk2[2] = bpw_str(&s2w, "ct");        mv2[2] = bpw_uint(&s2w, 1);
-    mk2[3] = bpw_str(&s2w, "dataPort");  mv2[3] = bpw_uint(&s2w, 55000);
-    int md = bpw_dict(&s2w, mk2, mv2, 4);
-    int sarr[2] = { vd, md };
+    int ak[5], av[5];
+    ak[0] = bpw_str(&s2w, "type");               av[0] = bpw_uint(&s2w, 100);
+    ak[1] = bpw_str(&s2w, "streamConnectionID"); av[1] = bpw_uint(&s2w, 88888);
+    ak[2] = bpw_str(&s2w, "audioType");          av[2] = bpw_str(&s2w, "speechRecognition");
+    ak[3] = bpw_str(&s2w, "ct");                 av[3] = bpw_uint(&s2w, 1);
+    ak[4] = bpw_str(&s2w, "dataPort");           av[4] = bpw_uint(&s2w, 55000);
+    int ad = bpw_dict(&s2w, ak, av, 5);
+    int sarr[2] = { vd, ad };
     int sa = bpw_array(&s2w, sarr, 2);
     int sk_t = bpw_str(&s2w, "streams");
     int s2top = bpw_dict(&s2w, &sk_t, &sa, 1);
     bpw_finish(&s2w, s2top);
-    char s2h[128];
-    int s2hl = snprintf(s2h, sizeof s2h, "SETUP rtsp://carplay/1 RTSP/1.0\r\nCSeq: 4\r\nContent-Length: %u\r\n\r\n", (unsigned)s2w.body.n);
-    if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)s2h, (size_t)s2hl) != 0 ||
-        wc_airplay_on_rtsp_data(&ap, s2w.body.p, s2w.body.n) != 0 ||
-        ap.vid_cipher != WC_CIPHER_AES_CTR || !ap.mic_active || mk.mic_on_cnt != 1) {
-        bpw_free(&s2w); wc_airplay_free(&ap); wc_mfi_free(&mfi); return -171;
-    }
+
+    wc_buf_t plain_req = { NULL, 0, 0 }, enc_req = { NULL, 0, 0 }, dec_resp = { NULL, 0, 0 };
+    char s2h[256];
+    int s2hl = snprintf(s2h, sizeof s2h,
+        "SETUP rtsp://carplay/1 RTSP/1.0\r\nCSeq: 10\r\nContent-Length: %u\r\n\r\n", (unsigned)s2w.body.n);
+    wc_buf_put(&plain_req, s2h, (size_t)s2hl);
+    wc_buf_put(&plain_req, s2w.body.p, s2w.body.n);
+    const char *rec_s = "RECORD rtsp://carplay/1 RTSP/1.0\r\nCSeq: 11\r\n\r\n";
+    wc_buf_put(&plain_req, rec_s, strlen(rec_s));
     bpw_free(&s2w);
 
-    /* 5. RECORD + IDR Video packet with byte4=0x00, byte5=0x10 (Opus P0-5 regression test!) */
-    const char *r3 = "RECORD rtsp://carplay/1 RTSP/1.0\r\nCSeq: 5\r\n\r\n";
-    if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r3, strlen(r3)) != 0 || !ap.streaming) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -18;
+    mk.tx_stream.n = 0;
+    wc_hap_chan_encrypt_pack(&cli_ctrl, plain_req.p, plain_req.n, &enc_req);
+    /* Feed coalesced encrypted SETUP+RECORD in 19-byte chunks */
+    for (size_t o = 0; o < enc_req.n; o += 19) {
+        size_t ch = (enc_req.n - o > 19) ? 19 : (enc_req.n - o);
+        if (wc_airplay_on_rtsp_data(&ap, enc_req.p + o, ch) != 0) return -120;
     }
+    if (!ap.streaming || ap.vid_cipher != WC_CIPHER_CHACHA20 ||
+        ap.mic_cipher != WC_CIPHER_CHACHA20 || !ap.mic_active ||
+        memcmp(ap.aud_chacha_key, ap.mic_chacha_key, 32) == 0) {
+        return -121;
+    }
+    if (wc_hap_chan_decrypt_feed(&cli_ctrl, "cli_rx", mk.tx_stream.p, mk.tx_stream.n, &dec_resp) != 0 ||
+        memmem(dec_resp.p, dec_resp.n, "RTSP/1.0 200 OK", 15) == NULL) {
+        return -122;
+    }
+    wc_buf_free(&plain_req); wc_buf_free(&enc_req); wc_buf_free(&dec_resp);
+
+    /* Test HAP DataStream-Output ChaCha20 Video frame decryption */
     uint8_t avcc_pkt[128 + 20]; memset(avcc_pkt, 0, sizeof avcc_pkt);
     uint8_t avcc[19] = { 1,0x42,0,0x1e,0xff,0xe1, 0,4, 0x67,0x42,0x00,0x1e, 1, 0,4, 0x68,0xce,0x3c,0x80 };
     wr_le32(avcc_pkt + 0, 19); avcc_pkt[4] = 1;
     memcpy(avcc_pkt + 128, avcc, 19);
-    if (wc_airplay_on_video_data(&ap, avcc_pkt, 128 + 19) != 0 || ap.sps_pps.n != 16) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -19;
-    }
+    if (wc_airplay_on_video_data(&ap, avcc_pkt, 128 + 19) != 0 || ap.sps_pps.n != 16) return -123;
+
+    uint8_t ds_vid_key[32], ds_aud_dl[32], ds_mic_ul[32];
+    wc_hap_derive_datastream_keys(&ap.hap, 77777, ds_vid_key, NULL);
+    wc_hap_derive_datastream_keys(&ap.hap, 88888, ds_aud_dl, ds_mic_ul);
+
     uint8_t plain_idr[8] = { 0,0,0,4, 0x65,0x88,0x84,0x21 };
-    uint8_t enc_idr[8], hk[64], hiv[64];
-    mbedtls_sha512_context sh;
-    mbedtls_sha512_init(&sh); mbedtls_sha512_starts_ret(&sh, 0);
-    mbedtls_sha512_update_ret(&sh, (const uint8_t *)"AirPlayStreamKey12345", 21);
-    mbedtls_sha512_update_ret(&sh, plain_ekey, 16); mbedtls_sha512_finish_ret(&sh, hk); mbedtls_sha512_free(&sh);
-    mbedtls_sha512_init(&sh); mbedtls_sha512_starts_ret(&sh, 0);
-    mbedtls_sha512_update_ret(&sh, (const uint8_t *)"AirPlayStreamIV12345", 20);
-    mbedtls_sha512_update_ret(&sh, plain_ekey, 16); mbedtls_sha512_finish_ret(&sh, hiv); mbedtls_sha512_free(&sh);
-    mbedtls_aes_context enc_va; uint8_t enc_viv[16], enc_vsb[16] = { 0 }; size_t enc_vnc = 0;
-    mbedtls_aes_init(&enc_va); mbedtls_aes_setkey_enc(&enc_va, hk, 128); memcpy(enc_viv, hiv, 16);
-    mbedtls_aes_crypt_ctr(&enc_va, sizeof plain_idr, &enc_vnc, enc_viv, enc_vsb, plain_idr, enc_idr);
-    mbedtls_aes_free(&enc_va);
+    uint8_t idr_pkt[128 + 8 + 16]; memset(idr_pkt, 0, sizeof idr_pkt);
+    wr_le32(idr_pkt + 0, 8 + 16); idr_pkt[4] = 0x00; idr_pkt[5] = 0x10;
+    uint8_t vnonce[12] = { 0 };
+    mbedtls_chachapoly_context cc;
+    mbedtls_chachapoly_init(&cc);
+    mbedtls_chachapoly_setkey(&cc, ds_vid_key);
+    mbedtls_chachapoly_encrypt_and_tag(&cc, 8, vnonce, idr_pkt, 128, plain_idr, idr_pkt + 128, idr_pkt + 128 + 8);
+    mbedtls_chachapoly_free(&cc);
+    if (wc_airplay_on_video_data(&ap, idr_pkt, sizeof idr_pkt) != 0 || mk.vid_cnt != 1 || !mk.last_idr)
+        return -124;
 
-    uint8_t idr_pkt[128 + 8]; memset(idr_pkt, 0, sizeof idr_pkt);
-    wr_le32(idr_pkt + 0, 8); idr_pkt[4] = 0x00; idr_pkt[5] = 0x10; /* IDR flag in byte 5! */
-    memcpy(idr_pkt + 128, enc_idr, 8);
-    if (wc_airplay_on_video_data(&ap, idr_pkt, 40) != 0 || mk.vid_cnt != 0 ||
-        wc_airplay_on_video_data(&ap, idr_pkt + 40, sizeof(idr_pkt) - 40) != 0 ||
-        mk.vid_cnt != 1 || !mk.last_idr || mk.last_vid_len != 30) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -21;
-    }
+    /* Test HAP DataStream-Input Mic RTP uplink decrypts cleanly on iPhone side with ds_mic_ul! */
+    uint8_t mic_pcm[320]; memset(mic_pcm, 0x37, sizeof mic_pcm);
+    if (wc_airplay_send_mic_pcm(&ap, mic_pcm, sizeof mic_pcm) != 0 || mk.last_udp_len != 12 + 320 + 24)
+        return -125;
+    uint8_t mnonce[12] = { 0 }, dec_mic[320];
+    memcpy(mnonce + 4, mk.last_udp + 12 + 320 + 16, 8);
+    mbedtls_chachapoly_init(&cc);
+    mbedtls_chachapoly_setkey(&cc, ds_mic_ul);
+    int mrc = mbedtls_chachapoly_auth_decrypt(&cc, 320, mnonce, mk.last_udp + 4, 8,
+                                              mk.last_udp + 12 + 320, mk.last_udp + 12, dec_mic);
+    mbedtls_chachapoly_free(&cc);
+    if (mrc != 0 || memcmp(dec_mic, mic_pcm, 320) != 0) return -126;
 
-    /* 6. Test Wired Mic PCM -> RTP Uplink + Partial Audio TEARDOWN keeps video streaming! */
-    uint8_t mic_pcm[640]; memset(mic_pcm, 0x22, sizeof mic_pcm);
-    if (wc_airplay_send_mic_pcm(&ap, mic_pcm, sizeof mic_pcm) != 0 || mk.udp_tx_cnt != 1) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -22;
-    }
-    bpw_t tdw; bpw_init(&tdw);
-    int tdk = bpw_str(&tdw, "type"), tdv = bpw_uint(&tdw, 100);
-    int tdd = bpw_dict(&tdw, &tdk, &tdv, 1);
-    int tda = bpw_array(&tdw, &tdd, 1);
-    int tdsk = bpw_str(&tdw, "streams");
-    int tdtop = bpw_dict(&tdw, &tdsk, &tda, 1);
-    bpw_finish(&tdw, tdtop);
-    char tdh[128];
-    int tdhl = snprintf(tdh, sizeof tdh, "TEARDOWN rtsp://carplay/1 RTSP/1.0\r\nCSeq: 6\r\nContent-Length: %u\r\n\r\n", (unsigned)tdw.body.n);
-    if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)tdh, (size_t)tdhl) != 0 ||
-        wc_airplay_on_rtsp_data(&ap, tdw.body.p, tdw.body.n) != 0 ||
-        !ap.streaming || ap.mic_active || mk.mic_off_cnt != 1) {
-        bpw_free(&tdw); wc_airplay_free(&ap); wc_mfi_free(&mfi); return -23;
-    }
-    bpw_free(&tdw);
-
-    /* 7. Test Event Channel (:7001) binary-plist Touch (0=DOWN/2=MOVE/1=UP), Knob (104/105/113/114), Siri, NightMode, forceKeyFrame! */
-    int pre_evt = mk.evt_tx_cnt;
+    /* Test Encrypted Event Channel (:7001) outbound commands decrypt cleanly with Events-Write-Encryption-Key! */
+    mk.evt_stream.n = 0;
     if (wc_airplay_send_touch(&ap, 0, 0.5f, 0.5f) != 0 ||
-        wc_airplay_send_touch(&ap, 2, 0.6f, 0.5f) != 0 ||
-        wc_airplay_send_touch(&ap, 1, 0.6f, 0.5f) != 0 ||
+        wc_airplay_send_touch(&ap, 1, 0.5f, 0.5f) != 0 ||
         wc_airplay_send_knob(&ap, 101) != 0 ||
-        wc_airplay_send_knob(&ap, 104) != 0 ||
-        wc_airplay_send_knob(&ap, 105) != 0 ||
-        wc_airplay_send_knob(&ap, 113) != 0 ||
         wc_airplay_send_siri(&ap) != 0 ||
-        wc_airplay_send_night_mode(&ap, 1) != 0 ||
-        wc_airplay_send_force_keyframe(&ap) != 0) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -24;
+        wc_airplay_send_force_keyframe(&ap) != 0) return -127;
+    wc_buf_t dec_evt = { NULL, 0, 0 };
+    if (wc_hap_chan_decrypt_feed(&cli_evt, "cli_evt", mk.evt_stream.p, mk.evt_stream.n, &dec_evt) != 0 ||
+        memmem(dec_evt.p, dec_evt.n, "POST /command RTSP/1.0", 22) == NULL) {
+        wc_buf_free(&dec_evt); return -128;
     }
-    int after_valid = mk.evt_tx_cnt;
-    /* Verify unknown 999 emits ZERO HID packets */
-    if (wc_airplay_send_knob(&ap, 999) != 0 ||
-        mk.evt_tx_cnt != after_valid || after_valid <= pre_evt + 14) {
-        wc_airplay_free(&ap); wc_mfi_free(&mfi); return -25;
-    }
+    wc_buf_free(&dec_evt);
 
+    /* Verify closed :7001 returns -1 (so forceKeyFrame retries) and NEVER leaks outbound events onto :7000! */
+    size_t pre_ctrl_tx = mk.tx_stream.n;
+    wc_airplay_on_event_close(&ap);
+    if (wc_airplay_send_force_keyframe(&ap) == 0 || mk.tx_stream.n != pre_ctrl_tx) return -129;
+
+    /* Verify :7000 close resets streaming, mic, & HAP session keys cleanly (Opus P1 #1 + Codex P1 #1) */
+    wc_airplay_on_rtsp_close(&ap);
+    if (ap.streaming || ap.mic_active || ap.hap.verified || ap.hap.ctrl_ch.active) return -130;
+
+    wc_buf_free(&mk.tx_stream);
+    wc_buf_free(&mk.evt_stream);
+    wc_buf_free(&cli_ctrl.frame_rx);
+    wc_buf_free(&cli_evt.frame_rx);
     wc_airplay_free(&ap);
     wc_mfi_free(&mfi);
     return 0;

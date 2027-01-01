@@ -979,7 +979,7 @@ def main():
     # Wait for stock UI (AppHomeMenu + UIStateManagerDaemon) on real car boot before granting first session
     if (not ROOT_DIR) and (not os.environ.get('DH_ARBITER_SELF_UPDATED')):
         log('waiting for stock UI (AppHomeMenu + UIStateManagerDaemon)')
-        for _ in range(120):
+        for _ in range(480):
             if not running[0]:
                 break
             has_hm = False
@@ -998,9 +998,9 @@ def main():
                     pass
             if has_hm and has_uism:
                 break
-            time.sleep(2.0)
+            time.sleep(0.5)
         if running[0]:
-            time.sleep(10.0)
+            time.sleep(3.0)
 
     # Sweep any stale DH_SESSION= processes left over from a prior crashed arbiter
     st = 'IDLE'

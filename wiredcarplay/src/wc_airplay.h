@@ -5,20 +5,35 @@
 #include <stdint.h>
 #include "wc_common.h"
 #include "wc_mfi.h"
+#include "wc_hap.h"
 #include "mbedtls/aes.h"
 #include "mbedtls/chachapoly.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
 
-/* Consistent CarPlay MFi-SAP 64-bit features mask (bit7 Screen + bit9 Audio + bit14 Meta +
- * bit26 MFi + bit30 Unified + bit32 IsCarPlay + bit33 SupportsCarPlay + bit37 CarPlayControl) */
-#define WC_CARPLAY_FEATURES_U64 0x0000002344004280ULL
+/* CarPlay HAP/CoreUtils 64-bit features mask:
+ * bit7 Screen + bit9 Audio + bit26 MFi + bit30 UnifiedMediaControl +
+ * bit32 IsCarPlay + bit33 VideoPlayQueue/CarPlay + bit37 CarPlayControl +
+ * bit38 SupportsCoreUtilsPairingAndEncryption (bit14 FairPlay intentionally OFF!) */
+#define WC_CARPLAY_FEATURES_U64 0x0000006344000280ULL
 
 typedef enum {
     WC_CIPHER_NONE = 0,
     WC_CIPHER_AES_CTR = 1,
     WC_CIPHER_CHACHA20 = 2
 } wc_cipher_t;
+
+typedef struct {
+    int active;
+    uint64_t type;
+    uint64_t conn_id;
+    int ct;
+    int sr;
+    wc_cipher_t cipher;
+    uint8_t dl_key[32];
+    uint8_t alt_dl_key[32];
+    int has_alt_dl;
+} wc_aud_slot_t;
 
 typedef int  (*wc_ap_tx_fn)(void *ctx, const uint8_t *data, size_t len);
 typedef void (*wc_ap_video_fn)(void *ctx, const uint8_t *annexb, size_t len, int is_idr);
@@ -31,22 +46,22 @@ typedef struct {
     int night_mode;
     int bt_audio_only;  /* 1 = omit CarPlay mainAudio so iPhone keeps Bluetooth A2DP/HFP */
     int encrypted;
+    int event_open;     /* 1 = dedicated :7001 TCP socket is connected (NEVER fallback to :7000!) */
 
-    /* Curve25519 + MFi-SAP shared secret & session keys */
-    uint8_t shared_secret[32];
-    uint8_t tx_key[32], rx_key[32];
-    uint64_t tx_nonce, rx_nonce;
+    /* HAP / CoreUtils Pairing + ChaCha20-Poly1305 Control (:7000) & Event (:7001) state */
+    wc_hap_t hap;
 
-    /* MFi-SAP (/auth-setup) continuing AES-128-CTR state */
+    /* Legacy Curve25519 + MFi-SAP (/auth-setup) shared secret (kept isolated from HAP!) */
+    uint8_t sap_shared_secret[32];
     int mfi_sap_ready;
     mbedtls_aes_context sap_aes;
     uint8_t sap_iv[16];
     uint8_t sap_stream_blk[16];
     size_t  sap_nc_off;
 
-    /* Session base AES key/IV + persistent negotiated et from Phase-1 SETUP */
+    /* Session base AES key/IV + persistent negotiated et from Phase-1 SETUP (0 = unset, never default plaintext!) */
     int has_base_aes;
-    uint64_t session_et; /* R22: 1=unencrypted, 16=MFi-SAP AES-128, 4/32=ChaCha20 */
+    uint64_t session_et;
     uint8_t base_aes_key[16];
     uint8_t base_aes_iv[16];
 
@@ -57,19 +72,26 @@ typedef struct {
     uint8_t vid_stream_blk[16];
     size_t  vid_nc_off;
     uint8_t vid_chacha_key[32];
+    uint8_t vid_alt_chacha_key[32];
+    int has_vid_alt_key;
+    int vid_key_locked;
     uint64_t vid_chacha_cnt;
     uint32_t vid_bad_nal_logs;
     uint32_t vid_frame_cnt;
 
-    /* Active Audio (:7012) downlink + Mic uplink state */
+    /* Active Audio (:7012) downlink slots (type=100 main/speech + type=101 alt/navi) */
+    wc_aud_slot_t aud_slots[4];
     wc_cipher_t aud_cipher;
     int aud_ct;       /* 1 = LPCM */
     int aud_sr;
     uint8_t aud_chacha_key[32];
     uint32_t aud_pkt_cnt;
+    uint64_t alt_audio_until_ms; /* Priority window while type=101 nav/alert audio is active */
 
-    /* Wired Mic Uplink (cp-mic.sh -> RTP UDP -> phone) */
+    /* Wired Mic Uplink (cp-mic.sh -> RTP UDP -> phone, dedicated DataStream-Input-Encryption-Key!) */
     int mic_active;
+    wc_cipher_t mic_cipher;
+    uint8_t mic_chacha_key[32];
     uint16_t mic_peer_port;
     uint16_t mic_rtp_seq;
     uint32_t mic_rtp_ts;
@@ -98,9 +120,9 @@ typedef struct {
     mbedtls_ctr_drbg_context drbg;
     int rng_inited;
 
-    wc_ap_tx_fn tx_fn;        /* RTSP control (:7000) TX */
+    wc_ap_tx_fn tx_fn;        /* RTSP control (:7000) raw TCP TX */
     void *tx_ctx;
-    wc_ap_tx_fn event_tx_fn;  /* Event channel (:7001) TX for accessory->phone /command! */
+    wc_ap_tx_fn event_tx_fn;  /* Event channel (:7001) raw TCP TX */
     void *event_tx_ctx;
     wc_ap_video_fn video_fn;
     void *video_ctx;
@@ -116,9 +138,16 @@ void wc_airplay_init(wc_airplay_t *ap, int w, int h, int fps, int dpi, wc_mfi_t 
                      wc_ap_tx_fn tx_fn, void *tx_ctx,
                      wc_ap_video_fn video_fn, void *video_ctx,
                      wc_ap_audio_fn audio_fn, void *audio_ctx);
+void wc_airplay_set_store_dir(wc_airplay_t *ap, const char *store_dir);
 void wc_airplay_free(wc_airplay_t *ap);
 
-/* Feed incoming RTSP/HTTP bytes from port 7000 (control) or 7001 (event). */
+/* Per-socket lifecycle callbacks (resets HAP AEAD counters & buffers cleanly on reconnect!). */
+void wc_airplay_on_rtsp_open(wc_airplay_t *ap);
+void wc_airplay_on_rtsp_close(wc_airplay_t *ap);
+void wc_airplay_on_event_open(wc_airplay_t *ap);
+void wc_airplay_on_event_close(wc_airplay_t *ap);
+
+/* Feed incoming TCP bytes from port 7000 (control) or 7001 (event); transparently handles HAP AEAD! */
 int wc_airplay_on_rtsp_data(wc_airplay_t *ap, const uint8_t *data, size_t len);
 int wc_airplay_on_event_data(wc_airplay_t *ap, const uint8_t *data, size_t len);
 
@@ -134,14 +163,14 @@ void wc_airplay_on_timing_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *d
 void wc_airplay_send_timing_req(wc_airplay_t *ap);
 int  wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len);
 
-/* Send real binary-plist CarPlay commands over event channel (:7001). */
+/* Send real binary-plist CarPlay commands over dedicated event channel (:7001). */
 int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn);
 int wc_airplay_send_knob(wc_airplay_t *ap, int cmd);
 int wc_airplay_send_siri(wc_airplay_t *ap);
 int wc_airplay_send_night_mode(wc_airplay_t *ap, int is_night);
 int wc_airplay_send_force_keyframe(wc_airplay_t *ap);
 
-/* Built-in offline MFi-SAP + bplist00 writer/parser + AES-CTR IDR(00 10) + HID + Mic RTP self-test. */
+/* Built-in offline HAP + MFi-SAP + bplist00 + DataStream ChaCha20 + AES-CTR + Mic RTP self-test. */
 int wc_airplay_selftest(void);
 
 #endif
