@@ -17,6 +17,12 @@ find_sdroot() {
       return 0
     fi
   done
+  for d in /navi /media/front_usb /media/rear_usb /media/usb /media/usb1 /mnt/sd /mnt/usb /media/*; do
+    if [ -d "$d" ] && [ -f "$d/AppUpgrade" ]; then
+      echo "$d"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -376,18 +382,20 @@ if [ "$INSTALLED" -eq 0 ]; then
 fi
 
 # Optional one-time helper, only on the owner's own card (never part of a release): copy stock sound programs to the SD
-if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_uism" ]; then
-  log "collecting stock microphone/UISM programs (up to about 1 minute)"
-  sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
-fi
+if [ "$SD_IO_ERR" = 0 ] && [ "$FAIL" = 0 ] && sd_is_rw; then
+  if [ -f "$SDROOT/collect-stock-mic.sh" ] && [ ! -f "$SDROOT/DH_STOCK/done_uism" ]; then
+    log "collecting stock microphone/UISM programs (up to about 1 minute)"
+    sh "$SDROOT/collect-stock-mic.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-mic failed (rc=$?)"
+  fi
 
-if [ -f "$SDROOT/collect-stock-ipod.sh" ]; then
-  if [ ! -f "$SDROOT/DH_STOCK/done_ipod" ]; then
-    log "collecting stock iPod MFi library & running pre-plug I2C probe (15s watchdog)"
-    sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-ipod failed (rc=$?)"
-  else
-    log "snapshotting AppMediaPlayer fd/maps (post-plug diagnostic)"
-    sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" --snap-amp >/dev/null 2>&1 || true
+  if [ -f "$SDROOT/collect-stock-ipod.sh" ]; then
+    if [ ! -f "$SDROOT/DH_STOCK/done_ipod" ]; then
+      log "collecting stock iPod MFi library & running pre-plug I2C probe (15s watchdog)"
+      sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" >/dev/null 2>&1 || log "collect-stock-ipod failed (rc=$?)"
+    else
+      log "snapshotting AppMediaPlayer fd/maps (post-plug diagnostic)"
+      sh "$SDROOT/collect-stock-ipod.sh" "$SDROOT" --snap-amp >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
