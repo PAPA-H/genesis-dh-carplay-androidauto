@@ -9,7 +9,7 @@ e9991e1dd2bce00d9c1619669045b7bb  cp-audio.sh
 12984fb26d19d0c9614ce5b1823d3656  cp-mic.sh
 ba7066e241ee7ce53b882c6a348f1bb5  aa-mix.py
 9f0c60c20e5ba18f5119b41d912b0a8f  aa-hud.py
-68101f55ede9bc16788ef20fb34f2db0  dh-ui.py
+b4b12e813992169b8bf62a349d68a530  dh-ui.py
 c15400cf09a12f13f97c15ae882ad042  uninstall.sh
 90678fed95c57e70ac97bfc37756bd91  dhcp.conf.example
-2716e6320cebd5d67bad1f22b79c5ba7  VERSION
+a2a1f9ee4b48500a5909a258f81f5870  VERSION

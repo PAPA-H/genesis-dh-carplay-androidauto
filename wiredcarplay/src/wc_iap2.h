@@ -36,6 +36,9 @@ typedef struct {
     char wired_ip6[64];
     uint16_t airplay_port;
     uint8_t usb_mux_if;
+    char acc_id[24];        /* 0x4301 pid 3: our MAC on the iPhone's NCM link (iMACAddress) */
+    char acc_pk_hex[65];    /* 0x4301 pid 4: HAP Ed25519 public key, lower-case hex */
+    char acc_srcvers[16];   /* 0x4301 pid 5: same as /info sourceVersion */
     int cp_start_avail;
     uint64_t cp_start_sent_ms;
     uint8_t cp_start_seq;
@@ -77,12 +80,17 @@ typedef struct {
 void wc_iap2_init(wc_iap2_t *st, wc_mfi_t *mfi, wc_iap2_tx_fn tx_fn, void *tx_ctx,
                   wc_hud_emit_fn hud_fn, void *hud_ctx);
 void wc_iap2_set_wired_endpoint(wc_iap2_t *st, const uint8_t local_ip6[16], uint16_t airplay_port, uint8_t mux_if);
+/* Accessory identity carried in 0x4301; call after every wc_iap2_init() (which clears it) */
+void wc_iap2_set_wired_identity(wc_iap2_t *st, const char *dev_id, const uint8_t pk[32], const char *srcvers);
+/* 1 = repeat 0x4301 now. At most once per offer: 2s of silence if the NCM link opened after 0x4301,
+ * 10s if it was open before (the iPhone's own ~7s of connection attempts must be over) */
+int wc_iap2_cp_resend_due(uint64_t now_ms, uint64_t sent_ms, uint64_t link_open_ms, int resent, int syn_seen);
 uint8_t wc_iap2_cksum(const uint8_t *buf, size_t len);
 
 /* Initiate iAP2 Link SYN (0xFF 0x5A) */
 int wc_iap2_send_syn(wc_iap2_t *st);
 
-/* Send CarPlayStartSession (0x4301) advertising local IPv6 + AirPlay port */
+/* Send CarPlayStartSession (0x4301) advertising local IPv6, AirPlay port and accessory identity */
 int wc_iap2_send_cp_start(wc_iap2_t *st);
 
 /* Feed one complete iAP2 Link packet (starting with 0xFF 0x5A). Drives auth -> ident -> 0x5200/0x5000/0x4C00 -> live HUD & Media! */

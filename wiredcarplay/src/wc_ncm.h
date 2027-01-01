@@ -99,6 +99,10 @@ void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
 void wc_ncm_set_tx_params(wc_ncm_t *n, uint32_t max_ntb_out, uint16_t div, uint16_t rem, uint16_t align);
 
 /* Attach real accessory Ed25519 LTPK + pi UUID for mDNS _airplay._tcp TXT records. */
+/* CDC Ethernet functional descriptor (24 0F) -> iMACAddress string index, 0 if absent */
+uint8_t wc_ncm_ether_mac_index(const uint8_t *extra, int len);
+/* 12 hex digits -> MAC; -1 if malformed, all-zero or multicast */
+int wc_ncm_parse_mac12(const char *s, uint8_t mac[6]);
 void wc_ncm_set_hap_identity(wc_ncm_t *n, const uint8_t pk[32], const char *pi);
 
 /* Pack one Ethernet frame into CDC-NCM NTB16 and transmit via usb_tx. */

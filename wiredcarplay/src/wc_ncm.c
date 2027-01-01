@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "wc_ncm.h"
 #include "wc_common.h"
+#include "wc_hap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +74,37 @@ void wc_ncm_set_tx_params(wc_ncm_t *n, uint32_t max_ntb_out, uint16_t div, uint1
     n->ndp_out_div   = (div >= 1 && div <= 64) ? div : 4;
     n->ndp_out_rem   = (rem < n->ndp_out_div) ? rem : 0;
     n->ndp_out_align = (align >= 4 && align <= 64) ? align : 4;
+}
+
+uint8_t wc_ncm_ether_mac_index(const uint8_t *extra, int len)
+{
+    int o = 0;
+    while (extra && o + 2 <= len) {
+        int dl = extra[o];
+        if (dl < 2 || o + dl > len) return 0;
+        if (extra[o + 1] == 0x24 && dl >= 4 && extra[o + 2] == 0x0F) return extra[o + 3];
+        o += dl;
+    }
+    return 0;
+}
+
+int wc_ncm_parse_mac12(const char *s, uint8_t mac[6])
+{
+    uint8_t m[6] = { 0 };
+    int n = 0;
+    for (; s && *s; s++, n++) {
+        int v;
+        if (*s >= '0' && *s <= '9') v = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') v = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') v = *s - 'A' + 10;
+        else return -1;
+        if (n >= 12) return -1;
+        m[n / 2] = (uint8_t)((m[n / 2] << 4) | v);
+    }
+    static const uint8_t zero[6] = { 0 };
+    if (n != 12 || (m[0] & 1) || memcmp(m, zero, 6) == 0) return -1;
+    memcpy(mac, m, 6);
+    return 0;
 }
 
 void wc_ncm_set_hap_identity(wc_ncm_t *n, const uint8_t pk[32], const char *pi)
@@ -410,15 +442,15 @@ static int send_mdns_svc(wc_ncm_t *n, const char *svc_type, const char *inst_nam
     o += dns_put_name(dns + o, sizeof(udp) - 8 - o, inst_name);
     wr_be16(dns + o, 16); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
     char devid[32], pk_txt[80], pi_txt[64];
-    snprintf(devid, sizeof devid, "deviceid=%02X:%02X:%02X:%02X:%02X:%02X",
-             n->local_mac[0], n->local_mac[1], n->local_mac[2], n->local_mac[3], n->local_mac[4], n->local_mac[5]);
+    /* Same accessory id as /info deviceID; the link MAC itself is assigned by the iPhone */
+    snprintf(devid, sizeof devid, "deviceid=%s", WC_HAP_ACC_ID);
     const char *txts[8];
     int ntxt = 0;
     txts[ntxt++] = devid;
     txts[ntxt++] = "features=0x44000280,0x63";
     txts[ntxt++] = "flags=0x4";
     txts[ntxt++] = "model=DH92,1";
-    txts[ntxt++] = "srcvers=366.0";
+    txts[ntxt++] = "srcvers=" WC_AIRPLAY_SRCVERS;
     txts[ntxt++] = "vv=2";
     if (n->has_hap_pk) {
         int po = snprintf(pk_txt, sizeof pk_txt, "pk=");
@@ -981,6 +1013,18 @@ static void mock_tcp_rx(void *ctx, int cid, uint16_t dport, const uint8_t *data,
 
 int wc_ncm_selftest(void)
 {
+    {
+        /* Header + Union + Ethernet(iMACAddress=#18) + NCM functional descriptors */
+        static const uint8_t fd[] = { 5,0x24,0,0x10,1, 5,0x24,6,2,3, 13,0x24,0x0F,18,0,0,0,0,0x8E,0x3E,0,0,0, 6,0x24,0x1A,0,1,0x3B };
+        static const uint8_t want[6] = { 0x82, 0x9B, 0xDE, 0x3A, 0x04, 0xEB };
+        uint8_t m[6] = { 0 };
+        if (wc_ncm_ether_mac_index(fd, sizeof fd) != 18 || wc_ncm_ether_mac_index(fd, 12) != 0 ||
+            wc_ncm_ether_mac_index(NULL, 0) != 0) return -40;
+        if (wc_ncm_parse_mac12("829bDE3A04eb", m) != 0 || memcmp(m, want, 6) != 0) return -41;
+        if (wc_ncm_parse_mac12("829bde3a04e", m) == 0 || wc_ncm_parse_mac12("829bde3a04ebf", m) == 0 ||
+            wc_ncm_parse_mac12("839bde3a04eb", m) == 0 || wc_ncm_parse_mac12("000000000000", m) == 0 ||
+            wc_ncm_parse_mac12("829bde3a04zz", m) == 0 || wc_ncm_parse_mac12("", m) == 0) return -42;
+    }
     static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x00, 0x01, 0x02 };
     static const uint8_t ph_mac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
     uint8_t ph_ip6[16];

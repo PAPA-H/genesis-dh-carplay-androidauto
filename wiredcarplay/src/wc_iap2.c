@@ -114,6 +114,21 @@ void wc_iap2_set_wired_endpoint(wc_iap2_t *st, const uint8_t local_ip6[16], uint
     st->usb_mux_if = mux_if;
 }
 
+void wc_iap2_set_wired_identity(wc_iap2_t *st, const char *dev_id, const uint8_t pk[32], const char *srcvers)
+{
+    if (!st || !dev_id || !pk || !srcvers) return;
+    snprintf(st->acc_id, sizeof st->acc_id, "%s", dev_id);
+    for (int i = 0; i < 32; i++) snprintf(st->acc_pk_hex + 2 * i, 3, "%02x", pk[i]);
+    snprintf(st->acc_srcvers, sizeof st->acc_srcvers, "%s", srcvers);
+}
+
+int wc_iap2_cp_resend_due(uint64_t now_ms, uint64_t sent_ms, uint64_t link_open_ms, int resent, int syn_seen)
+{
+    if (resent || syn_seen || sent_ms == 0 || link_open_ms == 0) return 0;
+    if (link_open_ms > sent_ms) return now_ms >= link_open_ms + 2000ULL;
+    return now_ms >= sent_ms + 10000ULL;
+}
+
 static size_t put_tlv(uint8_t *dst, size_t cap, uint16_t pid, const void *val, size_t vlen)
 {
     if (4 + vlen > cap) return 0;
@@ -496,17 +511,26 @@ int wc_iap2_send_cp_start(wc_iap2_t *st)
     /* Serialize CarPlayStartSession (0x4301):
      *   Group 0x0000 (WiredIPAddresses): child 0x0000 = NUL-terminated local IPv6 link-local (no %scope)
      *   Param 0x0002 (AirPlayPort):      big-endian uint32 (e.g. 7000)
+     *   Param 0x0003/4/5 (device identifier, HAP public key hex, source version): NUL-terminated strings,
+     *   so an iPhone that already paired can match this accessory to its stored pairing
      */
     uint8_t addr_grp[96];
     size_t ago = put_tlv(addr_grp, sizeof addr_grp, 0x0000, st->wired_ip6, strlen(st->wired_ip6) + 1);
-    uint8_t tlvs[160];
+    uint8_t tlvs[320];
     size_t to = 0;
     to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0000, addr_grp, ago);
     uint8_t port4[4];
     wr_be32(port4, (uint32_t)st->airplay_port);
     to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0002, port4, 4);
-    wc_log("iAP2 -> sending CarPlayStartSession (0x4301, ip=%s port=%u tlvs=%uB)",
-           st->wired_ip6, (unsigned)st->airplay_port, (unsigned)to);
+    if (st->acc_id[0])
+        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0003, st->acc_id, strlen(st->acc_id) + 1);
+    if (st->acc_pk_hex[0])
+        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0004, st->acc_pk_hex, strlen(st->acc_pk_hex) + 1);
+    if (st->acc_srcvers[0])
+        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0005, st->acc_srcvers, strlen(st->acc_srcvers) + 1);
+    wc_log("iAP2 -> sending CarPlayStartSession (0x4301, ip=%s port=%u dev=%s pk=%.8s.. srcvers=%s tlvs=%uB)",
+           st->wired_ip6, (unsigned)st->airplay_port, st->acc_id[0] ? st->acc_id : "-",
+           st->acc_pk_hex[0] ? st->acc_pk_hex : "-", st->acc_srcvers[0] ? st->acc_srcvers : "-", (unsigned)to);
     int rc = send_ctrl_msg(st, 0x4301, tlvs, to);
     if (rc == 0) {
         st->cp_start_sent_ms = wc_mono_ms();
@@ -906,7 +930,7 @@ int wc_iap2_selftest_hud(wc_hud_emit_fn emit, void *ctx)
 
 typedef struct {
     int syn_seen, cert_seen, sig_seen, ident_seen, rgi_seen, np_seen, ml_seen, ml_sub_seen, cp_start_seen;
-    uint8_t cp_start_msg[256];
+    uint8_t cp_start_msg[512];
     size_t cp_start_len;
 } mock_tx_t;
 
@@ -957,6 +981,9 @@ int wc_iap2_selftest_full_session(void)
     wc_iap2_init(&st, &m, mock_iap2_tx, &mt, NULL, NULL);
     static const uint8_t hu_ip6[16] = { 0xFE, 0x80, 0,0,0,0,0,0, 0x00, 0x44, 0x48, 0xFF, 0xFE, 0x20, 0x15, 0x01 };
     wc_iap2_set_wired_endpoint(&st, hu_ip6, 7000, 1);
+    uint8_t id_pk[32];
+    for (int i = 0; i < 32; i++) id_pk[i] = (uint8_t)(0xE0 + i);
+    wc_iap2_set_wired_identity(&st, "02:44:48:20:15:01", id_pk, "366.0");
 
     /* Step 1: SYN -> mock SYN+ACK */
     wc_iap2_send_syn(&st);
@@ -1007,6 +1034,10 @@ int wc_iap2_selftest_full_session(void)
     /* Independently parse captured 0x4301 message: must have group 0x0000->child 0x0000 IPv6 + pid 0x0002 u32 port=7000 */
     char got_ip[64] = "";
     uint32_t got_port = 0;
+    static const char want_id[] = "02:44:48:20:15:01";
+    static const char want_pk[] = "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+    static const char want_sv[] = "366.0";
+    int id_hits = 0, last_pid = -1;
     size_t po = 6;
     while (po + 4 <= mt.cp_start_len) {
         uint16_t plen = rd_be16(mt.cp_start_msg + po);
@@ -1020,11 +1051,28 @@ int wc_iap2_selftest_full_session(void)
             }
         } else if (pid == 0x0002 && plen == 8) {
             got_port = rd_be32(mt.cp_start_msg + po + 4);
+        } else {
+            /* Identity strings: exact bytes including the trailing NUL */
+            const uint8_t *v = mt.cp_start_msg + po + 4;
+            if (pid == 0x0003 && plen == 4 + sizeof want_id && memcmp(v, want_id, sizeof want_id) == 0) id_hits |= 1;
+            if (pid == 0x0004 && plen == 4 + sizeof want_pk && memcmp(v, want_pk, sizeof want_pk) == 0) id_hits |= 2;
+            if (pid == 0x0005 && plen == 4 + sizeof want_sv && memcmp(v, want_sv, sizeof want_sv) == 0) id_hits |= 4;
         }
+        if ((int)pid <= last_pid) { wc_mfi_free(&m); return -13; }
+        last_pid = pid;
         po += plen;
     }
     if (strcmp(got_ip, "fe80::44:48ff:fe20:1501") != 0 || got_port != 7000U) {
         wc_mfi_free(&m); return -11;
+    }
+    /* Whole message parsed, all three identity fields exact */
+    if (po != mt.cp_start_len || id_hits != 7) { wc_mfi_free(&m); return -14; }
+    /* Resend rule: late link 2s, early link 10s, never twice, never after a SYN, never without link/start */
+    if (wc_iap2_cp_resend_due(6999, 1000, 5000, 0, 0) || !wc_iap2_cp_resend_due(7000, 1000, 5000, 0, 0) ||
+        wc_iap2_cp_resend_due(10999, 1000, 500, 0, 0) || !wc_iap2_cp_resend_due(11000, 1000, 500, 0, 0) ||
+        wc_iap2_cp_resend_due(99999, 1000, 5000, 1, 0) || wc_iap2_cp_resend_due(99999, 1000, 5000, 0, 1) ||
+        wc_iap2_cp_resend_due(99999, 1000, 0, 0, 0) || wc_iap2_cp_resend_due(99999, 0, 5000, 0, 0)) {
+        wc_mfi_free(&m); return -15;
     }
 
     wc_mfi_free(&m);

@@ -970,6 +970,7 @@ static void *xwin_thread(void *arg)
     wc_xid_t root = xf.xroot(dpy);
     wc_xid_t last_raised_vid = 0;
     uint64_t last_raise_ms = 0;
+    uint64_t last_top_warn_ms = 0;
     wc_log("xwin: watching AppCamera + DHSwitchHostWC + gst-launch raise (40ms safety cadence)");
     while (g_running) {
         int cam_up = 0, host_up = 0, block_raise = 0, vid_view = 0, vid_top = 0;
@@ -1029,7 +1030,13 @@ static void *xwin_thread(void *arg)
                         wc_log("xwin: AppCamera appeared during raise -> unmapped immediately");
                     } else if (video != last_raised_vid) {
                         last_raised_vid = video;
-                        wc_log("xwin: raised video window 0x%lx above stock UI", (unsigned long)video);
+                        last_top_warn_ms = now;
+                        wc_log("xwin: raised video window 0x%lx above stock UI (after raise: viewable=%d top=%d)",
+                               (unsigned long)video, vv3, vt3);
+                    } else if (!vt3 && now - last_top_warn_ms >= 5000ULL) {
+                        last_top_warn_ms = now;
+                        wc_log("xwin: WARN video window 0x%lx still covered after raise (viewable=%d blocked=%d)",
+                               (unsigned long)video, vv3, b3);
                     }
                 }
             }
@@ -1186,12 +1193,25 @@ static int usb_load(void)
     return 0;
 }
 
+static int g_usb_list_err = 0;  /* last libusb_get_device_list() failed (not merely "no iPhone") */
+
+/* Call only while no device handle is open and no session thread is running */
 static void usb_reinit_ctx(void)
 {
-    if (!U.so || !U.exit || !U.init) return;
+    if (!U.so || !uctx) { (void)usb_load(); return; }
     if (uctx) {
         U.exit(uctx);
         uctx = NULL;
+    }
+    if (g_usb_list_err) {
+        /* Seen in the car: enumeration kept failing for 30s across exit/init, yet worked in the next process.
+         * Unload the library too, so that its static backend state starts afresh. */
+        dlclose(U.so);
+        memset(&U, 0, sizeof U);
+        g_usb_list_err = 0;
+        int lr = usb_load();
+        wc_log("libusb library reloaded after enumeration error (rc=%d)", lr);
+        return;
     }
     int rc = U.init(&uctx);
     wc_log("libusb context refreshed (rc=%d)", rc);
@@ -1301,6 +1321,9 @@ typedef struct {
     int data_if, data_alt;
     uint8_t in_ep, out_ep;
     uint8_t i_ctrl_str, i_data_str;
+    uint8_t i_mac_str;      /* CDC iMACAddress: the MAC the iPhone expects the host to use on this link */
+    uint8_t host_mac[6];
+    int has_host_mac;
     char ctrl_str[64];
 } cp_ncm_pair_t;
 
@@ -1366,6 +1389,17 @@ static void populate_ncm_pair_strings(libusb_device_handle *h, cp_usb_cfg_t *cfg
         wc_log("NCM pair[%d]: ctrl=%d data=%d alt=%d in=0x%02x out=0x%02x int=0x%02x str='%s'",
                i, p->ctrl_if, p->data_if, p->data_alt, p->in_ep, p->out_ep, p->int_ep,
                p->ctrl_str[0] ? p->ctrl_str : "-");
+        if (!p->has_host_mac && p->i_mac_str) {
+            char ms[32] = "";
+            int n = -1;
+            for (int t = 0; t < 3 && n <= 0; t++) {
+                n = U.get_string_descriptor_ascii(h, p->i_mac_str, (uint8_t *)ms, (int)sizeof(ms) - 1);
+                if (n <= 0) usleep(50000);
+            }
+            ms[(n > 0 && n < (int)sizeof ms) ? n : 0] = 0;
+            p->has_host_mac = (wc_ncm_parse_mac12(ms, p->host_mac) == 0);
+            wc_log("NCM pair[%d]: iMACAddress #%u rc=%d -> %s", i, p->i_mac_str, n, p->has_host_mac ? ms : "INVALID");
+        }
         if (preferred < 0 && str_contains_ci(p->ctrl_str, "carplay")) {
             preferred = i;
         }
@@ -1434,6 +1468,8 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
                         cand.ncm_pairs[slot].ctrl_if = id->bInterfaceNumber;
                         if (id->iInterface && !cand.ncm_pairs[slot].i_ctrl_str)
                             cand.ncm_pairs[slot].i_ctrl_str = id->iInterface;
+                        if (!cand.ncm_pairs[slot].i_mac_str)
+                            cand.ncm_pairs[slot].i_mac_str = wc_ncm_ether_mac_index(id->extra, id->extra_length);
                         for (int ei = 0; ei < id->bNumEndpoints; ei++) {
                             const struct libusb_endpoint_descriptor *ep = &id->endpoint[ei];
                             if ((ep->bmAttributes & 3) == 3 && (ep->bEndpointAddress & 0x80)) {
@@ -1514,6 +1550,7 @@ static libusb_device_handle *open_apple_usb_ex(const char *match_serial, char *o
     if (!uctx) return NULL;
     libusb_device **list = NULL;
     ssize_t cnt = U.get_device_list(uctx, &list);
+    g_usb_list_err = (cnt < 0);
     if (cnt < 0 || !list) {
         if (log_diag) wc_log("usb-diag: libusb_get_device_list rc=%ld", (long)cnt);
         return NULL;
@@ -2092,6 +2129,11 @@ static void *iap2_control_thread(void *arg)
         wc_mux_init(&s->mux, live_mux_usb_wr, live_mux_usb_rd, s, &s->abort);
         wc_iap2_init(&s->iap2, s->mfi, live_iap2_tx, s, live_hud_emit, NULL);
         wc_iap2_set_wired_endpoint(&s->iap2, s->ncm.local_ip6, 7000, (uint8_t)s->cfg.mux_if);
+        /* acc_ltpk and local_mac are set before this thread starts and never change during a session */
+        char link_id[18];
+        const uint8_t *lm = s->ncm.local_mac;
+        snprintf(link_id, sizeof link_id, "%02x:%02x:%02x:%02x:%02x:%02x", lm[0], lm[1], lm[2], lm[3], lm[4], lm[5]);
+        wc_iap2_set_wired_identity(&s->iap2, link_id, s->ap.hap.acc_ltpk, WC_AIRPLAY_SRCVERS);
 
         int carkit_port = 0, carkit_ssl = 0;
         if (wc_lockdown_start_carkit(&s->mux, lockdown_dir, s->serial, &carkit_port, &carkit_ssl) != 0) {
@@ -2128,6 +2170,7 @@ static void *iap2_control_thread(void *arg)
         wc_buf_t rxbuf = { NULL, 0, 0 };
         uint8_t tmp[4096];
         uint64_t last_syn = wc_mono_ms();
+        uint64_t link_open_ms = 0;  /* first loop tick that saw NCM data from the iPhone */
         while (g_running && !s->abort) {
             int r = wc_mux_stream_read(&s->mux, tmp, sizeof tmp, 250);
             if (r < 0) { wc_log("iAP2 control stream closed (r=%d)", r); break; }
@@ -2141,15 +2184,25 @@ static void *iap2_control_thread(void *arg)
                 wc_iap2_send_syn(&s->iap2);
                 last_syn = wc_mono_ms();
             }
-            /* Publish synchronized iAP2 start/ACK flags without unsolicited 0x4301 resend (avoid disturbing iOS consent sheet!) */
+            /* Publish synchronized iAP2 start/ACK flags; 0x4301 is repeated at most once, and only after silence */
             int snap_rtsp = 0;
-            uint32_t snap_ntb = 0;
+            uint32_t snap_ntb = 0, snap_syn = 0;
             pthread_mutex_lock(&g_sess_lock);
             s->cp_start_sent_flag = (s->iap2.cp_start_sent_ms != 0) ? 1 : 0;
             s->cp_start_acked_flag = s->iap2.cp_start_acked;
             snap_rtsp = s->rtsp_ever_connected;
             snap_ntb = s->ncm.rx_ntb_cnt;
+            snap_syn = s->ncm.rx_syn_cnt;
             pthread_mutex_unlock(&g_sess_lock);
+            if (link_open_ms == 0 && snap_ntb > 0) link_open_ms = wc_mono_ms();
+            if (s->iap2.cp_start_avail &&
+                wc_iap2_cp_resend_due(wc_mono_ms(), s->iap2.cp_start_sent_ms, link_open_ms,
+                                      s->iap2.cp_start_resent, snap_rtsp || snap_syn > 0)) {
+                s->iap2.cp_start_resent = 1;
+                wc_log("iAP2: no :7000 SYN (link opened %s 0x4301) -> repeating 0x4301 once",
+                       link_open_ms > s->iap2.cp_start_sent_ms ? "after" : "before");
+                (void)wc_iap2_send_cp_start(&s->iap2);
+            }
             if (s->iap2.cp_start_avail && s->iap2.cp_start_sent_ms != 0 && !snap_rtsp && snap_ntb > 0) {
                 uint64_t el = wc_mono_ms() - s->iap2.cp_start_sent_ms;
                 if (!s->cp_no_syn_warned && el >= 15000ULL) {
@@ -2667,7 +2720,13 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->video_conn_id = -1;
             sess->ctrl_conn_id = -1;
             static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x20, 0x15, 0x01 };
-            wc_ncm_init(&sess->ncm, hu_mac, ntb_out_max,
+            /* The iPhone names the host-side MAC of each NCM function. Use it on the link (and so in our
+             * fe80:: address) and as the 0x4301 device identifier, or it cannot tell which link we mean. */
+            const cp_ncm_pair_t *ap = &cfg.ncm_pairs[cfg.active_ncm];
+            const uint8_t *link_mac = ap->has_host_mac ? ap->host_mac : hu_mac;
+            wc_log("NCM host MAC %02x:%02x:%02x:%02x:%02x:%02x (%s)", link_mac[0], link_mac[1], link_mac[2],
+                   link_mac[3], link_mac[4], link_mac[5], ap->has_host_mac ? "iMACAddress" : "WARN: built-in fallback");
+            wc_ncm_init(&sess->ncm, link_mac, ntb_out_max,
                         live_ncm_usb_tx, sess, live_ncm_tcp_rx, sess, live_ncm_udp_rx, sess);
             wc_ncm_set_tx_params(&sess->ncm, tp.out_max, tp.out_div, tp.out_rem, tp.out_align);
             sess->ncm.tcp_evt = live_ncm_tcp_evt;
@@ -2816,7 +2875,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 /* Drain CDC-NCM Interrupt EP only when Bulk-IN is idle OR every 250ms (zero stall during video!) */
                 if (cfg.ncm_int_ep && ((br == -7 && xfer == 0) || (now - last_int_poll >= 250))) {
                     int ix = 0;
-                    int ir = U.interrupt_transfer(h, cfg.ncm_int_ep, intbuf, (int)sizeof intbuf, &ix, 5);
+                    /* The iPhone may hold bulk-OUT closed until its link notifications are read, and it offers them only
+                     * once per polling interval: wait longer until the link is up, then keep the 5ms poll for video */
+                    unsigned int_tmo = (sess->ncm.rx_ntb_cnt == 0 && !sess->ncm_link_up) ? 150U : 5U;
+                    int ir = U.interrupt_transfer(h, cfg.ncm_int_ep, intbuf, (int)sizeof intbuf, &ix, int_tmo);
                     last_int_poll = now;
                     if (ir == 0 && ix >= 8) {
                         uint16_t wval = rd_le16(intbuf + 2);
@@ -3194,7 +3256,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.9 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.10 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

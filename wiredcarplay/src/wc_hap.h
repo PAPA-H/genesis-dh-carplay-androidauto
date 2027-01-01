@@ -10,6 +10,8 @@
 
 #define WC_HAP_ACC_ID   "02:44:48:20:15:01"
 #define WC_HAP_ACC_PI   "e5f7a68d-7b0f-4305-984b-974f677a1500"
+/* AirPlay source version: must read the same in mDNS, RTSP Server, /info and iAP2 0x4301 */
+#define WC_AIRPLAY_SRCVERS "366.0"
 #define WC_HAP_PIN      "3939"
 #define WC_HAP_MAX_PEERS 16
 #define WC_HAP_MAX_FRAME 1024

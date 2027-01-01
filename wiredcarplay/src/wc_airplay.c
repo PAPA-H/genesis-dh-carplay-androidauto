@@ -746,7 +746,7 @@ static int rtsp_send_status_ex(wc_airplay_t *ap, int is_event, int is_http, int 
         "%s%s%s"
         "%s"
         "Content-Length: %u\r\n"
-        "Server: AirTunes/366.0\r\n\r\n",
+        "Server: AirTunes/" WC_AIRPLAY_SRCVERS "\r\n\r\n",
         is_http ? "HTTP/1.1" : "RTSP/1.0", code, reason,
         (cseq && cseq[0]) ? "CSeq: " : "", (cseq && cseq[0]) ? cseq : "", (cseq && cseq[0]) ? "\r\n" : "",
         (ctype && ctype[0]) ? "Content-Type: " : "", (ctype && ctype[0]) ? ctype : "", (ctype && ctype[0]) ? "\r\n" : "",
@@ -954,7 +954,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     tk[tc] = bpw_str(&w, "pk");              tv[tc++] = bpw_data(&w, ap->hap.acc_ltpk, 32);
     tk[tc] = bpw_str(&w, "pi");              tv[tc++] = bpw_str(&w, WC_HAP_ACC_PI);
     tk[tc] = bpw_str(&w, "protocolVersion"); tv[tc++] = bpw_str(&w, "1.1");
-    tk[tc] = bpw_str(&w, "sourceVersion");   tv[tc++] = bpw_str(&w, "366.0");
+    tk[tc] = bpw_str(&w, "sourceVersion");   tv[tc++] = bpw_str(&w, WC_AIRPLAY_SRCVERS);
     tk[tc] = bpw_str(&w, "name");            tv[tc++] = bpw_str(&w, "Genesis DH");
     tk[tc] = bpw_str(&w, "model");           tv[tc++] = bpw_str(&w, "DH92,1");
     tk[tc] = bpw_str(&w, "manufacturer");    tv[tc++] = bpw_str(&w, "Hyundai");
