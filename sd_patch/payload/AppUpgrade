@@ -183,7 +183,11 @@ fi
 
 SDROOT=$(find_sdroot) || { echo "[AppUpgrade/DH] CP_INSTALL/AA_INSTALL not found; doing nothing"; exit 0; }
 MOUNT_BEFORE=$(mount 2>/dev/null | grep -E 'navi|rw_data|media')
-WAS_RO=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^ro(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
+SD_IO_ERR=0
+EXPORT_FAIL=0
+sd_is_rw() {
+  awk -v m="$SDROOT" '$2==m && $4 ~ /(^|,)rw(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null | grep -q '^1$'
+}
 RESTORE_RO_DONE=0
 restore_sd_ro() {
   [ "$RESTORE_RO_DONE" = 1 ] && return 0
@@ -194,96 +198,73 @@ restore_sd_ro() {
   fi
   LOGSD=""
   sync
-  if [ "$WAS_RO" = 1 ]; then
-    mount -o remount,ro "$SDROOT" 2>/dev/null || true
-    STILL_RW=$(awk -v m="$SDROOT" '$2==m && $4 ~ /^rw(,|$)/{print 1; exit}' /proc/mounts 2>/dev/null)
-    if [ "$STILL_RW" = 1 ]; then
-      echo "$(date 2>/dev/null) WARN: $SDROOT remained rw after remount,ro" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
-    fi
+  # Always restore /navi back to ro on exit (even if it started rw) to protect FAT32 from power-loss corruption
+  mount -o remount,ro "$SDROOT" 2>/dev/null || true
+  if sd_is_rw; then
+    echo "$(date 2>/dev/null) WARN: $SDROOT remained rw after remount,ro" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
+  else
+    echo "$(date 2>/dev/null) remount,ro OK ($SDROOT)" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
   fi
 }
-trap 'restore_sd_ro' EXIT INT TERM
-[ -w "$SDROOT" ] || mount -o remount,rw "$SDROOT" 2>/dev/null
-[ -w "$SDROOT" ] && LOGSD="$SDROOT/cp-appupgrade.log"
+trap 'restore_sd_ro' EXIT
+trap 'restore_sd_ro; exit 143' INT TERM
 
-log "start (uid=$(id -u 2>/dev/null)); sdroot=$SDROOT arg=$1"
-
-# Dump one-time hardware inventory to SD log so touch/audio/vaapi can be diagnosed on PC without SSH
-if [ -n "$LOGSD" ] && [ ! -f "$SDROOT/dh-hwinfo.log" ]; then
-  {
-    echo "=== uname ==="; uname -a
-    echo "=== input devices ==="; grep -E '^I:|^N:|^H:|^B: ABS=' /proc/bus/input/devices 2>/dev/null
-    echo "=== asound cards/pcm ==="; cat /proc/asound/cards /proc/asound/pcm 2>/dev/null
-    echo "=== gstreamer-0.10 plugins ==="; ls /usr/lib/gstreamer-0.10/ 2>/dev/null
-  } > "$SDROOT/dh-hwinfo.log" 2>/dev/null
+# Stage 1: Capture dmesg + full diagnostic snapshot locally on ext4 /rw_data FIRST (immune to SD FAT/IO errors!)
+AU_DMESG="/tmp/.au-dmesg.$$"
+AU_DMESG_CLEAN="/tmp/.au-dmesg-clean.$$"
+rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
+dmesg 2>/dev/null > "$AU_DMESG"
+grep -v "Overlay2 Check failed" "$AU_DMESG" > "$AU_DMESG_CLEAN" 2>/dev/null || cp -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null || true
+if grep -qE 'mmcblk0: error -110|I/O error, dev mmcblk0|FAT-fs .*error' "$AU_DMESG_CLEAN" 2>/dev/null; then
+  SD_IO_ERR=1
 fi
 
-# Append existing car logs & state to SD card (rotated at 512KB) so we always see exact car status
-if [ -n "$LOGSD" ]; then
-  if mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
-    [ -f /rw_data/aahu/op-latest.log ] && cp -f /rw_data/aahu/op-latest.log "$SDROOT/DH_LOGS/op-latest.log" 2>/dev/null
-    [ -f /rw_data/aahu/op-prev.log ] && cp -f /rw_data/aahu/op-prev.log "$SDROOT/DH_LOGS/op-prev.log" 2>/dev/null
-    # v7.9+: complete key / VR / volume / wired CarPlay diagnosis files (never copies mfi/ or lockdown/)
-    for bd in aahu dhcp dhwc; do
-      [ -f "/rw_data/$bd/bus-diag.log" ] && cp -f "/rw_data/$bd/bus-diag.log" "$SDROOT/DH_LOGS/bus-diag-$bd.log" 2>/dev/null
-    done
-    [ -f /rw_data/dhwc/dhwc.log ] && cp -f /rw_data/dhwc/dhwc.log "$SDROOT/DH_LOGS/dhwc.log" 2>/dev/null
-    [ -f /rw_data/dhwc/mfi-probe.log ] && cp -f /rw_data/dhwc/mfi-probe.log "$SDROOT/DH_LOGS/mfi-probe-rw.log" 2>/dev/null
-    [ -f /rw_data/dh-arbiter.log ] && cp -f /rw_data/dh-arbiter.log "$SDROOT/DH_LOGS/dh-arbiter.log" 2>/dev/null
+DIAG_DIR=/rw_data/diag
+mkdir -p "$DIAG_DIR" 2>/dev/null || true
+[ -f "$DIAG_DIR/snap-prev1.txt" ] && mv -f "$DIAG_DIR/snap-prev1.txt" "$DIAG_DIR/snap-prev2.txt" 2>/dev/null || true
+[ -f "$DIAG_DIR/snapshot.txt" ] && mv -f "$DIAG_DIR/snapshot.txt" "$DIAG_DIR/snap-prev1.txt" 2>/dev/null || true
+LOCAL_SNAP="$DIAG_DIR/snapshot.txt"
+
+if [ "$SD_IO_ERR" = 0 ]; then
+  sd_is_rw || mount -o remount,rw "$SDROOT" 2>/dev/null
+  if sd_is_rw && [ -w "$SDROOT" ]; then
+    LOGSD="$SDROOT/cp-appupgrade.log"
   fi
-  DLOG="$SDROOT/diag-logs.txt"
-  if [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG" 2>/dev/null)" -gt 524288 ]; then
-    mv -f "$DLOG" "$DLOG.old" 2>/dev/null
-  fi
-  AU_DMESG="/tmp/.au-dmesg.$$"
-  AU_DMESG_CLEAN="/tmp/.au-dmesg-clean.$$"
-  rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
-  dmesg 2>/dev/null > "$AU_DMESG"
-  grep -v "Overlay2 Check failed" "$AU_DMESG" > "$AU_DMESG_CLEAN" 2>/dev/null || cp -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null || true
-  {
-    echo "=== snapshot $(date 2>/dev/null) ==="
-    echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
-    echo "--- mount (after remount) ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
-    echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dh-h264dec|dhcp|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|start-im|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd' | grep -v grep
-    echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
-    echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/imirror ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/imirror 2>/dev/null
-    echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
-    echo "--- dmesg (Overlay2 summary + storage/mmc/FAT/IO tail 30) ---"
-    awk '/Overlay2 Check failed/{n++; if(n==1) f=$0; l=$0} END{if(n>0) printf "Overlay2 Check failed suppressed: count=%d first=%s last=%s\n", n, f, l; else print "Overlay2 Check failed suppressed: count=0"}' "$AU_DMESG" 2>/dev/null
-    grep -iE 'mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 30
-    echo "--- dmesg (usb/vaapi/err tail 80, Overlay2 spam filtered) ---"; grep -iE 'usb|ehci|ohci|uhci|usbfs|over-current|reset|disconnect|alsa|hda|cirrus|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 80
-    echo "--- dmesg (raw tail 60, Overlay2 spam filtered) ---"; tail -n 60 "$AU_DMESG_CLEAN" 2>/dev/null
-    for tf in /rw_data/aahu/video-mode.log /rw_data/imirror/video-mode.log /tmp/aa-video-mode.log /tmp/im-status.txt /tmp/aa-active-res /tmp/aa-active-dec /tmp/aa-has-mixvideo /tmp/aa-mixvideo-failed /tmp/aa-nativedec-failed /tmp/im-nativedec-failed /tmp/aa-mic-err.log /tmp/aa-voice-err.log /tmp/aa-audio-hw.txt /rw_data/dhcp/video-mode.log /tmp/cp-active-dec /tmp/cp-mixvideo-failed /tmp/cp-nativedec-failed /tmp/cp-mic-err.log; do
-      [ -f "$tf" ] || continue
-      echo "--- $tf ---"
-      tail -n 120 "$tf" 2>/dev/null
-    done
-    if [ -f /rw_data/aahu/mic-diag.log ]; then
-      echo "--- /rw_data/aahu/mic-diag.log (tail 120) ---"
-      tail -n 120 /rw_data/aahu/mic-diag.log 2>/dev/null
-    fi
-    if [ -f /rw_data/dhcp/mic-diag.log ]; then
-      echo "--- /rw_data/dhcp/mic-diag.log (tail 120) ---"
-      tail -n 120 /rw_data/dhcp/mic-diag.log 2>/dev/null
-    fi
-    echo "--- key findings (Xv candidates / pcm owner / dropped prompts / CP route data) ---"
-    grep -hE "Xv adaptor|Xv candidate|Xv grabbed|preferred Xv" /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null | tail -n 24
-    grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
-    for lf in /rw_data/cp-appupgrade.log /rw_data/dh-arbiter.log /rw_data/tmu-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhwc/dhwc.log /rw_data/dhwc/dh-ui.log /tmp/dhwc-status.txt; do
-      [ -f "$lf" ] || continue
-      echo "--- $lf (tail 160) ---"
-      tail -n 160 "$lf" 2>/dev/null
-    done
-    if [ -f "$SDROOT/DATA/OFFROUTE.txt" ]; then
-      echo "--- $SDROOT/DATA/OFFROUTE.txt ---"
-      cat "$SDROOT/DATA/OFFROUTE.txt" 2>/dev/null
-    fi
-  } >> "$DLOG" 2>/dev/null
-  rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
 fi
 
-# Acquire kernel flock on /rw_data/dh-update.lock while stopping arbiter & installing
-# (prevents concurrent boot_auto_sync race; held until AppUpgrade exits)
+log "start (uid=$(id -u 2>/dev/null)); sdroot=$SDROOT arg=$1 sd_io_err=$SD_IO_ERR rw=$(sd_is_rw && echo 1 || echo 0)"
+if [ "$SD_IO_ERR" = 1 ]; then
+  log "WARN: mmcblk0/FAT I/O errors detected in dmesg -> skipping all SD log writes to prevent further corruption"
+fi
+
+{
+  echo "=== snapshot $(date 2>/dev/null) (sd_io_err=$SD_IO_ERR) ==="
+  echo "--- mount (before remount) ---"; printf '%s\n' "$MOUNT_BEFORE"
+  echo "--- mount (after remount) ---"; mount 2>/dev/null | grep -E 'navi|rw_data|media'
+  echo "--- ps ---"; (ps -ef 2>/dev/null || ps 2>/dev/null) | grep -E 'aahu|dh-h264dec|dhcp|dhwc|dh-arbiter|imirror|im-ui|dh-ui|aa-hud|aa-mix|aa-mic|arecord|aplay|start-aa|start-cp|start-wc|gst-launch|AppMedia|AppHome|AppNavi|AppVR|Overlay2|UcsDaemon|udevd|dbus-monitor' | grep -v grep
+  echo "--- myip.sh ---"; cat /home/meego/myip.sh 2>/dev/null
+  echo "--- ls /rw_data/aahu /rw_data/dhcp /rw_data/dhwc ---"; ls -la /rw_data/aahu /rw_data/dhcp /rw_data/dhwc 2>/dev/null
+  echo "--- usb ---"; for vf in /sys/bus/usb/devices/*/idVendor; do [ -r "$vf" ] && echo "$(dirname "$vf"): $(cat "$vf"):$(cat "$(dirname "$vf")/idProduct" 2>/dev/null)"; done
+  echo "--- dmesg (Overlay2 summary + storage/mmc/FAT/IO first 40 + last 60) ---"
+  awk '/Overlay2 Check failed/{n++; if(n==1) f=$0; l=$0} END{if(n>0) printf "Overlay2 Check failed suppressed: count=%d first=%s last=%s\n", n, f, l; else print "Overlay2 Check failed suppressed: count=0"}' "$AU_DMESG" 2>/dev/null
+  grep -iE 'mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly' "$AU_DMESG_CLEAN" 2>/dev/null | head -n 40
+  echo "--- (mmc/FAT tail 60) ---"
+  grep -iE 'mmc|fat|io error|crc|blk_update|remount-ro|ext4|jbd2|readonly' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 60
+  echo "--- dmesg (usb/vaapi/err tail 80, Overlay2 spam filtered) ---"; grep -iE 'usb|ehci|ohci|uhci|usbfs|over-current|reset|disconnect|alsa|hda|cirrus|05ac|18d1|04e8|idVendor=1314|1314:|vaapi|emgd|overlay|oom|killed|segfault' "$AU_DMESG_CLEAN" 2>/dev/null | tail -n 80
+  echo "--- dmesg (raw tail 60, Overlay2 spam filtered) ---"; tail -n 60 "$AU_DMESG_CLEAN" 2>/dev/null
+  for lf in /rw_data/cp-appupgrade.log /rw_data/dh-arbiter.log /rw_data/tmu-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/aahu/mic-diag.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhcp/mic-diag.log /rw_data/dhwc/dhwc.log /rw_data/dhwc/dh-ui.log /tmp/dhwc-status.txt; do
+    [ -f "$lf" ] || continue
+    echo "--- $lf ($(ls -l "$lf" 2>/dev/null | awk '{print $5"B "$6" "$7}')) tail 200 ---"
+    tail -n 200 "$lf" 2>/dev/null
+  done
+  if [ -f "$SDROOT/DATA/OFFROUTE.txt" ]; then
+    echo "--- $SDROOT/DATA/OFFROUTE.txt ---"
+    cat "$SDROOT/DATA/OFFROUTE.txt" 2>/dev/null
+  fi
+} > "$LOCAL_SNAP" 2>/dev/null
+rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
+
+# Acquire kernel flock on /rw_data/dh-update.lock while stopping arbiter, exporting logs, & installing
 UPD_LOCK=/rw_data/dh-update.lock
 UPD_LOCK_PID=""
 if [ -x /usr/bin/python ]; then
@@ -293,10 +274,46 @@ if [ -x /usr/bin/python ]; then
   while [ $_lw -lt 20 ] && [ ! -s "/tmp/.au-updlock.$$" ]; do sleep 0.1 2>/dev/null || sleep 1; _lw=$((_lw + 1)); done
 fi
 stop_existing
-# Copy tmu-diag.log AFTER stop_existing() so there is zero mid-rotation torn snapshot
-if [ -n "$LOGSD" ] && mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
-  [ -f /rw_data/tmu-diag.log ] && cp -f /rw_data/tmu-diag.log "$SDROOT/DH_LOGS/tmu-diag.log" 2>/dev/null
-  [ -f /rw_data/tmu-diag.log.old ] && cp -f /rw_data/tmu-diag.log.old "$SDROOT/DH_LOGS/tmu-diag.log.old" 2>/dev/null
+
+# Stage 2: Export FULL /rw_data logs + local snapshot to a FRESH per-run directory on SD (never reuse broken DH_LOGS!)
+# Copies AFTER stop_existing() so zero writers race or tear rotating logs, and checks /proc/mounts after writes.
+if [ "$SD_IO_ERR" = 0 ] && [ -n "$LOGSD" ] && sd_is_rw; then
+  RUN_TAG=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo "run_$$")
+  EXP_DIR="$SDROOT/LOGS_EXPORT/run_${RUN_TAG}"
+  if mkdir -p "$EXP_DIR" 2>/dev/null; then
+    cp_log() {
+      [ -f "$1" ] || return 0
+      if ! sd_is_rw; then EXPORT_FAIL=1; return 1; fi
+      if ! cp -f "$1" "$EXP_DIR/$2" 2>/dev/null; then
+        EXPORT_FAIL=1
+        echo "$(date 2>/dev/null) WARN: export failed for $1 -> $2" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
+        return 1
+      fi
+      return 0
+    }
+    cp_log "$LOCAL_SNAP" "snapshot.txt"
+    cp_log /rw_data/cp-appupgrade.log "cp-appupgrade.log"
+    cp_log /rw_data/dh-arbiter.log "dh-arbiter.log"
+    cp_log /rw_data/tmu-diag.log "tmu-diag.log"
+    cp_log /rw_data/tmu-diag.log.old "tmu-diag.log.old"
+    for bd in aahu dhcp dhwc; do
+      for fn in aahu.log dhcp.log dhwc.log dh-ui.log bus-diag.log mic-diag.log video-mode.log hud.log op-latest.log op-prev.log mfi-probe.log; do
+        cp_log "/rw_data/$bd/$fn" "${bd}-${fn}"
+      done
+    done
+    sync
+    if ! sd_is_rw; then
+      EXPORT_FAIL=1
+      LOGSD=""
+      echo "$(date 2>/dev/null) WARN: $SDROOT flipped ro during log export" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
+    elif [ "$EXPORT_FAIL" = 0 ]; then
+      log "full logs exported OK -> LOGS_EXPORT/run_${RUN_TAG}"
+    fi
+  else
+    EXPORT_FAIL=1
+    LOGSD=""
+    echo "$(date 2>/dev/null) WARN: mkdir $EXP_DIR failed (SD FAT/IO error)" >> /rw_data/cp-appupgrade.log 2>/dev/null || true
+  fi
 fi
 
 INSTALLED=0
@@ -540,10 +557,16 @@ if [ "$FAIL" = 0 ]; then
     chown 500:500 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
     chmod 666 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
   fi
-  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "R1.1.0")
-  log "done"
+  VER=$(cat /rw_data/aahu/VERSION 2>/dev/null || echo "R1.4.2")
+  log "done (sd_io_err=$SD_IO_ERR export_fail=$EXPORT_FAIL)"
   restore_sd_ro
-  show_banner 1 "DH CarPlay + AA PATCH INSTALLED OK!" "Build: $VER"
+  if [ "$SD_IO_ERR" = 1 ]; then
+    show_banner 0 "PATCH OK - SD CARD I/O ERROR DETECTED!" "Replace SD card or run chkdsk /f ($VER)"
+  elif [ "$EXPORT_FAIL" = 1 ]; then
+    show_banner 1 "PATCH OK - SD LOG EXPORT FAILED" "Saved in /rw_data/diag; check SD ($VER)"
+  else
+    show_banner 1 "DH CarPlay + AA PATCH INSTALLED OK!" "Build: $VER (Logs -> LOGS_EXPORT)"
+  fi
   exit 0
 else
   log "one or more bundles FAILED"

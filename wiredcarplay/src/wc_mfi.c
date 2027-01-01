@@ -53,16 +53,18 @@ void wc_mfi_free(wc_mfi_t *m)
     }
 }
 
-/* Read N bytes from register `reg`; reports distinct write/read errno if out_stage/out_err provided */
+/* Read N bytes from register `reg`; reports distinct write/read errno if out_stage/out_err provided.
+ * Apple MFi 2.0C sleeps after ~10ms of I2C idle and NACKs (EIO) the wake start byte:
+ * retry up to 12 times with 10ms spacing so sleep wake & transient OEM AppMediaPlayer contention recover. */
 static int i2c_read_reg_ex(int fd, uint8_t reg, uint8_t *out, size_t n, char *out_stage, int *out_err)
 {
     char stg = 'w';
     int last_e = 0;
-    for (int tries = 0; tries < 6; tries++) {
+    for (int tries = 0; tries < 12; tries++) {
         errno = 0;
         ssize_t wr = write(fd, &reg, 1);
         if (wr == 1) {
-            usleep(1000);
+            usleep(1500);
             errno = 0;
             ssize_t rr = read(fd, out, n);
             if (rr == (ssize_t)n)
@@ -73,7 +75,7 @@ static int i2c_read_reg_ex(int fd, uint8_t reg, uint8_t *out, size_t n, char *ou
             stg = 'w';
             last_e = (wr < 0 && errno) ? errno : EIO;
         }
-        usleep(5000);
+        usleep(10000);
     }
     if (out_stage) *out_stage = stg;
     if (out_err) *out_err = last_e;

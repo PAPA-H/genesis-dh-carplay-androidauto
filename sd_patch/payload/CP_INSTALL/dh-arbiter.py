@@ -606,56 +606,8 @@ def rotate_session_logs():
         _rotate_file(os.path.join(RW_DIR, rel), 65536)
 
 def export_boot_logs_once():
-    """One-shot boot log export to /navi/DH_LOGS ONLY if /navi is ALREADY mounted RW (NEVER remounts RW while driving!)."""
-    marker = os.path.join(TMP_DIR, 'dh-boot-log-exported')
-    if os.path.exists(marker):
-        return
-    if os.path.exists(os.path.join(RW_DIR, 'aahu', 'disable-boot-log')) or os.path.exists(os.path.join(NAVI_DIR, 'AA_INSTALL', 'disable-boot-log')):
-        return
-    try:
-        mounts = open('/proc/mounts', 'r').read()
-    except Exception:
-        return
-    navi_rw = False
-    for ln in mounts.splitlines():
-        parts = ln.split()
-        if len(parts) >= 4 and parts[1] == '/navi':
-            opts = parts[3].split(',')
-            if 'rw' in opts and 'ro' not in opts:
-                navi_rw = True
-            break
-    if not navi_rw:
-        log('boot log export skipped: /navi is read-only (will export via parked AppUpgrade)')
-        return
-    try:
-        open(marker, 'w').close()
-    except Exception:
-        pass
-    try:
-        dst = '/navi/DH_LOGS'
-        if not os.path.isdir(dst):
-            os.makedirs(dst)
-        copies = (
-            ('/rw_data/aahu/op-latest.log', 'op-latest.log'),
-            ('/rw_data/aahu/op-prev.log', 'op-prev.log'),
-            ('/rw_data/aahu/bus-diag.log', 'bus-diag-aahu.log'),
-            ('/rw_data/dhcp/bus-diag.log', 'bus-diag-dhcp.log'),
-            ('/rw_data/dhwc/bus-diag.log', 'bus-diag-dhwc.log'),
-            ('/rw_data/dhwc/dhwc.log', 'dhwc.log'),
-            ('/rw_data/dh-arbiter.log', 'dh-arbiter.log'),
-            ('/rw_data/tmu-diag.log', 'tmu-diag.log'),
-            ('/rw_data/tmu-diag.log.old', 'tmu-diag.log.old'),
-        )
-        for src, name in copies:
-            if os.path.isfile(src) and os.path.getsize(src) > 0:
-                try:
-                    shutil.copy2(src, os.path.join(dst, name))
-                except Exception:
-                    pass
-        _call_quiet(['sync'])
-        log('boot log export to /navi/DH_LOGS OK (already rw)')
-    except Exception:
-        log('boot log export skipped: %s' % sys.exc_info()[1])
+    """Disabled for FAT32 SD safety (R1.4.2): ONLY parked AppUpgrade writes to /navi (LOGS_EXPORT)."""
+    return
 
 def write_op_snapshot(first_boot=False):
     """Write lightweight operational snapshot to /rw_data/aahu/op-latest.log (NEVER writes /navi while driving)."""

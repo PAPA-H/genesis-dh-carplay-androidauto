@@ -607,6 +607,9 @@ static struct {
     int (*interrupt_transfer)(libusb_device_handle *, uint8_t, uint8_t *, int, int *, unsigned);
     int (*get_string_descriptor_ascii)(libusb_device_handle *, uint8_t, uint8_t *, int);
     libusb_device *(*get_device)(libusb_device_handle *);
+    void (*exit)(libusb_context *);
+    uint8_t (*get_bus_number)(libusb_device *);
+    uint8_t (*get_device_address)(libusb_device *);
 } U;
 
 static libusb_context *uctx = NULL;
@@ -625,8 +628,79 @@ static int usb_load(void)
     SYM(claim_interface); SYM(release_interface); SYM(set_interface_alt_setting);
     SYM(control_transfer); SYM(bulk_transfer); SYM(interrupt_transfer); SYM(get_string_descriptor_ascii); SYM(get_device);
 #undef SYM
+    *(void **)&U.exit = dlsym(U.so, "libusb_exit");
+    *(void **)&U.get_bus_number = dlsym(U.so, "libusb_get_bus_number");
+    *(void **)&U.get_device_address = dlsym(U.so, "libusb_get_device_address");
     if (U.init(&uctx) != 0) { wc_log("libusb_init failed"); return -1; }
     return 0;
+}
+
+static void usb_reinit_ctx(void)
+{
+    if (!U.so || !U.exit || !U.init) return;
+    if (uctx) {
+        U.exit(uctx);
+        uctx = NULL;
+    }
+    int rc = U.init(&uctx);
+    wc_log("libusb context refreshed (rc=%d)", rc);
+}
+
+static int read_sysfs_line(const char *path, char *out, size_t sz)
+{
+    out[0] = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    if (fgets(out, (int)sz, f)) {
+        char *nl = strpbrk(out, "\r\n");
+        if (nl) *nl = 0;
+    }
+    fclose(f);
+    return out[0] ? 0 : -1;
+}
+
+/* Inspect /sys/bus/usb/devices directly (independent of libusb cache) to detect Apple iPhone & /dev/bus/usb node */
+static int sysfs_apple_info(char *out, size_t sz)
+{
+    if (out && sz) out[0] = 0;
+    DIR *d = opendir("/sys/bus/usb/devices");
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' || strchr(de->d_name, ':')) continue;
+        char p[192], vid[16], pid[16];
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/idVendor", de->d_name);
+        if (read_sysfs_line(p, vid, sizeof vid) != 0) continue;
+        if (strcasecmp(vid, "05ac") != 0) continue;
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/idProduct", de->d_name);
+        if (read_sysfs_line(p, pid, sizeof pid) != 0) continue;
+        unsigned long pn = strtoul(pid, NULL, 16);
+        if (pn < APPLE_PID_MIN || pn > APPLE_PID_MAX) continue;
+        char bus[16] = "?", dev[16] = "?", cfg[16] = "?", ncfg[16] = "?";
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/busnum", de->d_name);
+        read_sysfs_line(p, bus, sizeof bus);
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/devnum", de->d_name);
+        read_sysfs_line(p, dev, sizeof dev);
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/bConfigurationValue", de->d_name);
+        read_sysfs_line(p, cfg, sizeof cfg);
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/bNumConfigurations", de->d_name);
+        read_sysfs_line(p, ncfg, sizeof ncfg);
+        int bnum = atoi(bus), dnum = atoi(dev);
+        char devnode[64], procnode[64];
+        snprintf(devnode, sizeof devnode, "/dev/bus/usb/%03d/%03d", bnum, dnum);
+        snprintf(procnode, sizeof procnode, "/proc/bus/usb/%03d/%03d", bnum, dnum);
+        int has_dev = (bnum > 0 && dnum > 0 && access(devnode, F_OK) == 0);
+        int has_proc = (bnum > 0 && dnum > 0 && access(procnode, F_OK) == 0);
+        if (out && sz) {
+            snprintf(out, sz, "sysfs=%s %s:%s bus=%s dev=%s cfg=%s/%s devnode=%d procnode=%d",
+                     de->d_name, vid, pid, bus, dev, cfg, ncfg, has_dev, has_proc);
+        }
+        found = 1;
+        break;
+    }
+    closedir(d);
+    return found;
 }
 
 static int usb_bulk_write_16k(libusb_device_handle *h, uint8_t ep, const uint8_t *buf, size_t len, unsigned tmo_ms)
@@ -756,25 +830,65 @@ static void detach_active_config_drivers(libusb_device_handle *h)
     U.free_config_descriptor(cd);
 }
 
-static libusb_device_handle *open_apple_usb(const char *match_serial, char *out_serial, size_t ser_sz, struct libusb_device_descriptor *out_dd)
+static libusb_device_handle *open_apple_usb_ex(const char *match_serial, char *out_serial, size_t ser_sz,
+                                               struct libusb_device_descriptor *out_dd, int log_diag)
 {
+    if (!uctx) return NULL;
     libusb_device **list = NULL;
     ssize_t cnt = U.get_device_list(uctx, &list);
-    if (cnt < 0 || !list) return NULL;
+    if (cnt < 0 || !list) {
+        if (log_diag) wc_log("usb-diag: libusb_get_device_list rc=%ld", (long)cnt);
+        return NULL;
+    }
+    int apple_cnt = 0;
+    for (ssize_t i = 0; i < cnt; i++) {
+        struct libusb_device_descriptor dd;
+        if (U.get_device_descriptor(list[i], &dd) == 0 &&
+            dd.idVendor == APPLE_VID && dd.idProduct >= APPLE_PID_MIN && dd.idProduct <= APPLE_PID_MAX) {
+            apple_cnt++;
+        }
+    }
+    if (log_diag && apple_cnt == 0) {
+        wc_log("usb-diag: libusb sees %ld total devs, 0 Apple (05ac:1290..12af)", (long)cnt);
+    }
     libusb_device_handle *res = NULL;
     for (ssize_t i = 0; i < cnt; i++) {
         struct libusb_device_descriptor dd;
         if (U.get_device_descriptor(list[i], &dd) != 0) continue;
         if (dd.idVendor != APPLE_VID || dd.idProduct < APPLE_PID_MIN || dd.idProduct > APPLE_PID_MAX) continue;
+        unsigned bnum = U.get_bus_number ? U.get_bus_number(list[i]) : 0;
+        unsigned dnum = U.get_device_address ? U.get_device_address(list[i]) : 0;
         libusb_device_handle *h = NULL;
-        if (U.open(list[i], &h) != 0 || !h) continue;
-        char ser[128] = "";
-        if (dd.iSerialNumber) {
-            U.get_string_descriptor_ascii(h, dd.iSerialNumber, (uint8_t *)ser, (int)sizeof(ser) - 1);
-        }
-        if (match_serial && match_serial[0] && (!ser[0] || strcmp(match_serial, ser) != 0)) {
-            U.close(h);
+        int orc = U.open(list[i], &h);
+        if (orc != 0 || !h) {
+            if (log_diag) wc_log("usb-diag: open %04x:%04x bus=%u addr=%u failed rc=%d",
+                                 dd.idVendor, dd.idProduct, bnum, dnum, orc);
             continue;
+        }
+        char ser[128] = "";
+        int src = 0;
+        if (dd.iSerialNumber) {
+            src = U.get_string_descriptor_ascii(h, dd.iSerialNumber, (uint8_t *)ser, (int)sizeof(ser) - 1);
+            if (src > 0 && src < (int)sizeof(ser)) ser[src] = 0;
+        }
+        if (match_serial && match_serial[0]) {
+            if (ser[0]) {
+                if (strcmp(match_serial, ser) != 0) {
+                    if (log_diag) wc_log("usb-diag: serial mismatch on bus=%u addr=%u", bnum, dnum);
+                    U.close(h);
+                    continue;
+                }
+            } else if (apple_cnt == 1) {
+                /* Transient serial string read failure during re-enumeration on sole Apple device: accept it! */
+                wc_log("usb-diag: serial read rc=%d on sole Apple bus=%u addr=%u (ncfg=%d) -> accepting",
+                       src, bnum, dnum, dd.bNumConfigurations);
+                snprintf(ser, sizeof ser, "%s", match_serial);
+            } else {
+                if (log_diag) wc_log("usb-diag: serial read rc=%d on bus=%u addr=%u (apple_cnt=%d)",
+                                     src, bnum, dnum, apple_cnt);
+                U.close(h);
+                continue;
+            }
         }
         if (out_serial && ser_sz) snprintf(out_serial, ser_sz, "%s", ser);
         if (out_dd) *out_dd = dd;
@@ -785,8 +899,15 @@ static libusb_device_handle *open_apple_usb(const char *match_serial, char *out_
     return res;
 }
 
+static libusb_device_handle *open_apple_usb(const char *match_serial, char *out_serial, size_t ser_sz, struct libusb_device_descriptor *out_dd)
+{
+    return open_apple_usb_ex(match_serial, out_serial, ser_sz, out_dd, 0);
+}
+
 static int apple_usb_present(void)
 {
+    if (sysfs_apple_info(NULL, 0)) return 1;
+    if (!uctx) return 0;
     libusb_device **list = NULL;
     ssize_t cnt = U.get_device_list(uctx, &list);
     if (cnt < 0 || !list) return 0;
@@ -1227,13 +1348,24 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     wc_log("direct iPhone opened: %04x:%04x serial=%s orig_cfg=%d", dd.idVendor, dd.idProduct, mser, orig_cfg);
     wc_set_status("FOUND iPhone %04x:%04x cfg=%d", dd.idVendor, dd.idProduct, orig_cfg);
 
-    /* Never switch phone USB mode if MFi credentials are missing (unless --probe-once or --probe-i2c diagnostic) */
-    int diag_probe = (!wc_mfi_is_ready(mfi) && (probe_once || probe_i2c_opt));
+    /* Re-probe onboard MFi chip on iPhone connect if startup probe hit transient EIO (AppMediaPlayer contention / sleep) */
+    if (!wc_mfi_is_ready(mfi) && probe_i2c_opt) {
+        for (int mp = 0; mp < 3 && !wc_mfi_is_ready(mfi) && g_running; mp++) {
+            wc_log("MFi not ready on connect -> retrying I2C probe (%d/3)", mp + 1);
+            wc_mfi_probe_i2c(mfi);
+            if (!wc_mfi_is_ready(mfi)) usleep(500000);
+        }
+    }
+
+    /* NEVER enter diag_probe or send wIndex=4 in live mode when MFi is not ready!
+     * (Sending wIndex=4 without MFi shows an unanswerable "Allow CarPlay" prompt on iPhone!) */
+    int diag_probe = (probe_once || auth_only_opt);
     if (!wc_mfi_is_ready(mfi) && !diag_probe) {
-        wc_log("MFi credentials not provisioned -> skipping wIndex=4 switch (add WC_INSTALL/mfi/accessory.p7b + accessory.pk8)");
-        wc_set_status("NEED_MFI iPhone=%04x:%04x", dd.idVendor, dd.idProduct);
+        wc_log("MFi I2C/SW not ready -> skipping wIndex=4 switch (will retry in 3s)");
+        wc_set_status("RETRY_MFI iPhone=%04x:%04x", dd.idVendor, dd.idProduct);
         U.close(h);
-        return 1;
+        for (int w = 0; w < 30 && g_running; w++) usleep(100000);
+        return 0;
     }
 
     uint8_t cur_mode[4];
@@ -1278,10 +1410,31 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         g_w4_stall_retries = 0;
         switched_w4 = 1;
 
-        for (int w = 0; w < 40 && g_running; w++) {
+        int opened_after_w4 = 0;
+        int sysfs_seen = 0;
+        /* Wait up to 30s (120 x 250ms) so user has time to tap "Allow CarPlay" on iPhone,
+         * and refresh libusb context every 2.5s whenever sysfs sees the phone but libusb does not! */
+        for (int w = 0; w < 120 && g_running; w++) {
             usleep(250000);
-            h = open_apple_usb(serial, NULL, 0, &dd);
-            if (!h) continue;
+            int do_diag = (w == 4 || (w > 0 && (w % 10) == 0));
+            h = open_apple_usb_ex(serial, NULL, 0, &dd, do_diag);
+            if (!h) {
+                if (do_diag) {
+                    char sinfo[256];
+                    int sp = sysfs_apple_info(sinfo, sizeof sinfo);
+                    if (sp) {
+                        sysfs_seen = 1;
+                        wc_log("post-w4 wait %dms: %s (libusb miss -> refreshing ctx)", (w + 1) * 250, sinfo);
+                        usb_reinit_ctx();
+                        h = open_apple_usb_ex(serial, NULL, 0, &dd, 1);
+                    } else {
+                        wc_log("post-w4 wait %dms: iPhone not in sysfs", (w + 1) * 250);
+                        if (w >= 40) break; /* Gone from sysfs >10s -> stop waiting */
+                    }
+                }
+                if (!h) continue;
+            }
+            opened_after_w4 = 1;
             int ac = -1;
             U.get_configuration(h, &ac);
             if (scan_apple_configs(U.get_device(h), &dd, ac, &cfg) == 0) {
@@ -1291,10 +1444,16 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             U.close(h);
             h = NULL;
         }
+        if (!already_cp) {
+            char sinfo[256];
+            int sp = sysfs_apple_info(sinfo, sizeof sinfo);
+            wc_log("post-w4 result: opened=%d sysfs_seen=%d sysfs_now=%d (%s) running=%d",
+                   opened_after_w4, sysfs_seen, sp, sp ? sinfo : "none", g_running);
+        }
     }
 
     if (!h || !already_cp) {
-        wc_log("No non-Valeria CarPlay config (usbmux + CDC-NCM) found after wIndex=4 (running=%d)", g_running);
+        wc_log("CarPlay config bring-up failed after wIndex=4 (h=%p already_cp=%d running=%d)", (void *)h, already_cp, g_running);
         restore_stock_udev_if_auth_only();
         if (switched_w4 || h) handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
         if (h) U.close(h);
@@ -1710,14 +1869,17 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.0 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.2 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 
     wc_mfi_t mfi;
     wc_mfi_init(&mfi);
     if (probe_i2c_opt) {
-        wc_mfi_probe_i2c(&mfi);
+        for (int mp = 0; mp < 3 && !wc_mfi_is_ready(&mfi) && g_running; mp++) {
+            wc_mfi_probe_i2c(&mfi);
+            if (!wc_mfi_is_ready(&mfi) && !probe_i2c_only) usleep(1000000);
+        }
     } else {
         wc_log("MFi I2C probe skipped (set WC_PROBE_I2C=1 or --probe-i2c to enable)");
     }

@@ -3400,7 +3400,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.2 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4437,6 +4437,10 @@ def main():
                 if vr_intercept_active:
                     if cur_vr_wins:
                         vr_intercept_ts = now_vr
+                        # Keep CarPlay/AA video raised above stock AppVR if AppVR re-raises itself!
+                        if (not camera_up) and state['ui_shown'] and real_video and real_video_viewable and (not real_video_top):
+                            libx.XMapRaised(dpy, real_video)
+                            real_video_top = True
                     elif not (0.0 <= now_vr - vr_intercept_ts <= 12.0):
                         vr_intercept_active = False
                 with _vr_lock:
