@@ -111,9 +111,12 @@ function Apply-Offroute([string]$Root, [bool]$WithDiag) {
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Yellow
-    Write-Host "  [필수 차량 설정] 순정 내비 메뉴에서 아래 항목을 꺼주세요!" -ForegroundColor Yellow
-    Write-Host "  내비게이션 설정 -> 경로 설정 -> 교통 정보 반영 자동 재탐색: OFF" -ForegroundColor White
-    Write-Host "  (주의: 실제 3G 완전 음영에서 이탈 시 최대 10초 후 로컬 재탐색)" -ForegroundColor Gray
+    Write-Host "  [권장 차량 설정] 순정 내비 메뉴에서 아래 2가지를 구분해 설정하세요!" -ForegroundColor Yellow
+    Write-Host "  1) 주기적 자동 재탐색 (5분 블루링크 재탐색) : ON 유지" -ForegroundColor Green
+    Write-Host "  2) 로컬 경로 옵션(추천경로)의 교통정보 반영 : OFF" -ForegroundColor White
+    Write-Host "     -> 3G 정상 구간: 블루링크 5분 자동 재탐색 정상 동작" -ForegroundColor Gray
+    Write-Host "     -> 3G 음영 구간: 로컬(TPEG) 덮어쓰기 폴백만 차단, 기존 경로 유지" -ForegroundColor Gray
+    Write-Host "  (참고: 완전 3G 음영에서 경로 이탈 시 최대 20초 후 로컬 재탐색)" -ForegroundColor Gray
     Write-Host "============================================================" -ForegroundColor Yellow
 }
 
@@ -155,7 +158,7 @@ if ($Action -eq 'remove') { Remove-Fix $sd; Show-Status $sd; exit 0 }
 
 Show-Status $sd
 Write-Host ""
-Write-Host "  [1] Bluelink 경로 유지 패치 적용 (DATA\OFFROUTE.txt = 10/300)"
+Write-Host "  [1] Bluelink 경로 유지 패치 적용 (DATA\OFFROUTE.txt = 20/300)"
 Write-Host "  [2] 패치 적용 + 3G 음영 정밀 진단 로거 활성화 (enable-bluelink-diag)"
 Write-Host "  [3] 패치 제거 / OFFROUTE.txt 순정 복원"
 Write-Host "  [4] 종료"
