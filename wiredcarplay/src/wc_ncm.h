@@ -30,7 +30,9 @@ typedef struct {
     uint8_t  rto_cnt;
     uint64_t created_ms;
     uint64_t tx_last_ms;
+    uint64_t close_expire_ms;
     int established;
+    int closing;
     size_t tx_unacked;
     size_t tx_sent;
     uint8_t tx_buf[WC_TCP_TX_WIN];
@@ -64,6 +66,7 @@ typedef struct {
     uint32_t rx_other_cnt;  /* Other EtherType or IPv6 Next-Header packets */
     uint32_t rx_drop_cnt;   /* Truncated/invalid Ethernet or IPv6 frames */
     uint32_t diag_logs;
+    uint32_t unknown_tcp_logs;
     uint32_t tx_ok_cnt;
     uint32_t tx_err_cnt;
     uint32_t ooo_tcp_cnt;

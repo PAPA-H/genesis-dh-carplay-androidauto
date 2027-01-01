@@ -38,14 +38,18 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 
 extern char **environ;
 
 volatile int g_running = 1;
 static volatile int g_video_shown = 0; /* FAIL CLOSED until xwin_thread verifies !AppCamera && DHSwitchHostWC! */
-static volatile int g_vid_hide_req = 0; /* Set BEFORE g_vid.lock by xwin_thread for instant <=20ms AppCamera abort */
-static volatile int g_vid_close_req = 0; /* Set on unexpected RTSP :7000 close to stop frozen video outside g_sess_lock */
+static volatile int g_vid_hide_req = 0; /* Set BEFORE g_vq_lock by xwin_thread for instant AppCamera abort */
+static volatile int g_vid_close_pend = 0; /* Edge trigger from NCM RTSP close -> NCM loop calls vid_signal_session_close() */
+static int g_vid_close_req = 0; /* Protected by g_vq_lock */
+static int g_vid_prewarm_req = 0; /* Protected by g_vq_lock */
+static int g_vid_pipe_open = 0; /* Protected by g_vq_lock */
 static volatile int g_wait_idr = 1;
 static volatile int g_need_kf = 0;
 static volatile int g_night_mode = 0;
@@ -168,9 +172,98 @@ static volatile int g_mix_off_pending = 0;
 static uint64_t g_aud_last_ms = 0;
 static int g_aud_sr = 0;
 static int g_aud_ch = 0;
-static int g_vid_drop_streak = 0;
 static int g_w4_stall_retries = 0;
 static int g_cfg_theft_retries = 0;
+
+/* ---------- Async Bounded Video Writer Queue (NEVER blocks NCM USB RX or g_sess_lock!) ---------- */
+#define VID_Q_CAP       12
+#define VID_Q_MAX_BYTES (2 * 1024 * 1024)
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    int is_idr;
+    uint32_t gen;
+} vid_frame_t;
+
+static pthread_mutex_t g_vq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_vq_cond = PTHREAD_COND_INITIALIZER;
+static vid_frame_t g_vq[VID_Q_CAP];
+static int g_vq_head = 0, g_vq_tail = 0, g_vq_cnt = 0;
+static size_t g_vq_bytes = 0;
+static uint32_t g_vid_gen = 1;
+static pid_t g_vid_active_pid = -1;
+static uint32_t g_vid_q_drops = 0;
+
+static void vid_q_drop_all_locked(void)
+{
+    while (g_vq_cnt > 0) {
+        free(g_vq[g_vq_head].data);
+        g_vq[g_vq_head].data = NULL;
+        g_vq[g_vq_head].len = 0;
+        g_vq_head = (g_vq_head + 1) % VID_Q_CAP;
+        g_vq_cnt--;
+    }
+    g_vq_head = g_vq_tail = 0;
+    g_vq_bytes = 0;
+}
+
+static void vid_blacklist_mixvideo_if_active(const char *reason)
+{
+    char dec[32] = "";
+    FILE *rf = fopen("/tmp/cp-active-dec", "r");
+    if (!rf) return;
+    if (fgets(dec, sizeof dec, rf)) {
+        char *nl = strpbrk(dec, "\r\n");
+        if (nl) *nl = 0;
+    }
+    fclose(rf);
+    if (strcmp(dec, "mixvideo") != 0) return;
+    FILE *wf = fopen("/tmp/cp-mixvideo-failed.tmp", "w");
+    if (wf) {
+        int ok = (fprintf(wf, "%s\n", reason ? reason : "dhwc_stall") > 0);
+        int frc = fclose(wf);
+        if (ok && frc == 0) (void)rename("/tmp/cp-mixvideo-failed.tmp", "/tmp/cp-mixvideo-failed");
+        else unlink("/tmp/cp-mixvideo-failed.tmp");
+    }
+    wc_log("MixVideo backend failed (%s) -> blacklisted for boot, falling back to dh-h264dec", reason ? reason : "stall");
+}
+
+/* Instant non-blocking hide signal from xwin_thread / session teardown (writer thread owns pipe reaping!) */
+static void vid_signal_hide(int set_not_shown)
+{
+    g_vid_hide_req = 1;
+    pthread_mutex_lock(&g_vq_lock);
+    if (set_not_shown) g_video_shown = 0;
+    g_vid_gen++;
+    g_wait_idr = 1;
+    g_vid_prewarm_req = 0;
+    vid_q_drop_all_locked();
+    pid_t p = g_vid_active_pid;
+    pthread_cond_broadcast(&g_vq_cond);
+    pthread_mutex_unlock(&g_vq_lock);
+    if (p > 0) {
+        kill(-p, SIGTERM);
+        kill(p, SIGTERM);
+    }
+}
+
+static void vid_signal_session_close(void)
+{
+    pthread_mutex_lock(&g_vq_lock);
+    g_vid_close_req = 1;
+    g_vid_gen++;
+    g_wait_idr = 1;
+    g_vid_prewarm_req = 0;
+    vid_q_drop_all_locked();
+    pid_t p = g_vid_active_pid;
+    pthread_cond_broadcast(&g_vq_cond);
+    pthread_mutex_unlock(&g_vq_lock);
+    if (p > 0) {
+        kill(-p, SIGTERM);
+        kill(p, SIGTERM);
+    }
+}
 
 /* ---------- Zero-Race Apple USB Bus + Device Node Locking & drivers_autoprobe Guard ---------- */
 #define WC_ORIG_PERMS_PATH "/tmp/dhwc-usb-orig-perms.txt"
@@ -455,38 +548,259 @@ static void mix_set(int on)
 static void live_video_cb(void *ctx, const uint8_t *annexb, size_t len, int is_idr)
 {
     (void)ctx;
-    if (!video_cmd) return;
-    pthread_mutex_lock(&g_vid.lock);
-    int shown = g_video_shown && !g_vid_hide_req;
-    int need_idr = g_wait_idr;
-    if (shown && need_idr && is_idr) {
+    if (!video_cmd || !annexb || !len || len > VID_Q_MAX_BYTES) return;
+    uint8_t *copy = NULL;
+    pthread_mutex_lock(&g_vq_lock);
+    if (!g_video_shown || g_vid_hide_req) {
+        pthread_mutex_unlock(&g_vq_lock);
+        return;
+    }
+    if (g_wait_idr) {
+        if (!is_idr) {
+            pthread_mutex_unlock(&g_vq_lock);
+            return;
+        }
         g_wait_idr = 0;
-        need_idr = 0;
     }
-    pthread_mutex_unlock(&g_vid.lock);
-    if (!shown || need_idr) return;
-    /* Give IDR keyframes 400ms (Atom decoder spawn + large IDR), P-frames 200ms; AppCamera aborts in <=20ms via g_vid_hide_req */
-    int wrc = pipe_write_nb(&g_vid, video_cmd, annexb, len, is_idr ? 400 : 200, 1);
-    if (wrc == 0) {
-        pthread_mutex_lock(&g_vid.lock);
-        g_vid_drop_streak = 0;
-        pthread_mutex_unlock(&g_vid.lock);
-    } else {
-        /* Any partial/dropped frame forces wait for next clean IDR keyframe + requests forceKeyFrame! */
-        int restart_dec = 0;
-        pthread_mutex_lock(&g_vid.lock);
-        g_wait_idr = 1;
-        if (wrc == 1 && ++g_vid_drop_streak >= 5) {
-            g_vid_drop_streak = 0;
-            restart_dec = 1;
-        }
-        pthread_mutex_unlock(&g_vid.lock);
-        if (restart_dec) {
-            wc_log("video decoder stalled (5 consecutive write timeouts) -> restarting sink");
-            pipe_close(&g_vid);
-        }
+    if (g_vq_cnt >= VID_Q_CAP || g_vq_bytes + len > VID_Q_MAX_BYTES) {
+        vid_q_drop_all_locked();
+        g_vid_q_drops++;
         g_need_kf = 1;
+        if (!is_idr) {
+            g_wait_idr = 1;
+            pthread_mutex_unlock(&g_vq_lock);
+            return;
+        }
     }
+    uint32_t gen = g_vid_gen;
+    pthread_mutex_unlock(&g_vq_lock);
+
+    copy = malloc(len);
+    if (!copy) {
+        g_need_kf = 1;
+        return;
+    }
+    memcpy(copy, annexb, len);
+
+    pthread_mutex_lock(&g_vq_lock);
+    if (!g_video_shown || g_vid_hide_req || gen != g_vid_gen) {
+        pthread_mutex_unlock(&g_vq_lock);
+        free(copy);
+        return;
+    }
+    if (g_vq_cnt >= VID_Q_CAP || g_vq_bytes + len > VID_Q_MAX_BYTES) {
+        vid_q_drop_all_locked();
+        g_vid_q_drops++;
+        g_need_kf = 1;
+        if (!is_idr) {
+            g_wait_idr = 1;
+            pthread_mutex_unlock(&g_vq_lock);
+            free(copy);
+            return;
+        }
+    }
+    g_vq[g_vq_tail].data = copy;
+    g_vq[g_vq_tail].len = len;
+    g_vq[g_vq_tail].is_idr = is_idr;
+    g_vq[g_vq_tail].gen = gen;
+    g_vq_tail = (g_vq_tail + 1) % VID_Q_CAP;
+    g_vq_cnt++;
+    g_vq_bytes += len;
+    pthread_cond_signal(&g_vq_cond);
+    pthread_mutex_unlock(&g_vq_lock);
+}
+
+static void *vid_writer_thread(void *arg)
+{
+    (void)arg;
+    int first_drain_seen = 0;
+    uint64_t total_written = 0;
+    uint64_t spawn_ms = 0;
+
+    while (g_running) {
+        vid_frame_t fr = { NULL, 0, 0, 0 };
+        int do_close = 0, do_prewarm = 0;
+
+        pthread_mutex_lock(&g_vq_lock);
+        while (g_running && g_vq_cnt == 0 && !g_vid_close_req && !g_vid_prewarm_req &&
+               !(g_vid_pipe_open && (!g_video_shown || g_vid_hide_req))) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&g_vq_cond, &g_vq_lock, &ts);
+        }
+        if (!g_running) {
+            pthread_mutex_unlock(&g_vq_lock);
+            break;
+        }
+        if (g_vid_close_req || !g_video_shown || g_vid_hide_req) {
+            g_vid_close_req = 0;
+            g_vid_prewarm_req = 0;
+            vid_q_drop_all_locked();
+            do_close = 1;
+        } else if (g_vq_cnt > 0) {
+            fr = g_vq[g_vq_head];
+            g_vq[g_vq_head].data = NULL;
+            g_vq[g_vq_head].len = 0;
+            g_vq_head = (g_vq_head + 1) % VID_Q_CAP;
+            g_vq_cnt--;
+            g_vq_bytes -= fr.len;
+        } else if (g_vid_prewarm_req) {
+            g_vid_prewarm_req = 0;
+            do_prewarm = 1;
+        }
+        pthread_mutex_unlock(&g_vq_lock);
+
+        if (do_close) {
+            /* Intentional close (AppCamera / HOME / session end) -> NEVER blacklist MixVideo! */
+            pthread_mutex_lock(&g_vq_lock);
+            g_vid_active_pid = -1;
+            g_vid_pipe_open = 0;
+            pthread_mutex_unlock(&g_vq_lock);
+            pipe_close(&g_vid);
+            first_drain_seen = 0;
+            total_written = 0;
+            spawn_ms = 0;
+            continue;
+        }
+
+        if ((do_prewarm || fr.data) && g_vid.fd < 0 && video_cmd && video_cmd[0]) {
+            int ok_spawn = 0;
+            pthread_mutex_lock(&g_vid.lock);
+            if (g_video_shown && !g_vid_hide_req && pipe_ensure_locked(&g_vid, video_cmd) == 0) {
+                ok_spawn = 1;
+            }
+            pid_t new_pid = g_vid.pid;
+            pthread_mutex_unlock(&g_vid.lock);
+            if (ok_spawn) {
+                pthread_mutex_lock(&g_vq_lock);
+                g_vid_active_pid = new_pid;
+                g_vid_pipe_open = 1;
+                pthread_mutex_unlock(&g_vq_lock);
+                first_drain_seen = 0;
+                total_written = 0;
+                spawn_ms = wc_mono_ms();
+            }
+        }
+
+        if (!fr.data) continue;
+
+        /* Verify generation & visibility before writing; also if pipe failed to spawn, drop & wait IDR */
+        pthread_mutex_lock(&g_vq_lock);
+        int valid = (g_video_shown && !g_vid_hide_req && fr.gen == g_vid_gen && g_vid.fd >= 0);
+        pthread_mutex_unlock(&g_vq_lock);
+        if (!valid) {
+            free(fr.data);
+            if (g_vid.fd < 0) {
+                pthread_mutex_lock(&g_vq_lock);
+                g_wait_idr = 1;
+                pthread_mutex_unlock(&g_vq_lock);
+                g_need_kf = 1;
+            }
+            continue;
+        }
+
+        /* Write full Annex-B frame preserving exact partial-write offset; never hold g_vq_lock across I/O! */
+        size_t off = 0;
+        uint64_t last_prog_ms = wc_mono_ms();
+        int sink_dead = 0, sink_stalled = 0, aborted_hide = 0;
+        while (off < fr.len && g_running) {
+            pthread_mutex_lock(&g_vq_lock);
+            int hide_now = (!g_video_shown || g_vid_hide_req || fr.gen != g_vid_gen);
+            pthread_mutex_unlock(&g_vq_lock);
+            if (hide_now) { aborted_hide = 1; break; }
+
+            ssize_t w = write(g_vid.fd, fr.data + off, fr.len - off);
+            if (w > 0) {
+                off += (size_t)w;
+                total_written += (uint64_t)w;
+                last_prog_ms = wc_mono_ms();
+                if (!first_drain_seen && total_written > 262144ULL) first_drain_seen = 1;
+                continue;
+            }
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                uint64_t now = wc_mono_ms();
+                /* Cold-start grace: 12s until decoder drains pipe once (MixVideo/EMGD init); 3s after steady! */
+                uint64_t limit_ms = first_drain_seen ? 3000ULL : 12000ULL;
+                uint64_t ref_ms = first_drain_seen ? last_prog_ms : (spawn_ms ? spawn_ms : last_prog_ms);
+                if (now >= ref_ms && (now - ref_ms >= limit_ms)) {
+                    sink_stalled = 1;
+                    break;
+                }
+                struct pollfd pfd = { g_vid.fd, POLLOUT, 0 };
+                int pr = poll(&pfd, 1, 20);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    sink_dead = 1;
+                    break;
+                }
+                if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
+                    sink_dead = 1;
+                    break;
+                }
+                continue;
+            }
+            sink_dead = 1;
+            break;
+        }
+        free(fr.data);
+
+        if (!aborted_hide && !sink_dead && !sink_stalled && !first_drain_seen && g_vid.fd >= 0) {
+            int qbytes = -1;
+            if (ioctl(g_vid.fd, FIONREAD, &qbytes) == 0 && qbytes == 0) {
+                first_drain_seen = 1;
+            }
+        }
+
+        if (aborted_hide) {
+            pthread_mutex_lock(&g_vq_lock);
+            g_vid_active_pid = -1;
+            g_vid_pipe_open = 0;
+            pthread_mutex_unlock(&g_vq_lock);
+            pipe_close(&g_vid);
+            first_drain_seen = 0;
+            total_written = 0;
+            spawn_ms = 0;
+        } else if (sink_dead || sink_stalled) {
+            pthread_mutex_lock(&g_vq_lock);
+            int still_shown = (g_video_shown && !g_vid_hide_req && fr.gen == g_vid_gen);
+            g_vid_active_pid = -1;
+            g_vid_pipe_open = 0;
+            g_wait_idr = 1;
+            vid_q_drop_all_locked();
+            pthread_mutex_unlock(&g_vq_lock);
+
+            if (still_shown) {
+                wc_log("video decoder %s (first_drain=%d written=%lluB) -> restarting sink",
+                       sink_stalled ? "stalled" : "exited unexpectedly",
+                       first_drain_seen, (unsigned long long)total_written);
+                vid_blacklist_mixvideo_if_active(sink_stalled ? "dhwc_mixvideo_stall" : "dhwc_mixvideo_exit");
+            }
+            pipe_close(&g_vid);
+            pthread_mutex_lock(&g_vid.lock);
+            g_vid.fail_streak++;
+            g_vid.next_spawn_ms = wc_mono_ms() + (g_vid.fail_streak >= 3 ? 5000ULL : 500ULL);
+            pthread_mutex_unlock(&g_vid.lock);
+            first_drain_seen = 0;
+            total_written = 0;
+            spawn_ms = 0;
+            g_need_kf = 1;
+        } else {
+            pthread_mutex_lock(&g_vid.lock);
+            g_vid.fail_streak = 0;
+            pthread_mutex_unlock(&g_vid.lock);
+        }
+    }
+
+    pthread_mutex_lock(&g_vq_lock);
+    g_vid_active_pid = -1;
+    g_vid_pipe_open = 0;
+    vid_q_drop_all_locked();
+    pthread_mutex_unlock(&g_vq_lock);
+    pipe_close(&g_vid);
+    return NULL;
 }
 
 static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
@@ -515,14 +829,102 @@ static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
     pipe_write_nb(&g_aud, acmd, pcm, len, 15, 0);
 }
 
-/* ---------- X11 Visibility & AppCamera Safety Monitor (kills decoder immediately on reverse/HOME!) ---------- */
+/* ---------- X11 Visibility, Video Raise & AppCamera Safety Monitor ---------- */
 static int x_ignore_err(void *d, void *e) { (void)d; (void)e; return 0; }
+
+typedef unsigned long wc_xid_t;
+/* Exact 23-field i386 XWindowAttributes ABI (92 bytes, including XID colormap!) */
+typedef struct {
+    int x, y, width, height, bw, depth; void *vis; wc_xid_t root;
+    int cls, bg, wg, bs; unsigned long bp, bpx;
+    int su; wc_xid_t colormap; int mi, map_state;
+    long aem, yem, dnpm; int ovr; void *scr;
+} wc_xwa_t;
+typedef struct { char *res_name, *res_class; } wc_xch_t;
+
+typedef struct {
+    void *(*xopen)(const char *);
+    void *(*xseterr)(int (*)(void *, void *));
+    wc_xid_t (*xroot)(void *);
+    int (*xtree)(void *, wc_xid_t, wc_xid_t *, wc_xid_t *, wc_xid_t **, unsigned *);
+    int (*xattr)(void *, wc_xid_t, wc_xwa_t *);
+    int (*xcls)(void *, wc_xid_t, wc_xch_t *);
+    int (*xfetch)(void *, wc_xid_t, char **);
+    int (*xmapr)(void *, wc_xid_t);
+    int (*xunmap)(void *, wc_xid_t);
+    int (*xsync)(void *, int);
+    int (*xfree)(void *);
+    int (*xclose)(void *);
+} wc_x11_t;
+
+static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
+                          int *cam_up_o, int *host_up_o, int *block_raise_o,
+                          wc_xid_t *video_o, int *vid_view_o, int *vid_top_o)
+{
+    *cam_up_o = 0; *host_up_o = 0; *block_raise_o = 0;
+    *video_o = 0; *vid_view_o = 0; *vid_top_o = 0;
+    wc_xid_t rr = 0, rp = 0, *kids = NULL;
+    unsigned nk = 0;
+    if (!xf->xtree(dpy, root, &rr, &rp, &kids, &nk) || !kids) {
+        *block_raise_o = 1;
+        return -1;
+    }
+    for (unsigned i = 0; i < nk; i++) {
+        wc_xwa_t wa;
+        if (!xf->xattr(dpy, kids[i], &wa)) continue;
+        int viewable = (wa.map_state == 2);
+        char *wname = NULL;
+        int is_video = 0;
+        if (xf->xfetch(dpy, kids[i], &wname) && wname) {
+            /* Match real decoder window ONLY (exclude 1x1 gst-launch-init kickstarter!) */
+            if (strncmp(wname, "gst-launch", 10) == 0 &&
+                strcmp(wname, "gst-launch-init") != 0 &&
+                wa.width >= 320 && wa.height >= 240) {
+                is_video = 1;
+                *video_o = kids[i];
+                *vid_view_o = viewable;
+                *vid_top_o = viewable;
+            }
+            xf->xfree(wname);
+        }
+        if (is_video || !viewable) continue;
+
+        wc_xch_t ch = { NULL, NULL };
+        int has_cls = xf->xcls(dpy, kids[i], &ch);
+        const char *rc = has_cls ? ch.res_class : NULL;
+        const char *rn = has_cls ? ch.res_name : NULL;
+        if ((rc && strcmp(rc, "AppCamera") == 0) || (rn && strcmp(rn, "AppCamera") == 0)) {
+            *cam_up_o = 1;
+            *block_raise_o = 1;
+        }
+        if ((rc && strcmp(rc, "DHSwitchHostWC") == 0) || (rn && strcmp(rn, "DHSwitchHostWC") == 0)) {
+            *host_up_o = 1;
+        }
+        if ((rc && (strcmp(rc, "AppBtPhone") == 0 || strcmp(rc, "AppPhone") == 0 || strcmp(rc, "AppStandBy") == 0)) ||
+            (rn && (strcmp(rn, "AppBtPhone") == 0 || strcmp(rn, "AppPhone") == 0 || strcmp(rn, "AppStandBy") == 0))) {
+            *block_raise_o = 1;
+        }
+        if (wa.width >= disp_w && wa.height >= disp_h) {
+            *vid_top_o = 0;
+            /* Ambiguous/unnamed viewable fullscreen window -> never raise video over it! */
+            if (!has_cls || ((!rc || !rc[0]) && (!rn || !rn[0]))) {
+                *block_raise_o = 1;
+            }
+        }
+        if (has_cls) {
+            if (ch.res_name) xf->xfree(ch.res_name);
+            if (ch.res_class) xf->xfree(ch.res_class);
+        }
+    }
+    xf->xfree(kids);
+    return 0;
+}
 
 static void *xwin_thread(void *arg)
 {
     (void)arg;
     if (no_xwin) {
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 1; pthread_mutex_unlock(&g_vid.lock);
+        pthread_mutex_lock(&g_vq_lock); g_video_shown = 1; g_vid_hide_req = 0; pthread_mutex_unlock(&g_vq_lock);
         return NULL;
     }
     if (!video_cmd) return NULL;
@@ -530,91 +932,111 @@ static void *xwin_thread(void *arg)
     if (!lib) {
         /* FAIL CLOSED for automotive camera safety! */
         wc_log("xwin: libX11 unavailable -> FAIL CLOSED (video disabled)");
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 0; pthread_mutex_unlock(&g_vid.lock);
+        pthread_mutex_lock(&g_vq_lock); g_video_shown = 0; pthread_mutex_unlock(&g_vq_lock);
         return NULL;
     }
-    typedef unsigned long XID;
-    /* Exact 23-field i386 XWindowAttributes ABI (92 bytes, including XID colormap!) */
-    typedef struct {
-        int x, y, width, height, bw, depth; void *vis; XID root;
-        int cls, bg, wg, bs; unsigned long bp, bpx;
-        int su; XID colormap; int mi, map_state;
-        long aem, yem, dnpm; int ovr; void *scr;
-    } XWA;
-    typedef struct { char *res_name, *res_class; } XCH;
-    void *(*xopen)(const char *) = dlsym(lib, "XOpenDisplay");
-    void *(*xseterr)(int (*)(void *, void *)) = dlsym(lib, "XSetErrorHandler");
-    XID (*xroot)(void *) = dlsym(lib, "XDefaultRootWindow");
-    int (*xtree)(void *, XID, XID *, XID *, XID **, unsigned *) = dlsym(lib, "XQueryTree");
-    int (*xattr)(void *, XID, XWA *) = dlsym(lib, "XGetWindowAttributes");
-    int (*xcls)(void *, XID, XCH *) = dlsym(lib, "XGetClassHint");
-    int (*xfree)(void *) = dlsym(lib, "XFree");
-    int (*xclose)(void *) = dlsym(lib, "XCloseDisplay");
-    if (!xopen || !xroot || !xtree || !xattr || !xcls || !xfree) {
+    wc_x11_t xf;
+    memset(&xf, 0, sizeof xf);
+    *(void **)&xf.xopen   = dlsym(lib, "XOpenDisplay");
+    *(void **)&xf.xseterr = dlsym(lib, "XSetErrorHandler");
+    *(void **)&xf.xroot   = dlsym(lib, "XDefaultRootWindow");
+    *(void **)&xf.xtree   = dlsym(lib, "XQueryTree");
+    *(void **)&xf.xattr   = dlsym(lib, "XGetWindowAttributes");
+    *(void **)&xf.xcls    = dlsym(lib, "XGetClassHint");
+    *(void **)&xf.xfetch  = dlsym(lib, "XFetchName");
+    *(void **)&xf.xmapr   = dlsym(lib, "XMapRaised");
+    *(void **)&xf.xunmap  = dlsym(lib, "XUnmapWindow");
+    *(void **)&xf.xsync   = dlsym(lib, "XSync");
+    *(void **)&xf.xfree   = dlsym(lib, "XFree");
+    *(void **)&xf.xclose  = dlsym(lib, "XCloseDisplay");
+    if (!xf.xopen || !xf.xroot || !xf.xtree || !xf.xattr || !xf.xcls ||
+        !xf.xfetch || !xf.xmapr || !xf.xunmap || !xf.xsync || !xf.xfree) {
         wc_log("xwin: missing X11 symbols -> FAIL CLOSED (video disabled)");
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 0; pthread_mutex_unlock(&g_vid.lock);
+        pthread_mutex_lock(&g_vq_lock); g_video_shown = 0; pthread_mutex_unlock(&g_vq_lock);
         return NULL;
     }
-    if (xseterr) xseterr(x_ignore_err);
-    void *dpy = xopen(NULL);
+    if (xf.xseterr) xf.xseterr(x_ignore_err);
+    void *dpy = xf.xopen(NULL);
     if (!dpy) {
         wc_log("xwin: XOpenDisplay failed -> FAIL CLOSED (video disabled; pass --no-xwin on headless bench)");
-        pthread_mutex_lock(&g_vid.lock); g_video_shown = 0; pthread_mutex_unlock(&g_vid.lock);
+        pthread_mutex_lock(&g_vq_lock); g_video_shown = 0; pthread_mutex_unlock(&g_vq_lock);
         return NULL;
     }
     /* On DH car X11, start hidden until DHSwitchHostWC is mapped & AppCamera is absent! */
-    pthread_mutex_lock(&g_vid.lock);
+    pthread_mutex_lock(&g_vq_lock);
     g_video_shown = 0;
     g_wait_idr = 1;
-    pthread_mutex_unlock(&g_vid.lock);
-    XID root = xroot(dpy);
-    wc_log("xwin: watching AppCamera + DHSwitchHostWC (40ms safety cadence)");
+    pthread_mutex_unlock(&g_vq_lock);
+    wc_xid_t root = xf.xroot(dpy);
+    wc_xid_t last_raised_vid = 0;
+    uint64_t last_raise_ms = 0;
+    wc_log("xwin: watching AppCamera + DHSwitchHostWC + gst-launch raise (40ms safety cadence)");
     while (g_running) {
-        XID rr, rp, *kids = NULL; unsigned nk = 0;
-        int cam_up = 0, host_up = 0;
-        if (xtree(dpy, root, &rr, &rp, &kids, &nk) && kids) {
-            for (unsigned i = 0; i < nk; i++) {
-                XWA wa;
-                if (!xattr(dpy, kids[i], &wa) || wa.map_state != 2) continue;
-                XCH ch = { NULL, NULL };
-                if (xcls(dpy, kids[i], &ch)) {
-                    if ((ch.res_class && strcmp(ch.res_class, "AppCamera") == 0) ||
-                        (ch.res_name && strcmp(ch.res_name, "AppCamera") == 0)) cam_up = 1;
-                    if ((ch.res_class && strcmp(ch.res_class, "DHSwitchHostWC") == 0) ||
-                        (ch.res_name && strcmp(ch.res_name, "DHSwitchHostWC") == 0)) host_up = 1;
-                    if (ch.res_name) xfree(ch.res_name);
-                    if (ch.res_class) xfree(ch.res_class);
+        int cam_up = 0, host_up = 0, block_raise = 0, vid_view = 0, vid_top = 0;
+        wc_xid_t video = 0;
+        int s_rc = xwin_scan_once(&xf, dpy, root, &cam_up, &host_up, &block_raise, &video, &vid_view, &vid_top);
+        int want = (s_rc == 0) && (!cam_up) && host_up;
+
+        if (!want) {
+            /* Unmap video window FIRST + XSync so AppCamera is uncovered immediately! */
+            if (video && vid_view) {
+                xf.xunmap(dpy, video);
+                xf.xsync(dpy, 0);
+            }
+            pthread_mutex_lock(&g_vq_lock);
+            int cur_shown = g_video_shown;
+            pthread_mutex_unlock(&g_vq_lock);
+            if (cur_shown) {
+                vid_signal_hide(1);
+                wc_log("xwin: video hidden (%s) -> unmapped + decoder stopped immediately",
+                       cam_up ? "AppCamera" : (s_rc != 0 ? "X11 scan err" : "host unmapped"));
+            }
+        } else {
+            pthread_mutex_lock(&g_vq_lock);
+            int cur_shown = g_video_shown;
+            if (!cur_shown) {
+                g_vid_hide_req = 0;
+                g_wait_idr = 1;
+                g_video_shown = 1;
+                pthread_cond_broadcast(&g_vq_cond);
+            } else {
+                g_vid_hide_req = 0;
+            }
+            pthread_mutex_unlock(&g_vq_lock);
+            if (!cur_shown) {
+                g_need_kf = 1; /* Request immediate IDR keyframe on return from AppCamera/HOME! */
+                last_raised_vid = 0;
+                wc_log("xwin: DHSwitchHostWC active -> video enabled (requesting IDR)");
+            }
+
+            /* Raise real CarPlay video window above stock UI (rate-limited 250ms, camera double-checked!) */
+            uint64_t now = wc_mono_ms();
+            if (video && (!vid_view || !vid_top) && !block_raise && (now - last_raise_ms >= 250ULL)) {
+                int c2 = 0, h2 = 0, b2 = 0, vv2 = 0, vt2 = 0;
+                wc_xid_t v2 = 0;
+                if (xwin_scan_once(&xf, dpy, root, &c2, &h2, &b2, &v2, &vv2, &vt2) == 0 &&
+                    !c2 && h2 && !b2 && v2 == video && (!vv2 || !vt2)) {
+                    xf.xmapr(dpy, video);
+                    xf.xsync(dpy, 0);
+                    last_raise_ms = now;
+                    /* Immediate post-raise AppCamera verify (ZERO 40ms sleep before safety check!) */
+                    int c3 = 0, h3 = 0, b3 = 0, vv3 = 0, vt3 = 0;
+                    wc_xid_t v3 = 0;
+                    if (xwin_scan_once(&xf, dpy, root, &c3, &h3, &b3, &v3, &vv3, &vt3) != 0 || c3 || !h3) {
+                        xf.xunmap(dpy, video);
+                        xf.xsync(dpy, 0);
+                        vid_signal_hide(1);
+                        wc_log("xwin: AppCamera appeared during raise -> unmapped immediately");
+                    } else if (video != last_raised_vid) {
+                        last_raised_vid = video;
+                        wc_log("xwin: raised video window 0x%lx above stock UI", (unsigned long)video);
+                    }
                 }
             }
-            xfree(kids);
-        }
-        int want = (!cam_up) && host_up;
-        /* Set g_vid_hide_req BEFORE taking g_vid.lock so any blocked video write aborts in <=20ms for AppCamera! */
-        if (!want) g_vid_hide_req = 1;
-        pthread_mutex_lock(&g_vid.lock);
-        int cur_shown = g_video_shown;
-        if (!want && cur_shown) {
-            /* Set g_video_shown=0 under g_vid.lock BEFORE reaping so live_video_cb cannot respawn! */
-            g_video_shown = 0;
-            g_wait_idr = 1;
-            g_vid_drop_streak = 0;
-            pthread_mutex_unlock(&g_vid.lock);
-            pipe_close(&g_vid);
-            wc_log("xwin: video hidden (%s) -> decoder stopped immediately", cam_up ? "AppCamera" : "host unmapped");
-        } else if (want && !cur_shown) {
-            g_vid_hide_req = 0;
-            g_wait_idr = 1;
-            g_video_shown = 1;
-            pthread_mutex_unlock(&g_vid.lock);
-            g_need_kf = 1; /* Request immediate IDR keyframe on return from AppCamera/HOME! */
-            wc_log("xwin: DHSwitchHostWC active -> video enabled (requesting IDR)");
-        } else {
-            if (want) g_vid_hide_req = 0;
-            pthread_mutex_unlock(&g_vid.lock);
         }
         usleep(40000);
     }
-    if (xclose) xclose(dpy);
+    if (xf.xclose) xf.xclose(dpy);
     return NULL;
 }
 
@@ -1425,7 +1847,7 @@ static void check_hap_desync_locked(live_sess_t *s)
         close_dependent_streams_locked(s);
         wc_airplay_on_rtsp_close(&s->ap);
         if (cid >= 0) wc_ncm_tcp_close(&s->ncm, cid);
-        if (was_streaming) g_vid_close_req = 1;
+        if (was_streaming) g_vid_close_pend = 1;
     }
     if (s->event_tx_desync) {
         int cid = s->event_conn_id;
@@ -1485,7 +1907,7 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
             wc_airplay_on_rtsp_close(&s->ap);
             if (was_streaming) {
                 wc_log("AirPlay RTSP :7000 closed without TEARDOWN -> session ended");
-                g_vid_close_req = 1;
+                g_vid_close_pend = 1;
             }
         }
     } else if (dport == s->ap.event_port) {
@@ -1512,9 +1934,9 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
             s->video_conn_id = -1;
         }
         s->ap.vid_rx_buf.n = 0;
-        pthread_mutex_lock(&g_vid.lock);
+        pthread_mutex_lock(&g_vq_lock);
         g_wait_idr = 1;
-        pthread_mutex_unlock(&g_vid.lock);
+        pthread_mutex_unlock(&g_vq_lock);
         g_need_kf = 1;
     }
 }
@@ -2296,6 +2718,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             uint64_t ncm_start_ms = wc_mono_ms();
             uint64_t last_mdns = 0;
             uint64_t link_up_t0 = 0;
+            uint64_t ident_ok_ms = 0;
+            int link_down_explicit = 0;
             int mdns_burst_idx = 0;
             static const uint16_t mdns_burst_offs[4] = { 0, 150, 400, 900 };
             uint64_t last_timing = ncm_start_ms;
@@ -2400,12 +2824,29 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                         uint16_t wlen = rd_le16(intbuf + 6);
                         wc_log("CDC-NCM INT notify (%dB): type=0x%02x notif=0x%02x wVal=%u wIdx=%u wLen=%u",
                                ix, intbuf[0], intbuf[1], wval, widx, wlen);
-                        if (intbuf[0] == 0xA1 && intbuf[1] == 0x00) {
+                        if (intbuf[0] == 0xA1 && intbuf[1] == 0x00 &&
+                            (widx == (uint16_t)cfg.ncm_ctrl_if || widx == (uint16_t)cfg.ncm_data_if)) {
+                            int was_up = sess->ncm_link_up;
                             sess->ncm_link_up = (wval == 1) ? 1 : 0;
+                            if (wval == 1) {
+                                link_down_explicit = 0;
+                                if (!was_up) {
+                                    link_up_t0 = now;
+                                    mdns_burst_idx = 0;
+                                    last_mdns = 0;
+                                }
+                            } else {
+                                link_down_explicit = 1;
+                                link_up_t0 = 0;
+                                mdns_burst_idx = 0;
+                            }
                         }
                     }
                 }
-                if (link_up_t0 == 0 && (sess->ncm_link_up || sess->ncm.rx_ntb_cnt > 0 || sess->iap2.ident_ok)) {
+                if (ident_ok_ms == 0 && sess->iap2.ident_ok) ident_ok_ms = now;
+                if (link_up_t0 == 0 && !link_down_explicit &&
+                    (sess->ncm_link_up || sess->ncm.rx_ntb_cnt > 0 ||
+                     (ident_ok_ms != 0 && (now - ident_ok_ms >= 2000ULL)))) {
                     link_up_t0 = now;
                     mdns_burst_idx = 0;
                 }
@@ -2446,18 +2887,19 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 } else if (g_mix_off_pending) {
                     mix_set(0);
                 }
-                if (g_vid_close_req) {
-                    g_vid_close_req = 0;
-                    pipe_close(&g_vid);
+                if (g_vid_close_pend) {
+                    g_vid_close_pend = 0;
+                    vid_signal_session_close();
                 }
                 int wait_idr_now = 0;
-                pthread_mutex_lock(&g_vid.lock);
-                if (streaming_now && g_video_shown && !g_vid_hide_req) {
-                    /* Pre-warm video decoder outside xwin_thread so camera monitor never forks! */
-                    (void)pipe_ensure_locked(&g_vid, video_cmd);
+                pthread_mutex_lock(&g_vq_lock);
+                if (streaming_now && g_video_shown && !g_vid_hide_req && !g_vid_pipe_open && !g_vid_prewarm_req) {
+                    /* Signal async vid_writer_thread to pre-warm decoder (NEVER fork in NCM RX loop!) */
+                    g_vid_prewarm_req = 1;
+                    pthread_cond_signal(&g_vq_cond);
                 }
                 wait_idr_now = (g_video_shown && g_wait_idr);
-                pthread_mutex_unlock(&g_vid.lock);
+                pthread_mutex_unlock(&g_vq_lock);
                 if ((g_need_kf && (now - last_kf_try_ms >= 300)) || (wait_idr_now && (now - last_kf_ms >= 1500))) {
                     last_kf_try_ms = now;
                     pthread_mutex_lock(&g_sess_lock);
@@ -2503,13 +2945,17 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                            sess->ncm.tx_ok_cnt, sess->ncm.tx_err_cnt,
                            sess->iap2.ident_ok, cp_sent, cp_ack);
                 }
-                /* Fast non-repeating mDNS burst (+0/+150/+400/+900ms) once NCM link/iAP2 is up, then 2s/4s */
-                if (link_up_t0 != 0 && !sess->ap.streaming && sess->rtsp_conn_id < 0) {
+                /* Fast mDNS burst (+0/+150/+400/+900ms) once NCM link is ready; advance only on TX success! */
+                if (link_up_t0 != 0 && !link_down_explicit && !sess->ap.streaming && sess->rtsp_conn_id < 0) {
                     int want_mdns = 0;
-                    if (mdns_burst_idx < 4 && (now - link_up_t0 >= mdns_burst_offs[mdns_burst_idx])) {
-                        want_mdns = 1;
-                        mdns_burst_idx++;
-                    } else if (mdns_burst_idx >= 4) {
+                    if (mdns_burst_idx < 4) {
+                        uint64_t retry_gap = (mdns_fail_streak >= 3) ? 2000ULL : 200ULL;
+                        if ((last_mdns == 0 && (now - link_up_t0 >= mdns_burst_offs[mdns_burst_idx])) ||
+                            (last_mdns != 0 && mdns_fail_streak > 0 && (now - last_mdns >= retry_gap)) ||
+                            (last_mdns != 0 && mdns_fail_streak == 0 && (now - link_up_t0 >= mdns_burst_offs[mdns_burst_idx]))) {
+                            want_mdns = 1;
+                        }
+                    } else {
                         uint64_t mdns_gap = (mdns_fail_streak >= 3) ? 4000ULL : 2000ULL;
                         if (now - last_mdns >= mdns_gap) want_mdns = 1;
                     }
@@ -2517,8 +2963,12 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                         pthread_mutex_lock(&g_sess_lock);
                         int mr = wc_ncm_send_mdns_announce(&sess->ncm, 7000);
                         pthread_mutex_unlock(&g_sess_lock);
-                        if (mr == 0) mdns_fail_streak = 0;
-                        else mdns_fail_streak++;
+                        if (mr == 0) {
+                            mdns_fail_streak = 0;
+                            if (mdns_burst_idx < 4) mdns_burst_idx++;
+                        } else {
+                            mdns_fail_streak++;
+                        }
                         last_mdns = now;
                     }
                 }
@@ -2609,7 +3059,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             pthread_mutex_unlock(&g_sess_lock);
             wc_airplay_free(&sess->ap);
             free(sess);
-            pipe_close(&g_vid);
+            vid_signal_session_close();
             pipe_close(&g_aud);
             mix_set(0);
             pipe_close(&g_mix);
@@ -2617,10 +3067,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             pthread_mutex_lock(&g_aud.lock);
             g_aud_last_ms = 0; g_aud_sr = 0; g_aud_ch = 0;
             pthread_mutex_unlock(&g_aud.lock);
-            pthread_mutex_lock(&g_vid.lock);
-            g_vid_drop_streak = 0;
-            pthread_mutex_unlock(&g_vid.lock);
-            wc_log("session ended");
+            wc_log("session ended (vid_q_drops=%u)", g_vid_q_drops);
+            g_vid_q_drops = 0;
         }
     } else {
         wc_log("CDC-NCM bring-up incomplete (ctrl=%d data=%d alt=%d theft=%d mfi=%d)",
@@ -2746,7 +3194,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.8 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.9 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 
@@ -2773,8 +3221,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    pthread_t fifo_th, xwin_th;
-    int fifo_started = 0, xwin_started = 0;
+    pthread_t fifo_th, xwin_th, vwr_th;
+    int fifo_started = 0, xwin_started = 0, vwr_started = 0;
+    if (video_cmd && !probe_once) {
+        if (pthread_create(&vwr_th, NULL, vid_writer_thread, NULL) == 0) vwr_started = 1;
+    }
     if (ctrl_fifo && ctrl_fifo[0] && !probe_once) {
         if (pthread_create(&fifo_th, NULL, fifo_reader_thread, NULL) == 0) fifo_started = 1;
     }
@@ -2817,7 +3268,9 @@ int main(int argc, char **argv)
     }
 
     g_running = 0;
+    vid_signal_hide(1);
     if (xwin_started) pthread_join(xwin_th, NULL);
+    if (vwr_started) pthread_join(vwr_th, NULL);
     if (fifo_started) pthread_join(fifo_th, NULL);
     pipe_close(&g_vid);
     pipe_close(&g_aud);

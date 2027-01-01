@@ -78,6 +78,11 @@ typedef struct {
     uint64_t vid_chacha_cnt;
     uint32_t vid_bad_nal_logs;
     uint32_t vid_frame_cnt;
+    uint32_t vid_stat_frames;
+    uint32_t vid_stat_idr;
+    uint32_t vid_stat_max_frame;
+    uint64_t vid_stat_bytes;
+    uint64_t vid_stat_last_ms;
 
     /* Active Audio (:7012) downlink slots (type=100 main/speech + type=101 alt/navi) */
     wc_aud_slot_t aud_slots[4];

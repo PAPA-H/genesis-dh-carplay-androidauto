@@ -707,6 +707,11 @@ static void setup_video_aes_ctr(wc_airplay_t *ap, uint64_t stream_conn_id)
     ap->vid_cipher = WC_CIPHER_AES_CTR;
     ap->vid_bad_nal_logs = 0;
     ap->vid_frame_cnt = 0;
+    ap->vid_stat_frames = 0;
+    ap->vid_stat_idr = 0;
+    ap->vid_stat_max_frame = 0;
+    ap->vid_stat_bytes = 0;
+    ap->vid_stat_last_ms = 0;
     wc_log("AirPlay video AES-128-CTR armed (streamConnectionID=%" PRIu64 ")", stream_conn_id);
 }
 
@@ -1090,6 +1095,11 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
                 ap->vid_chacha_cnt = 0;
                 ap->vid_bad_nal_logs = 0;
                 ap->vid_frame_cnt = 0;
+                ap->vid_stat_frames = 0;
+                ap->vid_stat_idr = 0;
+                ap->vid_stat_max_frame = 0;
+                ap->vid_stat_bytes = 0;
+                ap->vid_stat_last_ms = 0;
                 if (ap->session_et == 1 && !ap->hap.verified && !shk) {
                     ap->vid_cipher = WC_CIPHER_NONE;
                     wc_log("AirPlay video explicitly UNENCRYPTED (et=1)");
@@ -1745,9 +1755,25 @@ int wc_airplay_on_video_packet(wc_airplay_t *ap, const uint8_t *pkt, size_t len)
             o += nl;
         }
         if (out.n > 0 && wc_buf_put(&out, H264_AUD, sizeof H264_AUD) == 0 && ap->video_fn) {
+            uint64_t now_v = wc_mono_ms();
             if (++ap->vid_frame_cnt == 1) {
                 wc_log("AirPlay video FIRST valid H.264 frame emitted! (bytes=%u idr=%d flags=0x%02x cipher=%d)",
                        (unsigned)out.n, is_idr, pkt[5], (int)ap->vid_cipher);
+                ap->vid_stat_last_ms = now_v;
+            }
+            ap->vid_stat_frames++;
+            if (is_idr) ap->vid_stat_idr++;
+            ap->vid_stat_bytes += (uint64_t)out.n;
+            if ((uint32_t)out.n > ap->vid_stat_max_frame) ap->vid_stat_max_frame = (uint32_t)out.n;
+            if (ap->vid_stat_last_ms != 0 && (now_v - ap->vid_stat_last_ms >= 5000ULL)) {
+                wc_log("AirPlay video stats (5s): frames=%u idr=%u bytes=%llu max_frame=%u total=%u aud_pkts=%u",
+                       ap->vid_stat_frames, ap->vid_stat_idr, (unsigned long long)ap->vid_stat_bytes,
+                       ap->vid_stat_max_frame, ap->vid_frame_cnt, ap->aud_pkt_cnt);
+                ap->vid_stat_frames = 0;
+                ap->vid_stat_idr = 0;
+                ap->vid_stat_bytes = 0;
+                ap->vid_stat_max_frame = 0;
+                ap->vid_stat_last_ms = now_v;
             }
             ap->video_fn(ap->video_ctx, out.p, out.n, is_idr);
         }

@@ -3479,7 +3479,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.8 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.9 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4771,13 +4771,14 @@ def main():
                     if real_video != 0:
                         vid_lost_since = 0.0
                         user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
-                            'video unmapped (AA Exit pressed)')
+                            'video unmapped (%s)' % ('AA Exit pressed' if MODE == 'aa' else 'decoder hidden'))
                         vr_intercept_active = False
                         bt_vr_intercept_active = False
                         nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
                         nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
                         nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
-                        aa_manual_exit = True
+                        if MODE == 'aa':
+                            aa_manual_exit = True
                     else:
                         now_vl = time.time()
                         if vid_lost_since <= 0.0 or now_vl < vid_lost_since:
@@ -4860,8 +4861,9 @@ def main():
                         if btn_mapped: btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     else:
                         set_ui_shown(False)
-                        if (not real_video_viewable) and user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
-                            user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('timeout waiting for unmapped video')
+                        if (not real_video_viewable or not real_video_top) and user_active and (vid_lost_since <= 0.0) and (now - activate_ts > wait_limit):
+                            user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
+                                'timeout waiting for unmapped video' if (not real_video_viewable) else 'timeout waiting for video on top')
                 else:
                     set_ui_shown(False)         # never hold touch or DIS keys without a picture on screen
                     if init_pulse_resume_at > 0.0:

@@ -49,6 +49,22 @@ if [ "${WC_BT_AUDIO:-0}" = "0" ] && [ "${WC_CLUSTER_MEDIA:-1}" != "0" ]; then
   export AAHU_CLUSTER_MEDIA=1
 fi
 
+# Curated GStreamer-0.10 plugin dir + cached registry + EMGD VA-API driver (matches run-dhcp.sh!)
+# Eliminates 3-4s full /usr/lib/gstreamer-0.10 plugin scan stall on cold video sink spawn.
+GST_DIR=/rw_data/dhcp/.gst
+[ -d /rw_data/dhcp ] || GST_DIR="$D/.gst"
+mkdir -p "$GST_DIR" 2>/dev/null || true
+chmod 700 "$GST_DIR" 2>/dev/null || true
+export GST_REGISTRY="$GST_DIR/dhcp-registry.bin"
+for p in coreelements ffmpeg ffmpegcolorspace h264parse videoparsersbad videoscale typefindfunctions xvimagesink ximagesink vaplugin mixvideoplugin; do
+  [ -e "/usr/lib/gstreamer-0.10/libgst$p.so" ] && [ ! -e "$GST_DIR/libgst$p.so" ] && ln -sf "/usr/lib/gstreamer-0.10/libgst$p.so" "$GST_DIR/" 2>/dev/null || true
+done
+for vp in /usr/lib/gstreamer-0.10/libgst*vaapi*.so; do
+  [ -e "$vp" ] && [ ! -e "$GST_DIR/$(basename "$vp")" ] && ln -sf "$vp" "$GST_DIR/" 2>/dev/null || true
+done
+export GST_PLUGIN_SYSTEM_PATH="$GST_DIR"
+export LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-emgd}
+
 # Discover X11 DISPLAY/XAUTHORITY (same as run-dhcp.sh) so dh-ui.py wc & video sink attach to :0
 export DISPLAY=:0
 for app in AppHomeMenu UIStateManagerDaemon AppStandBy; do
@@ -200,7 +216,7 @@ if [ -n "$AMP_PID" ] && [ -r "/proc/$AMP_PID/status" ]; then
   AMP_CREDS=$(awk '/^(Uid|Groups|CapEff):/{gsub(/[ \t]+/," "); printf "%s; ", $0}' "/proc/$AMP_PID/status" 2>/dev/null)
 fi
 BUS_LS=$(ls -ld /run/udev /dev/.udev /dev/bus/usb/002 /proc/bus/usb/002 /proc/dh_usb_port_reset 2>/dev/null | tr '\n' '|' )
-echo "$(date) run-dhwc R1.4.7: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
+echo "$(date) run-dhwc R1.4.9: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
 
 rm -f "$FIFO" 2>/dev/null
 mkfifo -m 0600 "$FIFO" 2>/dev/null || true

@@ -148,6 +148,24 @@ static int send_ip6_pkt(wc_ncm_t *n, const uint8_t dst_mac[6], const uint8_t dst
     return wc_ncm_send_eth(n, eth, 14 + 40 + plen);
 }
 
+static int send_tcp_raw(wc_ncm_t *n, const uint8_t dst_mac[6], const uint8_t dst_ip6[16],
+                        uint16_t local_port, uint16_t peer_port,
+                        uint32_t seq, uint32_t ack, uint8_t flags)
+{
+    uint8_t seg[20];
+    memset(seg, 0, sizeof seg);
+    wr_be16(seg + 0, local_port);
+    wr_be16(seg + 2, peer_port);
+    wr_be32(seg + 4, seq);
+    wr_be32(seg + 8, ack);
+    seg[12] = (20 / 4) << 4;
+    seg[13] = flags;
+    wr_be16(seg + 14, 0);
+    uint16_t ck = ip6_checksum(n->local_ip6, dst_ip6, IP6_NH_TCP, seg, sizeof seg);
+    wr_be16(seg + 16, ck);
+    return send_ip6_pkt(n, dst_mac, dst_ip6, IP6_NH_TCP, seg, sizeof seg);
+}
+
 static int send_tcp_seg_at(wc_ncm_t *n, wc_tcp_conn_t *c, uint32_t seq, uint8_t flags,
                            const uint8_t *data, size_t dlen)
 {
@@ -225,6 +243,7 @@ void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id)
     (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_RST, NULL, 0);
     c->used = 0;
     c->established = 0;
+    c->closing = 0;
     c->tx_unacked = 0;
     c->tx_sent = 0;
     c->syn_pending = 0;
@@ -238,19 +257,26 @@ void wc_ncm_tcp_fin(wc_ncm_t *n, int conn_id)
         (void)tcp_flush_unsent(n, c);
         (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_FIN | TCP_ACK, NULL, 0);
         c->tx_seq++;
+        c->established = 0;
+        c->closing = 1;
+        c->close_expire_ms = wc_mono_ms() + 2000ULL;
+        c->tx_unacked = 0;
+        c->tx_sent = 0;
+        c->syn_pending = 0;
     } else {
         (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_RST, NULL, 0);
+        c->used = 0;
+        c->established = 0;
+        c->closing = 0;
+        c->tx_unacked = 0;
+        c->tx_sent = 0;
+        c->syn_pending = 0;
     }
-    c->used = 0;
-    c->established = 0;
-    c->tx_unacked = 0;
-    c->tx_sent = 0;
-    c->syn_pending = 0;
 }
 
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len)
 {
-    if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return -1;
+    if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used || n->conns[conn_id].closing) return -1;
     if (len == 0) return 0;
     if (!data) return -1;
     wc_tcp_conn_t *c = &n->conns[conn_id];
@@ -277,6 +303,13 @@ void wc_ncm_tcp_tick(wc_ncm_t *n, uint64_t now_ms)
     for (int i = 0; i < WC_NCM_MAX_TCP; i++) {
         wc_tcp_conn_t *c = &n->conns[i];
         if (!c->used) continue;
+        if (c->closing) {
+            if (c->close_expire_ms == 0 || now_ms >= c->close_expire_ms) {
+                c->used = 0;
+                c->closing = 0;
+            }
+            continue;
+        }
         uint64_t rto = 250ULL << (c->rto_cnt < 3 ? c->rto_cnt : 3);
         if (c->syn_pending) {
             if (c->tx_last_ms != 0 && (now_ms - c->tx_last_ms >= rto) && c->rto_cnt < 5) {
@@ -517,31 +550,57 @@ static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t s
     }
 }
 
-static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_ip6[16],
+static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6],
+                       const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
                        const uint8_t *tcp, size_t tlen)
 {
+    static const uint8_t unspec[16] = { 0 };
     if (tlen < 20) return;
+    /* Only process unicast TCP segments addressed to our link-local IPv6 with valid checksum */
+    if (memcmp(dst_ip6, n->local_ip6, 16) != 0) return;
+    if (src_ip6[0] == 0xFF || memcmp(src_ip6, unspec, 16) == 0) return;
+    if (ip6_checksum(src_ip6, dst_ip6, IP6_NH_TCP, tcp, tlen) != 0) {
+        n->rx_drop_cnt++;
+        return;
+    }
     uint16_t sport = rd_be16(tcp + 0);
     uint16_t dport = rd_be16(tcp + 2);
     uint32_t seq   = rd_be32(tcp + 4);
+    uint32_t seg_ack = rd_be32(tcp + 8);
     uint8_t doff   = (uint8_t)((tcp[12] >> 4) * 4);
     uint8_t flags  = tcp[13];
     if (doff < 20 || doff > tlen) return;
     const uint8_t *data = tcp + doff;
     size_t dlen = tlen - doff;
 
-    int cid = -1, free_id = -1;
+    int cid = -1, free_id = -1, closing_id = -1;
     for (int i = 0; i < WC_NCM_MAX_TCP; i++) {
-        if (n->conns[i].used && n->conns[i].peer_port == sport && n->conns[i].local_port == dport) {
-            cid = i; break;
+        if (n->conns[i].used) {
+            if (n->conns[i].peer_port == sport && n->conns[i].local_port == dport &&
+                memcmp(n->conns[i].peer_ip6, src_ip6, 16) == 0) {
+                cid = i; break;
+            }
+            if (n->conns[i].closing && closing_id < 0) closing_id = i;
+        } else if (free_id < 0) {
+            free_id = i;
         }
-        if (!n->conns[i].used && free_id < 0) free_id = i;
     }
 
     if ((flags & TCP_SYN) && !(flags & TCP_ACK)) {
         n->rx_syn_cnt++;
-        if (cid < 0) cid = free_id;
-        if (cid < 0) return;
+        if (cid >= 0 && !n->conns[cid].closing) {
+            wc_tcp_conn_t *ec = &n->conns[cid];
+            /* Duplicate SYN retransmission: re-send SYN|ACK without resetting active session! */
+            if (ec->syn_pending && (seq + 1 == ec->rx_ack)) {
+                (void)send_tcp_seg_at(n, ec, ec->tx_una_seq, TCP_SYN | TCP_ACK, NULL, 0);
+            }
+            return;
+        }
+        if (cid < 0) cid = (free_id >= 0) ? free_id : closing_id;
+        if (cid < 0) {
+            (void)send_tcp_raw(n, src_mac, src_ip6, dport, sport, 0, seq + 1, TCP_RST | TCP_ACK);
+            return;
+        }
         wc_tcp_conn_t *c = &n->conns[cid];
         memset(c, 0, sizeof *c);
         c->used = 1;
@@ -564,10 +623,44 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
         return;
     }
     n->rx_tcp_non_syn_cnt++;
-    if (cid < 0) return;
+    if (cid < 0) {
+        /* RFC 9293 sec 3.5.2 stateless RST for unknown/stale connections (NEVER reply RST to RST!) */
+        if (flags & TCP_RST) return;
+        uint8_t rfl;
+        uint32_t rseq, rack;
+        if (flags & TCP_ACK) {
+            rfl = TCP_RST;
+            rseq = seg_ack;
+            rack = 0;
+        } else {
+            rfl = TCP_RST | TCP_ACK;
+            rseq = 0;
+            rack = seq + (uint32_t)dlen + ((flags & TCP_SYN) ? 1U : 0U) + ((flags & TCP_FIN) ? 1U : 0U);
+        }
+        int rrc = send_tcp_raw(n, src_mac, src_ip6, dport, sport, rseq, rack, rfl);
+        if (++n->unknown_tcp_logs <= 20) {
+            wc_log("NCM TCP unknown conn %u->%u flags=0x%02x seq=%u ack=%u dlen=%u -> RFC9293 RST (rfl=0x%02x rseq=%u rack=%u rc=%d)",
+                   sport, dport, flags, seq, seg_ack, (unsigned)dlen, rfl, rseq, rack, rrc);
+        }
+        return;
+    }
     wc_tcp_conn_t *c = &n->conns[cid];
+    if (c->closing) {
+        if (flags & TCP_RST) {
+            c->used = 0;
+            c->closing = 0;
+            return;
+        }
+        if (flags & TCP_FIN) {
+            uint32_t fin_end = seq + (uint32_t)dlen + 1U;
+            if ((int32_t)(fin_end - c->rx_ack) > 0) c->rx_ack = fin_end;
+            (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_ACK, NULL, 0);
+        }
+        return;
+    }
     if (flags & TCP_RST) {
         c->used = 0;
+        c->closing = 0;
         c->tx_unacked = 0;
         c->tx_sent = 0;
         c->syn_pending = 0;
@@ -640,7 +733,9 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
         c->rx_ack++;
         (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_FIN | TCP_ACK, NULL, 0);
         c->tx_seq++;
-        c->used = 0;
+        c->established = 0;
+        c->closing = 1;
+        c->close_expire_ms = wc_mono_ms() + 2000ULL;
         c->tx_unacked = 0;
         c->tx_sent = 0;
         if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, cid, c->outbound ? c->peer_port : dport, 0);
@@ -712,6 +807,7 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
     uint8_t nh = ip[6];
     if (14 + 40 + (size_t)plen > len) { n->rx_drop_cnt++; return; }
     const uint8_t *src_ip6 = ip + 8;
+    const uint8_t *dst_ip6 = ip + 24;
     const uint8_t *payload = ip + 40;
 
     if (!n->peer_known && src_ip6[0] == 0xFE && src_ip6[1] == 0x80) {
@@ -724,7 +820,7 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
     if (nh == IP6_NH_ICMPV6) {
         handle_icmpv6(n, src_mac, src_ip6, payload, plen);
     } else if (nh == IP6_NH_TCP) {
-        handle_tcp(n, src_mac, src_ip6, payload, plen);
+        handle_tcp(n, src_mac, src_ip6, dst_ip6, payload, plen);
     } else if (nh == IP6_NH_UDP && plen >= 8) {
         uint16_t sp = rd_be16(payload + 0);
         uint16_t dp = rd_be16(payload + 2);
@@ -986,5 +1082,113 @@ int wc_ncm_selftest(void)
     }
     if (n.conns[0].tx_unacked != 0 || n.conns[0].tx_sent != 0 || n.conns[0].tx_una_seq != n.conns[0].tx_seq)
         return -10;
+
+    /* 6. Verify RFC 9293 stateless TCP_RST for all 3 unknown-conn cases + valid IPv6 TCP checksum */
+    {
+        /* 6a. Unknown segment WITH ACK -> RST with seq=SEG.ACK, ack=0 */
+        uint8_t unk1[20];
+        memset(unk1, 0, sizeof unk1);
+        wr_be16(unk1 + 0, 51234);
+        wr_be16(unk1 + 2, 7000);
+        wr_be32(unk1 + 4, 9001);
+        wr_be32(unk1 + 8, 777777);
+        unk1[12] = (20 / 4) << 4;
+        unk1[13] = TCP_ACK | TCP_PSH;
+        wr_be16(unk1 + 14, 16384);
+        wr_be16(unk1 + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, unk1, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, unk1, 20);
+        int tx_before = mk.tx_count;
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+        if (mk.tx_count != tx_before + 1) return -11;
+        uint16_t ndp_o = rd_le16(mk.last_ntb + 10);
+        uint16_t dat_o = rd_le16(mk.last_ntb + ndp_o + 8);
+        const uint8_t *r_ip = mk.last_ntb + dat_o + 14;
+        const uint8_t *r_tcp = r_ip + 40;
+        if (rd_be16(r_tcp + 0) != 7000 || rd_be16(r_tcp + 2) != 51234 ||
+            r_tcp[13] != TCP_RST || rd_be32(r_tcp + 4) != 777777U || rd_be32(r_tcp + 8) != 0U ||
+            ip6_checksum(r_ip + 8, r_ip + 24, IP6_NH_TCP, r_tcp, 20) != 0)
+            return -12;
+
+        /* 6b. Unknown segment WITHOUT ACK (FIN+4B data) -> RST|ACK with seq=0, ack=seq+4+1 */
+        uint8_t unk2[24];
+        memset(unk2, 0, sizeof unk2);
+        wr_be16(unk2 + 0, 51235);
+        wr_be16(unk2 + 2, 7000);
+        wr_be32(unk2 + 4, 42000);
+        unk2[12] = (20 / 4) << 4;
+        unk2[13] = TCP_FIN;
+        memcpy(unk2 + 20, "test", 4);
+        wr_be16(unk2 + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, unk2, 24));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, unk2, 24);
+        tx_before = mk.tx_count;
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+        if (mk.tx_count != tx_before + 1) return -13;
+        ndp_o = rd_le16(mk.last_ntb + 10);
+        dat_o = rd_le16(mk.last_ntb + ndp_o + 8);
+        r_ip = mk.last_ntb + dat_o + 14;
+        r_tcp = r_ip + 40;
+        if (r_tcp[13] != (TCP_RST | TCP_ACK) || rd_be32(r_tcp + 4) != 0U || rd_be32(r_tcp + 8) != 42005U ||
+            ip6_checksum(r_ip + 8, r_ip + 24, IP6_NH_TCP, r_tcp, 20) != 0)
+            return -14;
+
+        /* 6c. Unknown incoming RST -> MUST NOT reply with RST! */
+        uint8_t unk3[20];
+        memset(unk3, 0, sizeof unk3);
+        wr_be16(unk3 + 0, 51236);
+        wr_be16(unk3 + 2, 7000);
+        wr_be32(unk3 + 4, 555);
+        unk3[12] = (20 / 4) << 4;
+        unk3[13] = TCP_RST;
+        wr_be16(unk3 + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, unk3, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, unk3, 20);
+        tx_before = mk.tx_count;
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+        if (mk.tx_count != tx_before) return -15;
+    }
+
+    /* 7. Verify wc_ncm_tcp_fin() closing tombstone: peer FIN gets ACK & final ACK produces ZERO RST! */
+    {
+        uint32_t expected_rx = n.conns[0].rx_ack;
+        wc_ncm_tcp_fin(&n, 0);
+        if (!n.conns[0].used || !n.conns[0].closing) return -16;
+        uint8_t pfin[20];
+        memset(pfin, 0, sizeof pfin);
+        wr_be16(pfin + 0, 50000);
+        wr_be16(pfin + 2, 7000);
+        wr_be32(pfin + 4, expected_rx);
+        wr_be32(pfin + 8, n.conns[0].tx_seq);
+        pfin[12] = (20 / 4) << 4;
+        pfin[13] = TCP_FIN | TCP_ACK;
+        wr_be16(pfin + 14, 16384);
+        wr_be16(pfin + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, pfin, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, pfin, 20);
+        int tx_before = mk.tx_count;
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+        if (mk.tx_count != tx_before + 1) return -17;
+        uint16_t ndp_o = rd_le16(mk.last_ntb + 10);
+        uint16_t dat_o = rd_le16(mk.last_ntb + ndp_o + 8);
+        const uint8_t *r_tcp = mk.last_ntb + dat_o + 14 + 40;
+        if (r_tcp[13] != TCP_ACK) return -18; /* Must be pure ACK, NEVER RST! */
+
+        /* Final pure ACK after FIN -> must produce ZERO reply (NO RST!) */
+        uint8_t fack[20];
+        memset(fack, 0, sizeof fack);
+        wr_be16(fack + 0, 50000);
+        wr_be16(fack + 2, 7000);
+        wr_be32(fack + 4, expected_rx + 1);
+        wr_be32(fack + 8, n.conns[0].tx_seq);
+        fack[12] = (20 / 4) << 4;
+        fack[13] = TCP_ACK;
+        wr_be16(fack + 14, 16384);
+        wr_be16(fack + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, fack, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, fack, 20);
+        tx_before = mk.tx_count;
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+        if (mk.tx_count != tx_before) return -19;
+
+        /* Expire tombstone cleanly via tick */
+        wc_ncm_tcp_tick(&n, n.conns[0].close_expire_ms + 1);
+        if (n.conns[0].used) return -20;
+    }
     return 0;
 }
