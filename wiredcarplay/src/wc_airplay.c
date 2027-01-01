@@ -592,12 +592,8 @@ static int handle_get_info(wc_airplay_t *ap, int is_http, const char *cseq)
         ak4[2] = bpw_str(&w, "audioOutputFormats"); av4[2] = bpw_uint(&w, 0x00000800ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak4, av4, 3);
     } else {
-        /* BT audio mode: omit CarPlay audio output & mic so stock Genesis BT handles A2DP + HFP mic cleanly! */
-        int ak0[3], av0[3];
-        ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 101);
-        ak0[1] = bpw_str(&w, "audioType");          av0[1] = bpw_str(&w, "alert");
-        ak0[2] = bpw_str(&w, "audioOutputFormats"); av0[2] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 3);
+        /* BT audio mode: advertise zero CarPlay audio streams so iPhone routes ALL audio & HFP mic via stock Genesis BT! */
+        af_cnt = 0;
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
 
@@ -1356,20 +1352,21 @@ int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn)
 
 int wc_airplay_send_knob(wc_airplay_t *ap, int cmd)
 {
-    /* CRITICAL FIX (AGY+Codex): handle 105 (Select release) as no-op and 113/114 (Tilt Up/Down) as Dial;
-     * NEVER fall through to Select on unknown codes! */
+    /* Codex #16 fix: 104 = real Select DOWN (0x01), 105 = real Select UP (0x00) for held-Select & failed-release recovery;
+     * pulse commands (Back/Home/Next/Prev) auto-release; unknown codes ignored cleanly. */
     uint8_t rep[2] = { 0, 0 };
+    int auto_rel = 0;
     if (cmd == 100 || cmd == 113)      rep[1] = (uint8_t)(int8_t)(-1); /* Knob CCW / Tilt Up */
     else if (cmd == 101 || cmd == 114) rep[1] = (uint8_t)(int8_t)(1);  /* Knob CW / Tilt Down */
-    else if (cmd == 104) rep[0] = 0x01;                                /* Select press */
-    else if (cmd == 105) return 0;                                     /* Select release (already released cleanly) */
-    else if (cmd == 106) rep[0] = 0x02;                                /* Back */
-    else if (cmd == 200) rep[0] = 0x04;                                /* Home */
-    else if (cmd == 204) rep[0] = 0x08;                                /* Next */
-    else if (cmd == 205) rep[0] = 0x10;                                /* Prev */
+    else if (cmd == 104) rep[0] = 0x01;                                /* Select DOWN */
+    else if (cmd == 105) rep[0] = 0x00;                                /* Select UP */
+    else if (cmd == 106) { rep[0] = 0x02; auto_rel = 1; }              /* Back */
+    else if (cmd == 200) { rep[0] = 0x04; auto_rel = 1; }              /* Home */
+    else if (cmd == 204) { rep[0] = 0x08; auto_rel = 1; }              /* Next */
+    else if (cmd == 205) { rep[0] = 0x10; auto_rel = 1; }              /* Prev */
     else return 0;                                                     /* Ignore unknown codes safely */
     int rc = send_hid_report(ap, UUID_KNOB, rep, sizeof rep);
-    if (rep[0] != 0 && rc == 0) {
+    if (auto_rel && rc == 0) {
         uint8_t rel[2] = { 0, 0 };
         send_hid_report(ap, UUID_KNOB, rel, sizeof rel);
     }
@@ -1666,6 +1663,7 @@ int wc_airplay_selftest(void)
         wc_airplay_send_touch(&ap, 1, 0.6f, 0.5f) != 0 ||
         wc_airplay_send_knob(&ap, 101) != 0 ||
         wc_airplay_send_knob(&ap, 104) != 0 ||
+        wc_airplay_send_knob(&ap, 105) != 0 ||
         wc_airplay_send_knob(&ap, 113) != 0 ||
         wc_airplay_send_siri(&ap) != 0 ||
         wc_airplay_send_night_mode(&ap, 1) != 0 ||
@@ -1673,8 +1671,8 @@ int wc_airplay_selftest(void)
         wc_airplay_free(&ap); wc_mfi_free(&mfi); return -24;
     }
     int after_valid = mk.evt_tx_cnt;
-    /* Verify 105 (Select release) and unknown 999 emit ZERO HID packets (no double-click!) */
-    if (wc_airplay_send_knob(&ap, 105) != 0 || wc_airplay_send_knob(&ap, 999) != 0 ||
+    /* Verify unknown 999 emits ZERO HID packets */
+    if (wc_airplay_send_knob(&ap, 999) != 0 ||
         mk.evt_tx_cnt != after_valid || after_valid <= pre_evt + 14) {
         wc_airplay_free(&ap); wc_mfi_free(&mfi); return -25;
     }

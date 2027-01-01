@@ -152,14 +152,16 @@ typedef struct {
     int fd;
     pid_t pid;
     uint64_t next_spawn_ms;
+    int fail_streak;
     pthread_mutex_t lock;
 } wc_pipe_t;
 
-static wc_pipe_t g_vid = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
-static wc_pipe_t g_aud = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
-static wc_pipe_t g_mix = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
-static wc_pipe_t g_hud = { -1, -1, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_vid = { -1, -1, 0, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_aud = { -1, -1, 0, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_mix = { -1, -1, 0, 0, PTHREAD_MUTEX_INITIALIZER };
+static wc_pipe_t g_hud = { -1, -1, 0, 0, PTHREAD_MUTEX_INITIALIZER };
 static volatile int g_mix_on = 0;
+static volatile int g_mix_off_pending = 0;
 static uint64_t g_aud_last_ms = 0;
 static int g_aud_sr = 0;
 static int g_aud_ch = 0;
@@ -271,7 +273,9 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
             if (pfd.revents & (POLLERR | POLLHUP)) {
                 close(wp->fd); wp->fd = -1;
                 dead_pid = wp->pid; wp->pid = -1;
-                wp->next_spawn_ms = wc_mono_ms() + 5000;
+                wp->fail_streak++;
+                /* First respawn in 1000ms (inside dh-ui.py 3.0s grace!), 5000ms after repeated crashes */
+                wp->next_spawn_ms = wc_mono_ms() + (wp->fail_streak >= 3 ? 5000ULL : 1000ULL);
                 dropped = 1;
                 break;
             }
@@ -279,10 +283,12 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
         }
         close(wp->fd); wp->fd = -1;
         dead_pid = wp->pid; wp->pid = -1;
-        wp->next_spawn_ms = wc_mono_ms() + 5000;
+        wp->fail_streak++;
+        wp->next_spawn_ms = wc_mono_ms() + (wp->fail_streak >= 3 ? 5000ULL : 1000ULL);
         dropped = 1;
         break;
     }
+    if (!dropped && off == len) wp->fail_streak = 0;
     pthread_mutex_unlock(&wp->lock);
     if (dead_pid > 0) reap_pgrp(dead_pid);
     return (dropped || off < len) ? 1 : 0;
@@ -297,12 +303,25 @@ static void live_hud_emit(void *ctx, const char *line)
 static void mix_set(int on)
 {
     if (!mix_cmd || !mix_cmd[0]) return;
-    if (on && !g_mix_on) {
-        if (pipe_write_nb(&g_mix, mix_cmd, (const uint8_t *)"on 0\n", 5, 25, 0) == 0)
-            g_mix_on = 1;
-    } else if (!on && g_mix_on) {
-        g_mix_on = 0;
-        pipe_write_nb(&g_mix, mix_cmd, (const uint8_t *)"off 0\n", 6, 25, 0);
+    if (on) {
+        g_mix_off_pending = 0;
+        int dead = 0;
+        pthread_mutex_lock(&g_mix.lock);
+        dead = (g_mix.fd < 0);
+        pthread_mutex_unlock(&g_mix.lock);
+        if (!g_mix_on || dead) {
+            if (pipe_write_nb(&g_mix, mix_cmd, (const uint8_t *)"on 0\n", 5, 25, 0) == 0)
+                g_mix_on = 1;
+            else
+                g_mix_on = 0;
+        }
+    } else if (g_mix_on || g_mix_off_pending) {
+        if (pipe_write_nb(&g_mix, mix_cmd, (const uint8_t *)"off 0\n", 6, 25, 0) == 0) {
+            g_mix_on = 0;
+            g_mix_off_pending = 0;
+        } else {
+            g_mix_off_pending = 1;
+        }
     }
 }
 
@@ -1481,6 +1500,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             uint64_t last_timing = last_mdns;
             uint64_t last_int_poll = 0;
             uint64_t last_kf_ms = 0;
+            uint64_t last_kf_try_ms = 0;
             uint64_t ncm_start_ms = last_mdns;
             int warned_no_ntb = 0;
             uint8_t rxbuf[MAX_USB_BULK];
@@ -1530,6 +1550,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 if (aud_idle) {
                     pipe_close(&g_aud);
                     mix_set(0);
+                } else if (g_mix_off_pending) {
+                    mix_set(0);
                 }
                 if (g_vid_close_req) {
                     g_vid_close_req = 0;
@@ -1539,7 +1561,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 pthread_mutex_lock(&g_vid.lock);
                 wait_idr_now = (g_video_shown && g_wait_idr);
                 pthread_mutex_unlock(&g_vid.lock);
-                if (g_need_kf || (wait_idr_now && (now - last_kf_ms >= 1500))) {
+                if ((g_need_kf && (now - last_kf_try_ms >= 300)) || (wait_idr_now && (now - last_kf_ms >= 1500))) {
+                    last_kf_try_ms = now;
                     pthread_mutex_lock(&g_sess_lock);
                     if (sess->ap.streaming && wc_airplay_send_force_keyframe(&sess->ap) == 0) {
                         g_need_kf = 0;

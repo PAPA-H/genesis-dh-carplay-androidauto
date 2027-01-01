@@ -76,7 +76,7 @@
 * **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료. iOS 16 이하 지원 — iOS 17/18은 Apple USB Valeria 프로토콜 차단으로 CarLinkit 무선 CarPlay 사용을 권장합니다)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
 * **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. *(CarPlay도 연결 시 Android Auto와 동일하게 자동 화면 전환)*
-* **안내음 크기 조절 & 순정 겹침 방지**: AA·CarPlay 화면 우측 상단의 **`[NAV VOL]`** 버튼을 누르면 **순정 내비 음성안내(`0x02`) · 알림/믹스(`0x70`) 음량 조절 메뉴(`0~45`)**가 열려 순정 `AppNavi`와 동일한 경로(`0x0113`)로 즉시 음량을 조절할 수 있습니다 *(끄려면 `disable-vol-menu` 파일 추가)*. AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지고 순정 내비(`AppNavi`) CPU 우선순위만 `nice +10`으로 낮춰 **720p 무드롭 영상과 스마트 크루즈(SCC) 도로 정보를 동시에 유지**하며, 순정 화면·후방카메라로 나가면 즉시 원복됩니다.
+* **안내음 크기 조절 & 순정 겹침 방지**: AA·CarPlay 화면 위에 플로팅 버튼 없이, **DIS 다이얼 클릭을 0.7초 길게 누르면** 화면 중앙에 **순정 내비 음성안내(`0x02`) · 알림/믹스(`0x70`) 음량 조절 메뉴(`0~45`)**가 열립니다. **조그 다이얼 회전으로 ± 조절**, 짧은 클릭/상하 틸트로 항목 전환, `BACK`(또는 10초 무조작)으로 닫으며 순정 `AppNavi`와 동일한 경로(`0x0113`)로 즉시 반영됩니다 *(예전 플로팅 버튼 복원은 `show-vol-btn`, 메뉴 완전 비활성은 `disable-vol-menu` 파일 추가)*. AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지고 순정 내비(`AppNavi`) CPU 우선순위만 `nice +10`으로 낮춰 **720p 무드롭 영상과 스마트 크루즈(SCC) 도로 정보를 동시에 유지**하며, 순정 화면·후방카메라로 나가면 즉시 원복됩니다.
 
 <details>
 <summary>⚙️ 고급 설정 / 개별 기능 끄기 (필요할 때만 사용)</summary>
@@ -92,7 +92,7 @@
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
 | 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 켜기 (선택) | 기본 꺼짐 *(순정 BT↔iPod HUD 아이콘 반복 방지)* — 필요 시 SD `AA_INSTALL` 또는 `CP_INSTALL`에 빈 파일 `enable-cluster-media` 추가 |
 | 유선 네이티브 CarPlay (`WC_INSTALL` · `dhwc`) 활성화 (Phase 1 진단·준비) | 기본 비활성 *(순정 iPod 보호)* — SD `WC_INSTALL`에 빈 파일 `enable` 추가 시 직결 아이폰(`05ac`) USB `wIndex=4` Config 6·커널·MFi 준비 점검 실행 *(필요 시 `wc.conf`에 `WC_PROBE_I2C=1` 추가)* |
-| 우측 상단 순정 내비 음성 볼륨 조절 메뉴(`NAV VOL`) 끄기 | SD `AA_INSTALL`, `CP_INSTALL` 또는 `WC_INSTALL` 폴더에 빈 파일 `disable-vol-menu` |
+| 순정 내비 음성 볼륨 조절 메뉴(DIS 0.7초 길게 누르기) 끄기 / 플로팅 버튼 복원 | 끄기: `disable-vol-menu` / 플로팅 버튼 복원: `show-vol-btn` (SD `AA_INSTALL`·`CP_INSTALL`·`WC_INSTALL`) |
 | 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, `libdh-mixwin.so`로 `+0+0` 정규화 + 후방카메라 가드 내장, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
 | CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=180` *(기본값 `180`)* / AA: `AAHU_DPI=180` *(80~320, 기본값 `180`)* |
