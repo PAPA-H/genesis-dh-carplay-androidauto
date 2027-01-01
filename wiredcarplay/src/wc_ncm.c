@@ -152,6 +152,7 @@ int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
     int rc = n->usb_tx(n->usb_ctx, ntb, total);
     if (rc == 0) {
         if (++n->tx_ok_cnt == 1) {
+            n->tx_open_ms = wc_mono_ms();
             wc_log("NCM TX first NTB16 OK (total=%u ndp_off=%u dat_off=%u ip_off=%u)",
                    (unsigned)total, ndp_off, dat_off, (unsigned)(dat_off + 14U));
         }
@@ -344,6 +345,14 @@ void wc_ncm_tcp_tick(wc_ncm_t *n, uint64_t now_ms)
         }
         uint64_t rto = 250ULL << (c->rto_cnt < 3 ? c->rto_cnt : 3);
         if (c->syn_pending) {
+            if (!c->outbound && c->rto_cnt >= 5 && now_ms - c->tx_last_ms >= rto) {
+                /* The iPhone never answered our SYN|ACK: free the slot so that it does not look connected */
+                uint16_t lp = c->local_port;
+                wc_log("NCM TCP handshake timed out: cid=%d peer_port=%u -> local_port=%u", i, c->peer_port, lp);
+                wc_ncm_tcp_close(n, i);
+                if (n->tcp_evt) n->tcp_evt(n->tcp_evt_ctx, i, lp, 0);
+                continue;
+            }
             if (c->tx_last_ms != 0 && (now_ms - c->tx_last_ms >= rto) && c->rto_cnt < 5) {
                 uint8_t fl = c->outbound ? TCP_SYN : (TCP_SYN | TCP_ACK);
                 if (send_tcp_seg_at(n, c, c->tx_una_seq, fl, NULL, 0) == 0) {
@@ -620,6 +629,7 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6],
 
     if ((flags & TCP_SYN) && !(flags & TCP_ACK)) {
         n->rx_syn_cnt++;
+        if (dport == 7000) n->rtsp_syn_ms = wc_mono_ms();
         if (cid >= 0 && !n->conns[cid].closing) {
             wc_tcp_conn_t *ec = &n->conns[cid];
             /* Duplicate SYN retransmission: re-send SYN|ACK without resetting active session! */
@@ -718,6 +728,7 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6],
         int32_t delta = (int32_t)(ack - c->tx_una_seq);
         if (c->syn_pending && delta >= 1) {
             c->syn_pending = 0;
+            if (!c->outbound && c->local_port == 7000) n->rtsp_hs_cnt++;
             c->tx_una_seq += 1;
             delta -= 1;
             c->rto_cnt = 0;
@@ -1233,6 +1244,29 @@ int wc_ncm_selftest(void)
         /* Expire tombstone cleanly via tick */
         wc_ncm_tcp_tick(&n, n.conns[0].close_expire_ms + 1);
         if (n.conns[0].used) return -20;
+
+        /* Half-open :7000 (our SYN|ACK never answered) must expire and never count as a handshake */
+        uint32_t hs0 = n.rtsp_hs_cnt;
+        uint8_t syn[20];
+        memset(syn, 0, sizeof syn);
+        wr_be16(syn + 0, 50010);
+        wr_be16(syn + 2, 7000);
+        wr_be32(syn + 4, 777);
+        syn[12] = (20 / 4) << 4;
+        syn[13] = TCP_SYN;
+        wr_be16(syn + 14, 16384);
+        wr_be16(syn + 16, ip6_checksum(ph_ip6, n.local_ip6, IP6_NH_TCP, syn, 20));
+        send_ip6_pkt(&peer, hu_mac, n.local_ip6, IP6_NH_TCP, syn, 20);
+        wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len);
+        int hc = -1;
+        for (int i = 0; i < WC_NCM_MAX_TCP; i++)
+            if (n.conns[i].used && n.conns[i].peer_port == 50010) hc = i;
+        if (hc < 0 || !n.conns[hc].syn_pending || n.rtsp_syn_ms == 0 || n.tx_open_ms == 0) return -21;
+        uint64_t th = n.conns[hc].tx_last_ms;
+        wc_ncm_tcp_tick(&n, th + 300);
+        if (!n.conns[hc].used || n.conns[hc].rto_cnt != 1) return -22;
+        for (int i = 0; i < 20 && n.conns[hc].used; i++) { th += 2001; wc_ncm_tcp_tick(&n, th); }
+        if (n.conns[hc].used || n.rtsp_hs_cnt != hs0 || hs0 == 0) return -23;
     }
     return 0;
 }

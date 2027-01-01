@@ -572,7 +572,7 @@ static int hap_save_peers(const wc_hap_t *h)
 {
     if (!h->store_dir[0]) return 0;
     char path[320];
-    snprintf(path, sizeof path, "%s/hap_peers.bin", h->store_dir);
+    snprintf(path, sizeof path, "%s/" WC_HAP_PEERS_FILE, h->store_dir);
     uint8_t raw[12 + WC_HAP_MAX_PEERS * (1 + 64 + 32)];
     memset(raw, 0, sizeof raw);
     memcpy(raw, "DHAPPE01", 8);
@@ -591,7 +591,7 @@ static void hap_load_peers(wc_hap_t *h)
     h->num_peers = 0;
     if (!h->store_dir[0]) return;
     char path[320];
-    snprintf(path, sizeof path, "%s/hap_peers.bin", h->store_dir);
+    snprintf(path, sizeof path, "%s/" WC_HAP_PEERS_FILE, h->store_dir);
     FILE *f = fopen(path, "rb");
     if (!f) return;
     uint8_t raw[12 + WC_HAP_MAX_PEERS * (1 + 64 + 32)];
@@ -886,7 +886,7 @@ int wc_hap_bind_store(wc_hap_t *h, const char *store_dir)
     chmod(h->store_dir, 0700);
 
     char idp[320];
-    snprintf(idp, sizeof idp, "%s/hap_identity.bin", h->store_dir);
+    snprintf(idp, sizeof idp, "%s/" WC_HAP_IDENTITY_FILE, h->store_dir);
     int loaded_id = 0;
     struct stat ist;
     int id_exists = (stat(idp, &ist) == 0);
@@ -1207,9 +1207,9 @@ int wc_hap_handle_pair_setup(wc_hap_t *h, mbedtls_ctr_drbg_context *drbg, int hk
             h->srp_state = 0;
             return tlv8_reply_err(resp_out, 6, HAP_ERR_UNKNOWN);
         }
-        const char *acc_id = WC_HAP_ACC_ID;
+        const char *acc_id = WC_HAP_ACC_PI;  /* must equal the advertised pi */
         size_t acc_id_len = strlen(acc_id);
-        uint8_t a_msg[32 + 32 + 32], acc_sig[64];
+        uint8_t a_msg[32 + sizeof(WC_HAP_ACC_PI) + 32], acc_sig[64];
         memcpy(a_msg, acc_x, 32);
         memcpy(a_msg + 32, acc_id, acc_id_len);
         memcpy(a_msg + 32 + acc_id_len, h->acc_ltpk, 32);
@@ -1303,9 +1303,9 @@ int wc_hap_handle_pair_verify(wc_hap_t *h, mbedtls_ctr_drbg_context *drbg,
                             "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info", h->pv_enc_key) != 0) {
             return tlv8_reply_err(resp_out, 2, HAP_ERR_UNKNOWN);
         }
-        const char *acc_id = WC_HAP_ACC_ID;
+        const char *acc_id = WC_HAP_ACC_PI;  /* must equal the advertised pi */
         size_t acc_id_len = strlen(acc_id);
-        uint8_t a_info[32 + 32 + 32], acc_sig[64];
+        uint8_t a_info[32 + sizeof(WC_HAP_ACC_PI) + 32], acc_sig[64];
         memcpy(a_info, h->pv_acc_pk, 32);
         memcpy(a_info + 32, acc_id, acc_id_len);
         memcpy(a_info + 32 + acc_id_len, h->pv_cli_pk, 32);
@@ -1673,6 +1673,19 @@ int wc_hap_selftest(void)
     wc_tlv8_put(&m5, HAP_TLV_STATE, &st5, 1);
     wc_tlv8_put(&m5, HAP_TLV_ENCRYPTED, m5_ct, m5_in.n + 16);
     if (wc_hap_handle_pair_setup(&srv, &drbg, -1, m5.p, m5.n, &resp, &arm) != 0) return -326;
+    {
+        uint8_t m6c[256], m6p[256], mid[64], msig[64], mmsg[128];
+        size_t m6l = 0, midl = 0, msl = 0;
+        if (wc_tlv8_get(resp.p, resp.n, HAP_TLV_ENCRYPTED, m6c, sizeof m6c, &m6l) != 0 || m6l <= 16 ||
+            hap_aead_decrypt(ps_key, "PS-Msg06", NULL, 0, m6c, m6l, m6p) != 0 ||
+            wc_tlv8_get(m6p, m6l - 16, HAP_TLV_IDENTIFIER, mid, sizeof mid, &midl) != 0 ||
+            wc_tlv8_get(m6p, m6l - 16, HAP_TLV_SIGNATURE, msig, sizeof msig, &msl) != 0 || msl != 64 ||
+            midl != strlen(WC_HAP_ACC_PI) || memcmp(mid, WC_HAP_ACC_PI, midl) != 0) return -327;
+        hap_hkdf_sha512(cli_K, 64, "Pair-Setup-Accessory-Sign-Salt", "Pair-Setup-Accessory-Sign-Info", mmsg);
+        memcpy(mmsg + 32, mid, midl);
+        memcpy(mmsg + 32 + midl, srv.acc_ltpk, 32);
+        if (wc_ed25519_verify(msig, mmsg, 32 + midl + 32, srv.acc_ltpk) != 0) return -328;
+    }
     wc_buf_free(&m5_in); wc_buf_free(&m5);
 
     /* Reload server from disk in a brand-new wc_hap_t instance (simulating reboot!) and run /pair-verify M1..M4 */
@@ -1714,6 +1727,16 @@ int wc_hap_selftest(void)
 
     hap_hkdf_sha512(cli_z, 32, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info", pv_key);
     if (hap_aead_decrypt(pv_key, "PV-Msg02", NULL, 0, pv2_enc, pv2el, pv2_pt) != 0) return -333;
+    /* The phone must find the advertised pi as identifier, signed with the advertised key */
+    uint8_t vid[64], vsig[64], vmsg[128];
+    size_t vidl = 0, vsl = 0;
+    if (wc_tlv8_get(pv2_pt, pv2el - 16, HAP_TLV_IDENTIFIER, vid, sizeof vid, &vidl) != 0 ||
+        wc_tlv8_get(pv2_pt, pv2el - 16, HAP_TLV_SIGNATURE, vsig, sizeof vsig, &vsl) != 0 || vsl != 64 ||
+        vidl != strlen(WC_HAP_ACC_PI) || memcmp(vid, WC_HAP_ACC_PI, vidl) != 0) return -335;
+    memcpy(vmsg, srv_x_pub, 32);
+    memcpy(vmsg + 32, vid, vidl);
+    memcpy(vmsg + 32 + vidl, cli_x_pub, 32);
+    if (wc_ed25519_verify(vsig, vmsg, 32 + vidl + 32, orig_acc_ltpk) != 0) return -336;
 
     /* Build Pair-Verify M3 -> expect M4 + arm=1 */
     uint8_t pv3_msg[128], pv3_sig[64], pv3_ct[256];
@@ -1761,8 +1784,8 @@ int wc_hap_selftest(void)
     mbedtls_entropy_free(&ent);
 
     char p1[192], p2[192];
-    snprintf(p1, sizeof p1, "%s/hap_identity.bin", tdir); unlink(p1);
-    snprintf(p2, sizeof p2, "%s/hap_peers.bin", tdir);    unlink(p2);
+    snprintf(p1, sizeof p1, "%s/" WC_HAP_IDENTITY_FILE, tdir); unlink(p1);
+    snprintf(p2, sizeof p2, "%s/" WC_HAP_PEERS_FILE, tdir);    unlink(p2);
     rmdir(tdir);
     return 0;
 }

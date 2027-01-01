@@ -68,6 +68,9 @@ typedef struct {
     uint32_t diag_logs;
     uint32_t unknown_tcp_logs;
     uint32_t tx_ok_cnt;
+    uint64_t tx_open_ms;    /* first bulk-OUT the iPhone accepted: the link is open both ways */
+    uint64_t rtsp_syn_ms;   /* latest SYN to :7000 */
+    uint32_t rtsp_hs_cnt;   /* completed TCP handshakes on :7000 */
     uint32_t tx_err_cnt;
     uint32_t ooo_tcp_cnt;
     uint32_t mdns_rx_logs;

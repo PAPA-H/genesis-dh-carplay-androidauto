@@ -857,12 +857,16 @@ typedef struct {
     int (*xclose)(void *);
 } wc_x11_t;
 
+static char g_xw_top[32] = "-";  /* topmost full-screen stock window of the last scan (xwin thread only) */
+
 static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
                           int *cam_up_o, int *host_up_o, int *block_raise_o,
                           wc_xid_t *video_o, int *vid_view_o, int *vid_top_o)
 {
     *cam_up_o = 0; *host_up_o = 0; *block_raise_o = 0;
     *video_o = 0; *vid_view_o = 0; *vid_top_o = 0;
+    int full_holds = 0;
+    snprintf(g_xw_top, sizeof g_xw_top, "-");
     wc_xid_t rr = 0, rp = 0, *kids = NULL;
     unsigned nk = 0;
     if (!xf->xtree(dpy, root, &rr, &rp, &kids, &nk) || !kids) {
@@ -893,6 +897,7 @@ static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
         int has_cls = xf->xcls(dpy, kids[i], &ch);
         const char *rc = has_cls ? ch.res_class : NULL;
         const char *rn = has_cls ? ch.res_name : NULL;
+        int holds = 0;
         if ((rc && strcmp(rc, "AppCamera") == 0) || (rn && strcmp(rn, "AppCamera") == 0)) {
             *cam_up_o = 1;
             *block_raise_o = 1;
@@ -902,20 +907,24 @@ static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
         }
         if ((rc && (strcmp(rc, "AppBtPhone") == 0 || strcmp(rc, "AppPhone") == 0 || strcmp(rc, "AppStandBy") == 0)) ||
             (rn && (strcmp(rn, "AppBtPhone") == 0 || strcmp(rn, "AppPhone") == 0 || strcmp(rn, "AppStandBy") == 0))) {
-            *block_raise_o = 1;
+            holds = 1;
         }
         if (wa.width >= disp_w && wa.height >= disp_h) {
             *vid_top_o = 0;
             /* Ambiguous/unnamed viewable fullscreen window -> never raise video over it! */
-            if (!has_cls || ((!rc || !rc[0]) && (!rn || !rn[0]))) {
-                *block_raise_o = 1;
-            }
+            if (!has_cls || ((!rc || !rc[0]) && (!rn || !rn[0]))) holds = 1;
+            /* Children come bottom to top: a phone/standby window left mapped UNDER this one is not visible */
+            full_holds = holds;
+            snprintf(g_xw_top, sizeof g_xw_top, "%s", (rc && rc[0]) ? rc : (rn && rn[0]) ? rn : "unnamed");
+        } else if (holds) {
+            *block_raise_o = 1;
         }
         if (has_cls) {
             if (ch.res_name) xf->xfree(ch.res_name);
             if (ch.res_class) xf->xfree(ch.res_class);
         }
     }
+    if (full_holds) *block_raise_o = 1;
     xf->xfree(kids);
     return 0;
 }
@@ -1012,6 +1021,10 @@ static void *xwin_thread(void *arg)
 
             /* Raise real CarPlay video window above stock UI (rate-limited 250ms, camera double-checked!) */
             uint64_t now = wc_mono_ms();
+            if (video && (!vid_view || !vid_top) && block_raise && now - last_top_warn_ms >= 5000ULL) {
+                last_top_warn_ms = now;
+                wc_log("xwin: video window 0x%lx held back by %s (viewable=%d)", (unsigned long)video, g_xw_top, vid_view);
+            }
             if (video && (!vid_view || !vid_top) && !block_raise && (now - last_raise_ms >= 250ULL)) {
                 int c2 = 0, h2 = 0, b2 = 0, vv2 = 0, vt2 = 0;
                 wc_xid_t v2 = 0;
@@ -1035,8 +1048,8 @@ static void *xwin_thread(void *arg)
                                (unsigned long)video, vv3, vt3);
                     } else if (!vt3 && now - last_top_warn_ms >= 5000ULL) {
                         last_top_warn_ms = now;
-                        wc_log("xwin: WARN video window 0x%lx still covered after raise (viewable=%d blocked=%d)",
-                               (unsigned long)video, vv3, b3);
+                        wc_log("xwin: WARN video window 0x%lx still covered by %s after raise (viewable=%d blocked=%d)",
+                               (unsigned long)video, g_xw_top, vv3, b3);
                     }
                 }
             }
@@ -1198,7 +1211,7 @@ static int g_usb_list_err = 0;  /* last libusb_get_device_list() failed (not mer
 /* Call only while no device handle is open and no session thread is running */
 static void usb_reinit_ctx(void)
 {
-    if (!U.so || !uctx) { (void)usb_load(); return; }
+    if (!U.so || !U.exit || !U.init || !uctx) { (void)usb_load(); return; }
     if (uctx) {
         U.exit(uctx);
         uctx = NULL;
@@ -2170,7 +2183,6 @@ static void *iap2_control_thread(void *arg)
         wc_buf_t rxbuf = { NULL, 0, 0 };
         uint8_t tmp[4096];
         uint64_t last_syn = wc_mono_ms();
-        uint64_t link_open_ms = 0;  /* first loop tick that saw NCM data from the iPhone */
         while (g_running && !s->abort) {
             int r = wc_mux_stream_read(&s->mux, tmp, sizeof tmp, 250);
             if (r < 0) { wc_log("iAP2 control stream closed (r=%d)", r); break; }
@@ -2186,18 +2198,19 @@ static void *iap2_control_thread(void *arg)
             }
             /* Publish synchronized iAP2 start/ACK flags; 0x4301 is repeated at most once, and only after silence */
             int snap_rtsp = 0;
-            uint32_t snap_ntb = 0, snap_syn = 0;
+            uint32_t snap_ntb = 0;
+            uint64_t link_open_ms = 0;
             pthread_mutex_lock(&g_sess_lock);
             s->cp_start_sent_flag = (s->iap2.cp_start_sent_ms != 0) ? 1 : 0;
             s->cp_start_acked_flag = s->iap2.cp_start_acked;
-            snap_rtsp = s->rtsp_ever_connected;
+            link_open_ms = s->ncm.tx_open_ms;
+            /* A SYN from before the link opened got no answer, so it does not count as an attempt */
+            snap_rtsp = s->ncm.rtsp_hs_cnt > 0 || (link_open_ms != 0 && s->ncm.rtsp_syn_ms >= link_open_ms);
             snap_ntb = s->ncm.rx_ntb_cnt;
-            snap_syn = s->ncm.rx_syn_cnt;
             pthread_mutex_unlock(&g_sess_lock);
-            if (link_open_ms == 0 && snap_ntb > 0) link_open_ms = wc_mono_ms();
             if (s->iap2.cp_start_avail &&
                 wc_iap2_cp_resend_due(wc_mono_ms(), s->iap2.cp_start_sent_ms, link_open_ms,
-                                      s->iap2.cp_start_resent, snap_rtsp || snap_syn > 0)) {
+                                      s->iap2.cp_start_resent, snap_rtsp)) {
                 s->iap2.cp_start_resent = 1;
                 wc_log("iAP2: no :7000 SYN (link opened %s 0x4301) -> repeating 0x4301 once",
                        link_open_ms > s->iap2.cp_start_sent_ms ? "after" : "before");
@@ -3256,7 +3269,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.10 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.11 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

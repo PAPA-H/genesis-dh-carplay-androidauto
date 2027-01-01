@@ -9,6 +9,10 @@
 #include "mbedtls/ctr_drbg.h"
 
 #define WC_HAP_ACC_ID   "02:44:48:20:15:01"
+/* v2: pairings made up to R1.4.10 were signed with the MAC as identifier. A phone that kept one would reject the
+ * same key under a new identifier, so start with a new key; the old files stay for a rollback. */
+#define WC_HAP_IDENTITY_FILE "hap_identity2.bin"
+#define WC_HAP_PEERS_FILE    "hap_peers2.bin"
 #define WC_HAP_ACC_PI   "e5f7a68d-7b0f-4305-984b-974f677a1500"
 /* AirPlay source version: must read the same in mDNS, RTSP Server, /info and iAP2 0x4301 */
 #define WC_AIRPLAY_SRCVERS "366.0"
