@@ -268,14 +268,14 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                     diff = ' changed=%s' % str([(i, old[i], raw[i]) for i in range(len(raw)) if old[i] != raw[i]])
                 st['q_raw'] = raw
                 # Verified from BIN/AppNavi + librpmclient.so + real-car n=53 0x0211 replies:
-                # raw[2]=main(0x01), raw[4]=navi voice(0x02), raw[52]=navi alert/mix(0x70)
+                # raw[2]=main(0x01), raw[3]=navi voice(0x02) [changed=[(3,5,4)]], raw[52]=navi alert/mix(0x70) [changed=[(51,5,4),(52,10,4)]]
                 # Keep v02 and v70 strictly independent (NEVER fabricate v70 from v02 on short reply!)
-                if len(raw) >= 5:
+                if len(raw) >= 4:
                     got_any = False
                     if 0 <= raw[2] <= 100:
                         st['main01'] = raw[2]
-                    if 0 <= raw[4] <= 45:
-                        st['v02'] = raw[4]
+                    if 0 <= raw[3] <= 45:
+                        st['v02'] = raw[3]
                         got_any = True
                     if len(raw) > 52 and 0 <= raw[52] <= 45:
                         st['v70'] = raw[52]
@@ -3400,7 +3400,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.2 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.3 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
