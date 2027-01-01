@@ -68,6 +68,17 @@ F4_KEEPALIVE_S = 15.0
 MEDIA_PAUSE_CLEAR_S = 60.0
 OEM_SEARCH_PAUSE_S = 20.0
 INACTIVE_DEBOUNCE_S = 0.40
+HUD_TX_0115_PATH = '/tmp/dh-hud-tx-0115'
+
+def _hud_mono_time():
+    try:
+        f = open('/proc/uptime', 'r')
+        try:
+            return float(f.read().split()[0])
+        finally:
+            f.close()
+    except Exception:
+        return time.time()
 
 # EXACT Genesis DH HU_CLU_PE_02 (0x0115) table decoded from LIBIENGINE1.so MakeClusterInfoFromEvent:
 # Tuple: (Byte0 TBT_Display_Type, Byte3 TBT_Direction)
@@ -567,6 +578,7 @@ class HudTransmitter(object):
         self.stock_0114_ts = 0.0
         self.media_yield_until = 0.0
         self.last_48f_frame = ''
+        self._own_0115_ring = []
 
         if hud_disabled():
             log('HUD TX disabled (kill-switch or AAHU_HUD_TX=0); observe-only mode')
@@ -592,6 +604,29 @@ class HudTransmitter(object):
         if now is None:
             now = time.time()
         return (now < self.stock_navi_until) or (now < self.oem_search_until)
+
+    def _record_own_0115(self, data8):
+        # Record our own 0x0115 TX (monotonic uptime + hex) in-place BEFORE send_frame so
+        # dh-ui.py's read-only CAN 0x0115 OEM-route observer never mistakes our loopback TX for AppNavi.
+        # Uses O_WRONLY|O_CREAT|O_TRUNC in-place (zero rename/unlink -> zero /tmp sticky-bit conflict).
+        now_m = _hud_mono_time()
+        hx = binascii.hexlify(data8)
+        self._own_0115_ring.append((now_m, hx))
+        if len(self._own_0115_ring) > 4:
+            self._own_0115_ring = self._own_0115_ring[-4:]
+        payload = ''.join(['%.3f %s\n' % (t, h) for (t, h) in self._own_0115_ring])
+        fd = -1
+        try:
+            fd = os.open(HUD_TX_0115_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0x1b6)
+            os.write(fd, payload)
+        except Exception:
+            pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
 
     def poll_stock_navi(self):
         if self.can is None:
@@ -739,6 +774,8 @@ class HudTransmitter(object):
             return False
         if self.last_can_bytes.get(can_id) == data8:
             return True
+        if can_id == 0x0115:
+            self._record_own_0115(data8)
         ok = self.can.send_frame(can_id, data8)
         if ok:
             self.last_can_bytes[can_id] = data8

@@ -643,6 +643,8 @@ def export_boot_logs_once():
             ('/rw_data/dhwc/bus-diag.log', 'bus-diag-dhwc.log'),
             ('/rw_data/dhwc/dhwc.log', 'dhwc.log'),
             ('/rw_data/dh-arbiter.log', 'dh-arbiter.log'),
+            ('/rw_data/tmu-diag.log', 'tmu-diag.log'),
+            ('/rw_data/tmu-diag.log.old', 'tmu-diag.log.old'),
         )
         for src, name in copies:
             if os.path.isfile(src) and os.path.getsize(src) > 0:
@@ -688,6 +690,260 @@ def write_op_snapshot(first_boot=False):
         os.rename(tmp, opl)
     except Exception:
         pass
+
+# ---------- Opt-in Read-Only Bluelink / TMU D-Bus Diagnostic Logger ----------
+# Enabled ONLY when /navi/enable-bluelink-diag(.txt) or /rw_data/enable-bluelink-diag(.txt) exists.
+# Read-only dbus-monitor (no vehicle-service or MOST calls; bus daemon Hello/AddMatch only).
+TMU_DIAG_LOG = os.path.join(RW_DIR, 'tmu-diag.log')
+
+TMU_DIAG_CODE = """import os, sys, time, signal, select, subprocess
+run = [True]
+def _s(a, b): run[0] = False
+signal.signal(signal.SIGTERM, _s)
+signal.signal(signal.SIGINT, _s)
+logp = sys.argv[1]
+maxb = 262144
+def join_bus():
+    for tgt in ('UIStateManagerDaemon', 'AppNavi', 'MOSTManager', 'AppHomeMenu'):
+        for p in os.listdir('/proc'):
+            if not p.isdigit(): continue
+            try:
+                c0 = open('/proc/%s/cmdline' % p, 'rb').read().split('\\0')[0]
+                if not (c0 == tgt or c0.endswith('/' + tgt)): continue
+                raw = open('/proc/%s/environ' % p, 'rb').read()
+                st = os.stat('/proc/%s' % p)
+            except Exception:
+                continue
+            for kv in raw.split('\\0'):
+                if kv.startswith('DBUS_SESSION_BUS_ADDRESS='):
+                    os.environ['DBUS_SESSION_BUS_ADDRESS'] = kv.split('=', 1)[1]
+                    if os.getuid() == 0 and st.st_uid != 0:
+                        try: os.setgroups([])
+                        except Exception: pass
+                        os.setgid(st.st_gid)
+                        os.setuid(st.st_uid)
+                    return True
+    return False
+def wlog(line):
+    try:
+        if os.path.exists(logp) and os.path.getsize(logp) > maxb:
+            rotated = False
+            try:
+                src = open(logp, 'rb')
+                data = src.read()
+                src.close()
+                dst = open(logp + '.old', 'wb')
+                dst.write(data)
+                dst.close()
+                open(logp, 'wb').close()
+                rotated = True
+            except Exception:
+                pass
+            if not rotated:
+                # Hard size bound even if .old is unwritable (never grow unbounded on /rw_data)
+                try:
+                    open(logp, 'wb').close()
+                except Exception:
+                    pass
+        f = open(logp, 'a')
+        f.write(line)
+        f.close()
+    except Exception:
+        pass
+if not join_bus():
+    wlog('%.2f # tmu-diag: session bus not found\\n' % time.time())
+    sys.exit(1)
+dm = None
+for d in ('/usr/bin', '/bin', '/usr/local/bin'):
+    p = os.path.join(d, 'dbus-monitor')
+    if os.path.exists(p) and os.access(p, os.X_OK):
+        dm = p
+        break
+if not dm:
+    wlog('%.2f # tmu-diag: dbus-monitor missing\\n' % time.time())
+    sys.exit(2)
+rules = [
+    "type='signal',path='/telephone',member='ModemLevel'",
+    "type='signal',path='/telephone',member='ModemDataStatus'",
+    "type='signal',path='/telephone',member='TMServiceStatus'",
+    "type='signal',path='/ibox',member='RegistrationFlag'",
+    "type='signal',path='/ibox',member='GISRequestResult'",
+    "type='signal',path='/ibox',member='GISDataRequestResult'",
+    "type='signal',path='/ibox',member='GISDataAvailable'",
+    "type='signal',path='/ibox',member='GISDataAvailableError'",
+    "type='signal',path='/ibox',member='IBOXFunctionBlockInvisible'",
+    "type='method_call',path='/ibox',member='StartGISRequest'",
+    "type='method_call',path='/ibox',member='StartGISDataRequest'",
+]
+wlog('%.2f # tmu-diag started (read-only) uid=%d\\n' % (time.time(), os.getuid()))
+pr = subprocess.Popen([dm, '--session'] + rules, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True)
+fd = pr.stdout.fileno()
+buf = ''
+keep_next = 0
+in_modem_level = False
+last_ml_val = ''
+last_ml_ts = 0.0
+ml_hdr = ''
+try:
+    while run[0]:
+        try:
+            r, _, _ = select.select([fd], [], [], 1.0)
+        except Exception:
+            continue
+        if not r:
+            if pr.poll() is not None:
+                break
+            continue
+        ch = os.read(fd, 4096)
+        if not ch:
+            break
+        buf += ch
+        while '\\n' in buf:
+            ln, buf = buf.split('\\n', 1)
+            s = ln.strip()
+            now_t = time.time()
+            if 'member=' in s:
+                keep_next = 6
+                if 'member=ModemLevel' in s:
+                    in_modem_level = True
+                    ml_hdr = s
+                else:
+                    in_modem_level = False
+                    wlog('%.2f %s\\n' % (now_t, s))
+            elif keep_next > 0:
+                keep_next -= 1
+                if in_modem_level and (s.startswith('uint') or s.startswith('int') or s.startswith('byte ')):
+                    in_modem_level = False
+                    if s != last_ml_val or (now_t - last_ml_ts >= 60.0):
+                        last_ml_val = s
+                        last_ml_ts = now_t
+                        wlog('%.2f %s | %s\\n' % (now_t, ml_hdr, s[:160]))
+                elif (not in_modem_level) and (s.startswith('uint') or s.startswith('int') or
+                      s.startswith('boolean') or s.startswith('byte ') or s.startswith('string "/')):
+                    wlog('%.2f   %s\\n' % (now_t, s[:160]))
+            elif ('Error' in s or 'Failed' in s or 'dbus-monitor:' in s):
+                wlog('%.2f # err: %s\\n' % (now_t, s[:180]))
+finally:
+    try:
+        if pr.poll() is None:
+            pr.terminate()
+    except Exception:
+        pass
+    for _ in range(10):
+        if pr.poll() is not None:
+            break
+        time.sleep(0.05)
+    try:
+        if pr.poll() is None:
+            pr.kill()
+        rc = pr.wait()
+    except Exception:
+        rc = -1
+    wlog('%.2f # tmu-diag stopped rc=%s\\n' % (time.time(), str(rc)))
+"""
+
+def _tmu_diag_enabled():
+    if ROOT_DIR:
+        return False
+    for p in (os.path.join(NAVI_DIR, 'enable-bluelink-diag'),
+              os.path.join(NAVI_DIR, 'enable-bluelink-diag.txt'),
+              os.path.join(RW_DIR, 'enable-bluelink-diag'),
+              os.path.join(RW_DIR, 'enable-bluelink-diag.txt')):
+        if os.path.exists(p):
+            return True
+    return False
+
+def find_tmu_diag_procs():
+    """Find all (pid, starttime) with DH_TMU_DIAG= and all their descendants (including dbus-monitor)."""
+    me = os.getpid()
+    tree_pp = {}
+    st_map = {}
+    matched = set()
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        entries = []
+    for ent in entries:
+        if not ent.isdigit():
+            continue
+        p = int(ent)
+        if p == me:
+            continue
+        info = proc_stat_info(p)
+        if info is None:
+            continue
+        tree_pp[p] = info[0]
+        st_map[p] = info[1]
+        if proc_has_env_token(p, 'DH_TMU_DIAG='):
+            matched.add(p)
+    q = list(matched)
+    while q:
+        cur = q.pop(0)
+        for p, pp in tree_pp.items():
+            if pp == cur and p not in matched:
+                matched.add(p)
+                q.append(p)
+    return [(p, st_map[p]) for p in sorted(matched, reverse=True) if p in st_map]
+
+def sweep_stale_tmu_diag():
+    for attempt in range(2):
+        procs = find_tmu_diag_procs()
+        if not procs:
+            return
+        sig = signal.SIGTERM if attempt == 0 else signal.SIGKILL
+        for p, stt in procs:
+            sig_if_same(p, stt, sig)
+        deadline = mono_time() + (1.5 if attempt == 0 else 0.5)
+        while mono_time() < deadline:
+            if not find_tmu_diag_procs():
+                return
+            time.sleep(0.1)
+
+def start_tmu_diag():
+    if not _tmu_diag_enabled():
+        return None
+    sweep_stale_tmu_diag()
+    try:
+        for lp in (TMU_DIAG_LOG, TMU_DIAG_LOG + '.old'):
+            if not os.path.exists(lp):
+                open(lp, 'a').close()
+            try:
+                os.chown(lp, 500, 500)
+                os.chmod(lp, 0x1b6)
+            except Exception:
+                log('WARN: tmu-diag chmod/chown failed on %s: %s' % (lp, sys.exc_info()[1]))
+        env = os.environ.copy()
+        env['DH_TMU_DIAG'] = '1'
+        env.pop('DH_SESSION', None)
+        dn_r = open('/dev/null', 'r')
+        dn_w = open('/dev/null', 'w')
+        try:
+            pr = subprocess.Popen([sys.executable or '/usr/bin/python', '-c', TMU_DIAG_CODE, TMU_DIAG_LOG],
+                                  env=env, stdin=dn_r, stdout=dn_w, stderr=dn_w, close_fds=True)
+        finally:
+            dn_r.close()
+            dn_w.close()
+        log('started opt-in read-only Bluelink/TMU diag logger pid=%d' % pr.pid)
+        return pr
+    except Exception:
+        log('start_tmu_diag failed: %s' % sys.exc_info()[1])
+        return None
+
+def stop_tmu_diag(pr):
+    if pr is not None:
+        try:
+            if pr.poll() is None:
+                pr.terminate()
+            for _ in range(15):
+                if pr.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if pr.poll() is None:
+                pr.kill()
+            pr.wait()
+        except Exception:
+            pass
+    sweep_stale_tmu_diag()
 
 def launch_session(mode, token, dev):
     cmd = mode_cmd(mode)
@@ -826,6 +1082,11 @@ def main():
     if not ROOT_DIR:
         export_boot_logs_once()
         write_op_snapshot(first_boot=True)
+        sweep_stale_tmu_diag()
+
+    tmu_diag_proc = start_tmu_diag()
+    last_tmu_chk = mono_time()
+    last_tmu_start = last_tmu_chk if tmu_diag_proc is not None else 0.0
 
     if st == 'IDLE':
         write_state('IDLE', '-', '-', '-')
@@ -850,6 +1111,20 @@ def main():
                     fail_counts.pop(bk, None)
 
             now = mono_time()
+            if (not ROOT_DIR) and (now - last_tmu_chk >= 10.0):
+                last_tmu_chk = now
+                want_diag = _tmu_diag_enabled()
+                if want_diag:
+                    if tmu_diag_proc is not None and tmu_diag_proc.poll() is not None:
+                        log('tmu-diag exited rc=%s; will retry after 30s cooldown' % str(tmu_diag_proc.returncode))
+                        tmu_diag_proc = None
+                    if tmu_diag_proc is None and (now - last_tmu_start >= 30.0):
+                        last_tmu_start = now
+                        tmu_diag_proc = start_tmu_diag()
+                elif tmu_diag_proc is not None:
+                    log('enable-bluelink-diag removed: stopping tmu-diag')
+                    stop_tmu_diag(tmu_diag_proc)
+                    tmu_diag_proc = None
             if (not ROOT_DIR) and (now - last_op_ts >= 60.0):
                 last_op_ts = now
                 rotate_session_logs()
@@ -957,6 +1232,7 @@ def main():
 
             time.sleep(poll_interval)
     finally:
+        stop_tmu_diag(tmu_diag_proc)
         if active_proc is not None or active_token is not None:
             teardown_session(active_proc, active_stt, active_token, 'arbiter exit')
         write_state('IDLE', '-', '-', '-')

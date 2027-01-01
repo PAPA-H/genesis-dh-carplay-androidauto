@@ -1013,6 +1013,177 @@ def _unlink_navi_throttled_file():
 def _navi_managed():
     return navi_state['paused_pid'] > 0 or bool(navi_state['throttled_pids'])
 
+# ---------- Read-Only In-Process CAN 0x0115 OEM Route Observer ----------
+# Runs directly inside dh-ui.py in all 3 modes (aa/cp/wc), even when disable-hud is set or
+# before phone nav starts. ZERO CAN TX, monotonic /proc/uptime timing, 600s red-light/jam cap,
+# and aa-hud.py own-TX echo rejection via /tmp/dh-hud-tx-0115 (in-place 0666 file).
+HUD_TX_0115_PATH = '/tmp/dh-hud-tx-0115'
+OEM_NAVI_QUIET_CAP_S = 600.0
+_oem_navi_lock = threading.Lock()
+_oem_navi_state = {'active': False, 'last_active_mono': 0.0, 'idle08_cnt': 0}
+
+def _oem_navi_priority_enabled():
+    # Opt-out kill-switch for users who want max projection FPS even during active OEM route.
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
+        if os.path.exists(d + 'disable-oem-navi-priority') or os.path.exists(d + 'disable-oem-navi-priority.txt'):
+            return False
+    return True
+
+def _prepare_hud_tx_0115_file():
+    # Ensure uid 500 (aa-hud.py) can always write in-place even if an earlier root-owned file existed.
+    try:
+        if os.getuid() == 0 and os.path.exists(HUD_TX_0115_PATH):
+            st = os.stat(HUD_TX_0115_PATH)
+            if st.st_uid != 500:
+                try:
+                    os.unlink(HUD_TX_0115_PATH)
+                except Exception:
+                    pass
+        if not os.path.exists(HUD_TX_0115_PATH):
+            open(HUD_TX_0115_PATH, 'a').close()
+        if os.getuid() == 0:
+            try:
+                os.chown(HUD_TX_0115_PATH, 500, 500)
+            except Exception:
+                pass
+        os.chmod(HUD_TX_0115_PATH, 0x1b6)
+    except Exception:
+        pass
+
+def _is_own_hud_0115(data8, now_m):
+    if len(data8) != 8:
+        return False
+    try:
+        raw = open(HUD_TX_0115_PATH, 'r').read(512)
+    except Exception:
+        return False
+    if not raw:
+        return False
+    hx = ''.join(['%02x' % ord(b) for b in data8])
+    for ln in raw.splitlines():
+        parts = ln.strip().split()
+        if len(parts) < 2:
+            continue
+        if parts[1].lower() == hx:
+            try:
+                ts = float(parts[0])
+            except Exception:
+                continue
+            if -0.5 <= (now_m - ts) <= 1.5:
+                return True
+    return False
+
+def _process_oem_0115_frame(data8, now_m=None):
+    if not data8:
+        return False
+    if now_m is None:
+        now_m = _mono_time()
+    if len(data8) == 8 and _is_own_hud_0115(data8, now_m):
+        return False
+    b0 = ord(data8[0])
+    ev_msg = ''
+    with _oem_navi_lock:
+        if b0 not in (0x00, 0x08):
+            was = _oem_navi_state['active']
+            _oem_navi_state['active'] = True
+            _oem_navi_state['last_active_mono'] = now_m
+            _oem_navi_state['idle08_cnt'] = 0
+            if not was:
+                ev_msg = 'OEM route/search active on CAN 0x0115 (b0=0x%02x): protecting AppNavi scheduling' % b0
+        elif b0 == 0x08:
+            if _oem_navi_state['active'] and (now_m - _oem_navi_state['last_active_mono'] >= 5.0):
+                _oem_navi_state['idle08_cnt'] += 1
+                if _oem_navi_state['idle08_cnt'] >= 3:
+                    _oem_navi_state['active'] = False
+                    _oem_navi_state['idle08_cnt'] = 0
+                    ev_msg = 'OEM route ended on CAN 0x0115 (0x08 x3)'
+    if ev_msg:
+        log(ev_msg)
+    return bool(ev_msg)
+
+def _is_oem_navi_active(now_m=None):
+    if not _oem_navi_priority_enabled():
+        return False
+    if now_m is None:
+        now_m = _mono_time()
+    expired = False
+    with _oem_navi_lock:
+        if not _oem_navi_state['active']:
+            return False
+        if (now_m - _oem_navi_state['last_active_mono']) > OEM_NAVI_QUIET_CAP_S:
+            _oem_navi_state['active'] = False
+            _oem_navi_state['idle08_cnt'] = 0
+            expired = True
+        else:
+            return True
+    if expired:
+        log('OEM route 600s quiet cap reached')
+    return False
+
+def _oem_navi_watch_loop():
+    _prepare_hud_tx_0115_file()
+    libc = None
+    sfd = -1
+    try:
+        libc = ctypes.CDLL('libc.so.6')
+        c_ss = ctypes.c_ssize_t if hasattr(ctypes, 'c_ssize_t') else ctypes.c_long
+        libc.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        libc.socket.restype  = ctypes.c_int
+        libc.ioctl.argtypes  = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+        libc.ioctl.restype   = ctypes.c_int
+        libc.setsockopt.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+        libc.setsockopt.restype  = ctypes.c_int
+        libc.bind.argtypes   = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+        libc.bind.restype    = ctypes.c_int
+        libc.recv.argtypes   = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.recv.restype    = c_ss
+        libc.close.argtypes  = [ctypes.c_int]
+        libc.close.restype   = ctypes.c_int
+
+        sfd = libc.socket(29, 3, 1)  # PF_CAN, SOCK_RAW, CAN_RAW
+        if sfd < 0:
+            return
+        ifreq = ctypes.create_string_buffer(struct.pack('16sI12x', b'can0', 0), 32)
+        if libc.ioctl(sfd, 0x8933, ifreq) < 0:  # SIOCGIFINDEX
+            libc.close(sfd)
+            return
+        ifindex = struct.unpack_from('I', ifreq.raw, 16)[0]
+        # Kernel-filtered strictly to CAN ID 0x0115 (11-bit data frames only); ZERO TX ever!
+        flt = ctypes.create_string_buffer(struct.pack('=II', 0x0115, 0xC00007FF), 8)
+        libc.setsockopt(sfd, 101, 1, flt, 8)  # SOL_CAN_RAW, CAN_RAW_FILTER
+        addr = ctypes.create_string_buffer(struct.pack('=HHiII', 29, 0, ifindex, 0, 0), 16)
+        if libc.bind(sfd, addr, 16) < 0:
+            libc.close(sfd)
+            return
+        fl = fcntl.fcntl(sfd, fcntl.F_GETFL)
+        fcntl.fcntl(sfd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        rxbuf = ctypes.create_string_buffer(16)
+        log('OEM route CAN 0x0115 read-only observer started (fd=%d)' % sfd)
+        while state['running']:
+            try:
+                rl, _, _ = select.select([sfd], [], [], 0.5)
+            except Exception:
+                continue
+            if not rl:
+                continue
+            while state['running']:
+                n = libc.recv(sfd, rxbuf, 16, 0x40)  # MSG_DONTWAIT
+                if n < 16:
+                    break
+                raw = rxbuf.raw
+                cid, dlc = struct.unpack_from('=IB', raw, 0)
+                if (cid & 0xE0000000) != 0 or (cid & 0x7FF) != 0x0115 or dlc < 1:
+                    continue
+                _process_oem_0115_frame(raw[8:8 + min(dlc, 8)])
+    except Exception:
+        pass
+    finally:
+        if sfd >= 0 and libc is not None:
+            try:
+                libc.close(sfd)
+            except Exception:
+                pass
+
 def find_verified_pids(proc_name):
     pids = []
     try:
@@ -1283,6 +1454,10 @@ def _pin_decoder_cpu0():
     return ok
 
 def pause_appnavi():
+    if _is_oem_navi_active():
+        if _navi_managed() or _quiet['on']:
+            resume_appnavi('OEM route active')
+        return
     hud_quiet(True)
     if not _navi_pause_enabled():
         return
@@ -3648,6 +3823,9 @@ def main():
         mw = threading.Thread(target=mic_watch_loop)
         mw.setDaemon(True)
         mw.start()
+        ow = threading.Thread(target=_oem_navi_watch_loop)
+        ow.setDaemon(True)
+        ow.start()
     th = threading.Thread(target=touch_loop)
     th.daemon = True
     th.start()

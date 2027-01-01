@@ -128,7 +128,7 @@ stop_existing() {
   for _pd in /proc/[0-9]*; do
     _pid=${_pd#/proc/}
     [ "$_pid" = "$$" ] && continue
-    if [ -r "$_pd/environ" ] && tr '\0' '\n' < "$_pd/environ" 2>/dev/null | grep -q '^DH_SESSION='; then
+    if [ -r "$_pd/environ" ] && tr '\0' '\n' < "$_pd/environ" 2>/dev/null | grep -qE '^DH_SESSION=|^DH_TMU_DIAG='; then
       kill_tree "$_pid"
       continue
     fi
@@ -269,11 +269,15 @@ if [ -n "$LOGSD" ]; then
     echo "--- key findings (Xv candidates / pcm owner / dropped prompts / CP route data) ---"
     grep -hE "Xv adaptor|Xv candidate|Xv grabbed|preferred Xv" /rw_data/aahu/video-mode.log /rw_data/dhcp/video-mode.log /rw_data/imirror/video-mode.log 2>/dev/null | tail -n 24
     grep -hE "pcm owner|prompt dropped|navi.200.|HUD: req|hud: |stock navi voice|audio device|mic source|mic owner" /rw_data/aahu/aahu.log /rw_data/dhcp/dhcp.log 2>/dev/null | tail -n 80
-    for lf in /rw_data/cp-appupgrade.log /rw_data/dh-arbiter.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhwc/dhwc.log /rw_data/dhwc/dh-ui.log /tmp/dhwc-status.txt; do
+    for lf in /rw_data/cp-appupgrade.log /rw_data/dh-arbiter.log /rw_data/tmu-diag.log /rw_data/aahu/aahu.log /rw_data/aahu/dh-ui.log /rw_data/aahu/hud.log /rw_data/dhcp/dhcp.log /rw_data/dhcp/hud.log /rw_data/dhcp/dh-ui.log /rw_data/dhwc/dhwc.log /rw_data/dhwc/dh-ui.log /tmp/dhwc-status.txt; do
       [ -f "$lf" ] || continue
       echo "--- $lf (tail 160) ---"
       tail -n 160 "$lf" 2>/dev/null
     done
+    if [ -f "$SDROOT/DATA/OFFROUTE.txt" ]; then
+      echo "--- $SDROOT/DATA/OFFROUTE.txt ---"
+      cat "$SDROOT/DATA/OFFROUTE.txt" 2>/dev/null
+    fi
   } >> "$DLOG" 2>/dev/null
   rm -f "$AU_DMESG" "$AU_DMESG_CLEAN" 2>/dev/null
 fi
@@ -289,6 +293,11 @@ if [ -x /usr/bin/python ]; then
   while [ $_lw -lt 20 ] && [ ! -s "/tmp/.au-updlock.$$" ]; do sleep 0.1 2>/dev/null || sleep 1; _lw=$((_lw + 1)); done
 fi
 stop_existing
+# Copy tmu-diag.log AFTER stop_existing() so there is zero mid-rotation torn snapshot
+if [ -n "$LOGSD" ] && mkdir -p "$SDROOT/DH_LOGS" 2>/dev/null; then
+  [ -f /rw_data/tmu-diag.log ] && cp -f /rw_data/tmu-diag.log "$SDROOT/DH_LOGS/tmu-diag.log" 2>/dev/null
+  [ -f /rw_data/tmu-diag.log.old ] && cp -f /rw_data/tmu-diag.log.old "$SDROOT/DH_LOGS/tmu-diag.log.old" 2>/dev/null
+fi
 
 INSTALLED=0
 FAIL=0
