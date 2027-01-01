@@ -230,6 +230,24 @@ void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id)
     c->syn_pending = 0;
 }
 
+void wc_ncm_tcp_fin(wc_ncm_t *n, int conn_id)
+{
+    if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return;
+    wc_tcp_conn_t *c = &n->conns[conn_id];
+    if (c->established) {
+        (void)tcp_flush_unsent(n, c);
+        (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_FIN | TCP_ACK, NULL, 0);
+        c->tx_seq++;
+    } else {
+        (void)send_tcp_seg_at(n, c, c->tx_seq, TCP_RST, NULL, 0);
+    }
+    c->used = 0;
+    c->established = 0;
+    c->tx_unacked = 0;
+    c->tx_sent = 0;
+    c->syn_pending = 0;
+}
+
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len)
 {
     if (!n || conn_id < 0 || conn_id >= WC_NCM_MAX_TCP || !n->conns[conn_id].used) return -1;
@@ -440,6 +458,7 @@ static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t s
     if (ilen < 8) return;
     uint8_t type = icmp[0];
     if (type == 133 && ilen >= 8) { /* Router Solicitation -> minimal Router Advertisement (134) */
+        n->rx_icmp_other_cnt++;
         static const uint8_t unspec[16] = { 0 };
         static const uint8_t all_nodes_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x01 };
         static const uint8_t all_nodes_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
@@ -461,7 +480,13 @@ static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t s
         static const uint8_t all_nodes_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x01 };
         static const uint8_t all_nodes_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
         const uint8_t *target = icmp + 8;
-        if (memcmp(target, n->local_ip6, 16) != 0) return;
+        int match = (memcmp(target, n->local_ip6, 16) == 0);
+        if (++n->diag_logs <= 40) {
+            wc_log("NCM RX ICMPv6 NS target=%02x%02x::%02x%02x:%02x%02x:%02x%02x:%02x%02x match_local=%d",
+                   target[0], target[1], target[8], target[9], target[10], target[11],
+                   target[12], target[13], target[14], target[15], match);
+        }
+        if (!match) return;
         int is_unspec = (memcmp(src_ip6, unspec, 16) == 0);
         const uint8_t *dst_ip6 = is_unspec ? all_nodes_ip6 : src_ip6;
         const uint8_t *dst_mac = is_unspec ? all_nodes_mac : src_mac;
@@ -476,6 +501,7 @@ static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t s
         wr_be16(na + 2, ck);
         send_ip6_pkt(n, dst_mac, dst_ip6, IP6_NH_ICMPV6, na, sizeof na);
     } else if (type == 128) { /* Echo Request -> Echo Reply (129) */
+        n->rx_icmp_other_cnt++;
         if (ilen > 1400) return;
         uint8_t rep[1400];
         memcpy(rep, icmp, ilen);
@@ -483,6 +509,11 @@ static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t s
         uint16_t ck = ip6_checksum(n->local_ip6, src_ip6, IP6_NH_ICMPV6, rep, ilen);
         wr_be16(rep + 2, ck);
         send_ip6_pkt(n, src_mac, src_ip6, IP6_NH_ICMPV6, rep, ilen);
+    } else {
+        n->rx_icmp_other_cnt++;
+        if (++n->diag_logs <= 40) {
+            wc_log("NCM RX ICMPv6 type=%u code=%u len=%u", type, icmp[1], (unsigned)ilen);
+        }
     }
 }
 
@@ -532,6 +563,7 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
         c->tx_seq = c->tx_una_seq + 1;
         return;
     }
+    n->rx_tcp_non_syn_cnt++;
     if (cid < 0) return;
     wc_tcp_conn_t *c = &n->conns[cid];
     if (flags & TCP_RST) {
@@ -646,22 +678,39 @@ static size_t dns_read_name(const uint8_t *dns, size_t dlen, size_t off, char *o
 
 static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
 {
-    if (len < 14) return;
+    if (len < 14) { n->rx_drop_cnt++; return; }
     uint16_t et = rd_be16(eth + 12);
     if (et != ETH_P_IPV6) {
-        if (!n->non_ip6_logged) {
-            wc_log("NCM RX non-IPv6 ethertype=0x%04x len=%u", et, (unsigned)len);
-            n->non_ip6_logged = 1;
+        if (et == 0x0800) {
+            n->rx_ipv4_cnt++;
+            if (len >= 34 && ++n->diag_logs <= 40) {
+                uint8_t ihl = (uint8_t)((eth[14] & 0x0F) * 4);
+                uint8_t proto = eth[14 + 9];
+                uint16_t sp = 0, dp = 0;
+                if (ihl >= 20 && 14 + (size_t)ihl + 4 <= len && (proto == 6 || proto == 17)) {
+                    sp = rd_be16(eth + 14 + ihl);
+                    dp = rd_be16(eth + 14 + ihl + 2);
+                }
+                wc_log("NCM RX IPv4 proto=%u %u->%u len=%u", proto, sp, dp, (unsigned)len);
+            }
+        } else if (et == 0x0806) {
+            n->rx_arp_cnt++;
+        } else {
+            n->rx_other_cnt++;
+            if (!n->non_ip6_logged) {
+                wc_log("NCM RX non-IPv6 ethertype=0x%04x len=%u", et, (unsigned)len);
+                n->non_ip6_logged = 1;
+            }
         }
         return;
     }
-    if (len < 14 + 40) return;
+    if (len < 14 + 40) { n->rx_drop_cnt++; return; }
     const uint8_t *src_mac = eth + 6;
     const uint8_t *ip = eth + 14;
-    if ((ip[0] >> 4) != 6) return;
+    if ((ip[0] >> 4) != 6) { n->rx_drop_cnt++; return; }
     uint16_t plen = rd_be16(ip + 4);
     uint8_t nh = ip[6];
-    if (14 + 40 + (size_t)plen > len) return;
+    if (14 + 40 + (size_t)plen > len) { n->rx_drop_cnt++; return; }
     const uint8_t *src_ip6 = ip + 8;
     const uint8_t *payload = ip + 40;
 
@@ -680,62 +729,77 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
         uint16_t sp = rd_be16(payload + 0);
         uint16_t dp = rd_be16(payload + 2);
         uint16_t ul = rd_be16(payload + 4);
-        if (ul >= 8 && ul <= plen) {
-            if (dp == 5353 && ul >= 20) {
-                n->rx_mdns_cnt++;
-                const uint8_t *dns = payload + 8;
-                size_t dlen = ul - 8;
-                int is_resp = (dns[2] & 0x80) != 0;
-                uint16_t qd = rd_be16(dns + 4), an = rd_be16(dns + 6), ns = rd_be16(dns + 8), ar = rd_be16(dns + 10);
-                if (!is_resp) {
-                    /* Incoming mDNS query -> parse first QNAME/QTYPE and immediately announce _airplay._tcp.local:7000 */
-                    char qname[192] = "-";
-                    uint16_t qtype = 0;
-                    if (qd > 0 && dlen > 12) {
-                        size_t qo = dns_read_name(dns, dlen, 12, qname, sizeof qname);
-                        if (qo + 2 <= dlen) qtype = rd_be16(dns + qo);
+        if (ul < 8 || ul > plen) { n->rx_drop_cnt++; return; }
+        if (dp == 5353 && ul >= 20) {
+            n->rx_mdns_cnt++;
+            const uint8_t *dns = payload + 8;
+            size_t dlen = ul - 8;
+            int is_resp = (dns[2] & 0x80) != 0;
+            uint16_t qd = rd_be16(dns + 4), an = rd_be16(dns + 6), ns = rd_be16(dns + 8), ar = rd_be16(dns + 10);
+            if (!is_resp) {
+                char qname[192] = "-";
+                uint16_t qtype = 0;
+                if (qd > 0 && dlen > 12) {
+                    size_t qo = dns_read_name(dns, dlen, 12, qname, sizeof qname);
+                    if (qo + 2 <= dlen) qtype = rd_be16(dns + qo);
+                }
+                int arc = wc_ncm_send_mdns_announce(n, 7000);
+                if (++n->mdns_rx_logs <= 20) {
+                    const char *qdisp = strchr(qname, '_');
+                    wc_log("NCM mDNS query RX (%uB qd=%u q0='%s' qt=%u) -> announce rc=%d",
+                           (unsigned)dlen, qd, qdisp ? qdisp : qname, qtype, arc);
+                }
+            } else {
+                char rr_name[192];
+                char rr_sum[220] = "";
+                size_t o = 12;
+                for (uint16_t i = 0; i < qd && o < dlen; i++) {
+                    o = dns_read_name(dns, dlen, o, rr_name, sizeof rr_name);
+                    o += 4;
+                }
+                uint16_t total_rr = (uint16_t)(an + ns + ar);
+                for (uint16_t i = 0; i < total_rr && o < dlen; i++) {
+                    o = dns_read_name(dns, dlen, o, rr_name, sizeof rr_name);
+                    if (o + 10 > dlen) break;
+                    uint16_t rtype = rd_be16(dns + o);
+                    uint16_t rdlen = rd_be16(dns + o + 8);
+                    o += 10;
+                    if (o + rdlen > dlen) break;
+                    if (i < 6 && strlen(rr_sum) < 170) {
+                        const char *svc = strchr(rr_name, '_');
+                        char ent[64];
+                        snprintf(ent, sizeof ent, "%s%s(%u)", rr_sum[0] ? "," : "",
+                                 svc ? svc : "host", rtype);
+                        strncat(rr_sum, ent, sizeof(rr_sum) - strlen(rr_sum) - 1);
                     }
-                    int arc = wc_ncm_send_mdns_announce(n, 7000);
-                    if (++n->mdns_rx_logs <= 20) {
-                        wc_log("NCM mDNS query RX (%uB qd=%u q0='%s' qt=%u) -> announce rc=%d",
-                               (unsigned)dlen, qd, qname, qtype, arc);
-                    }
-                } else {
-                    /* Parse mDNS response and strictly match SRV record's own owner name against _carplay-ctrl */
-                    if (++n->mdns_rx_logs <= 20) {
-                        wc_log("NCM mDNS response RX (%uB qd=%u an=%u ns=%u ar=%u)", (unsigned)dlen, qd, an, ns, ar);
-                    }
-                    char rr_name[192];
-                    size_t o = 12;
-                    for (uint16_t i = 0; i < qd && o < dlen; i++) {
-                        o = dns_read_name(dns, dlen, o, rr_name, sizeof rr_name);
-                        o += 4;
-                    }
-                    uint16_t total_rr = (uint16_t)(an + ns + ar);
-                    for (uint16_t i = 0; i < total_rr && o < dlen; i++) {
-                        o = dns_read_name(dns, dlen, o, rr_name, sizeof rr_name);
-                        if (o + 10 > dlen) break;
-                        uint16_t rtype = rd_be16(dns + o);
-                        uint16_t rdlen = rd_be16(dns + o + 8);
-                        o += 10;
-                        if (o + rdlen > dlen) break;
-                        if (rtype == 33 && rdlen >= 6 && strstr(rr_name, "_carplay-ctrl") != NULL) { /* SRV */
-                            uint16_t srv_port = rd_be16(dns + o + 4);
-                            wc_log("NCM mDNS discovered phone %s SRV port=%u", rr_name, srv_port);
-                            if (srv_port > 0 && n->ctrl_srv_cb) {
-                                n->ctrl_srv_cb(n->ctrl_srv_ctx, srv_port);
-                            }
+                    if (rtype == 33 && rdlen >= 6 && strstr(rr_name, "_carplay-ctrl") != NULL) { /* SRV */
+                        uint16_t srv_port = rd_be16(dns + o + 4);
+                        wc_log("NCM mDNS discovered phone %s SRV port=%u", rr_name, srv_port);
+                        if (srv_port > 0 && n->ctrl_srv_cb) {
+                            n->ctrl_srv_cb(n->ctrl_srv_ctx, srv_port);
                         }
-                        o += rdlen;
                     }
+                    o += rdlen;
+                }
+                if (++n->mdns_rx_logs <= 20) {
+                    wc_log("NCM mDNS response RX (%uB qd=%u an=%u ns=%u ar=%u rrs=[%s])",
+                           (unsigned)dlen, qd, an, ns, ar, rr_sum);
                 }
             }
-            if (n->udp_rx) {
-                n->udp_rx(n->udp_ctx, sp, dp, payload + 8, ul - 8);
+        } else {
+            n->rx_udp_other_cnt++;
+            if (++n->diag_logs <= 40) {
+                wc_log("NCM RX IPv6 UDP %u->%u len=%u", sp, dp, ul);
             }
+        }
+        if (n->udp_rx) {
+            n->udp_rx(n->udp_ctx, sp, dp, payload + 8, ul - 8);
         }
     } else {
         n->rx_other_cnt++;
+        if (++n->diag_logs <= 40) {
+            wc_log("NCM RX IPv6 nh=%u plen=%u", nh, plen);
+        }
     }
 }
 

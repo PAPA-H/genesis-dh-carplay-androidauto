@@ -548,11 +548,11 @@ void wc_airplay_init(wc_airplay_t *ap, int w, int h, int fps, int dpi, wc_mfi_t 
     wc_hap_init(&ap->hap, NULL, ap->rng_inited ? &ap->drbg : NULL);
 }
 
-void wc_airplay_set_store_dir(wc_airplay_t *ap, const char *store_dir)
+int wc_airplay_set_store_dir(wc_airplay_t *ap, const char *store_dir)
 {
-    if (!ap) return;
+    if (!ap) return -1;
     /* Bind persistent HAP identity/peers WITHOUT discarding precomputed 3072-bit SRP v/B! */
-    (void)wc_hap_bind_store(&ap->hap, store_dir);
+    return wc_hap_bind_store(&ap->hap, store_dir);
 }
 
 void wc_airplay_free(wc_airplay_t *ap)

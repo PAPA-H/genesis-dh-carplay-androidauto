@@ -911,6 +911,7 @@ state = {
     'running': True,
     'send_bt_audio': False,
     'send_vr_key': False,
+    'send_wc_req_ui': False,
     'vr_key_ts': 0.0,
     'vr_pending_absorb': False,
     'aa_navi_vol': _init_nvol,
@@ -2435,6 +2436,10 @@ def touch_loop():
                 if PILL_ENABLED and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
+                if MODE == 'wc' and state['send_wc_req_ui']:
+                    if writer.send('c 99\n'):
+                        log('sent c 99 (requestUI) for wired CarPlay activation')
+                        state['send_wc_req_ui'] = False
                 with _vr_lock:
                     do_vr = state['send_vr_key']
                 if do_vr:
@@ -2721,6 +2726,10 @@ def touch_loop():
                 if PILL_ENABLED and state['aa_navi_sync_send']:
                     if writer.send('v %d\n' % state['aa_navi_vol']):
                         state['aa_navi_sync_send'] = False
+                if MODE == 'wc' and state['send_wc_req_ui']:
+                    if writer.send('c 99\n'):
+                        log('sent c 99 (requestUI) for wired CarPlay activation')
+                        state['send_wc_req_ui'] = False
                 with _vr_lock:
                     do_vr = state['send_vr_key']
                 if do_vr:
@@ -3470,7 +3479,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.7 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.8 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4138,6 +4147,7 @@ def main():
         bg_vr_wins.clear()
         state['user_active'] = False
         state['send_vr_key'] = False
+        state['send_wc_req_ui'] = False
         state['aa_navi_dirty'] = False
         with _nmenu_lock:
             state['nmenu_open'] = False
@@ -4547,6 +4557,8 @@ def main():
                     init_pulse_resume_at = 0.0
                     bg_stock_wins = set(cur_stock_full)
                     bg_vr_wins = set(cur_vr_wins)
+                    if MODE == 'wc':
+                        state['send_wc_req_ui'] = True
                     btn_mapped, last_btn_raise_ts = set_btn(False, top_view_win)
                     marker_mapped = place_marker(cur_stock_full[-1] if cur_stock_full else 0)
                     libx.XMapRaised(dpy, host_win)

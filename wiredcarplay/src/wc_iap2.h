@@ -38,6 +38,8 @@ typedef struct {
     uint8_t usb_mux_if;
     int cp_start_avail;
     uint64_t cp_start_sent_ms;
+    uint8_t cp_start_seq;
+    int cp_start_acked;
     int cp_start_resent;
 
     /* HUD RouteGuidance join state (0x5200..0x5203) */

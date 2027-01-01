@@ -508,7 +508,11 @@ int wc_iap2_send_cp_start(wc_iap2_t *st)
     wc_log("iAP2 -> sending CarPlayStartSession (0x4301, ip=%s port=%u tlvs=%uB)",
            st->wired_ip6, (unsigned)st->airplay_port, (unsigned)to);
     int rc = send_ctrl_msg(st, 0x4301, tlvs, to);
-    if (rc == 0) st->cp_start_sent_ms = wc_mono_ms();
+    if (rc == 0) {
+        st->cp_start_sent_ms = wc_mono_ms();
+        st->cp_start_seq = st->tx_seq;
+        st->cp_start_acked = 0;
+    }
     return rc;
 }
 
@@ -749,11 +753,19 @@ int wc_iap2_on_link_packet(wc_iap2_t *st, const uint8_t *pkt, size_t len)
 
     uint8_t ctrl = pkt[4];
     uint8_t seq  = pkt[5];
+    uint8_t ack  = pkt[6];
     uint8_t sid  = pkt[7];
 
     if (ctrl & IAP2_CTRL_RST) {
         st->link_up = 0;
         return -1;
+    }
+    if ((ctrl & IAP2_CTRL_ACK) && st->cp_start_sent_ms != 0 && !st->cp_start_acked) {
+        if ((int8_t)(ack - st->cp_start_seq) >= 0) {
+            st->cp_start_acked = 1;
+            wc_log("iAP2 CarPlayStartSession (0x4301) LINK-ACKED by iPhone (seq=%u ack=%u)",
+                   (unsigned)st->cp_start_seq, (unsigned)ack);
+        }
     }
     if ((ctrl & (IAP2_CTRL_SYN | IAP2_CTRL_ACK)) == (IAP2_CTRL_SYN | IAP2_CTRL_ACK)) {
         st->rx_ack = seq;

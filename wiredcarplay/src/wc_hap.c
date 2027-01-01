@@ -888,6 +888,8 @@ int wc_hap_bind_store(wc_hap_t *h, const char *store_dir)
     char idp[320];
     snprintf(idp, sizeof idp, "%s/hap_identity.bin", h->store_dir);
     int loaded_id = 0;
+    struct stat ist;
+    int id_exists = (stat(idp, &ist) == 0);
     FILE *f = fopen(idp, "rb");
     if (f) {
         uint8_t raw[72];
@@ -904,18 +906,26 @@ int wc_hap_bind_store(wc_hap_t *h, const char *store_dir)
     }
     int rc = 0;
     if (!loaded_id) {
+        if (id_exists) {
+            wc_log("ERROR: HAP existing identity unreadable/corrupt at %s (refusing to overwrite!)", idp);
+            return -1;
+        }
         uint8_t raw[72];
         memcpy(raw, "DHAPID01", 8);
         memcpy(raw + 8, h->acc_seed, 32);
         memcpy(raw + 40, h->acc_ltpk, 32);
         if (atomic_write_0600(idp, raw, sizeof raw) != 0) {
-            wc_log("WARN: HAP failed to persist accessory identity to %s", idp);
+            wc_log("ERROR: HAP failed to persist new accessory identity to %s", idp);
             rc = -1;
         }
     }
     memcpy(h->acc_sk, h->acc_seed, 32);
     memcpy(h->acc_sk + 32, h->acc_ltpk, 32);
     hap_load_peers(h);
+    wc_log("HAP store %s: identity=%s pk_fp=%02x%02x%02x%02x peers=%d rc=%d",
+           h->store_dir, loaded_id ? "LOADED" : "CREATED",
+           h->acc_ltpk[0], h->acc_ltpk[1], h->acc_ltpk[2], h->acc_ltpk[3],
+           h->num_peers, rc);
     return rc;
 }
 

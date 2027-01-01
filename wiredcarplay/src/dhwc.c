@@ -1340,7 +1340,9 @@ typedef struct {
     int event_tx_desync;
     int rtsp_ever_connected;
     int cp_start_sent_flag;
+    int cp_start_acked_flag;
     int cp_no_syn_warned;
+    int pending_req_ui;
     volatile int mic_want;
     volatile int active;
     volatile int abort;
@@ -1717,26 +1719,22 @@ static void *iap2_control_thread(void *arg)
                 wc_iap2_send_syn(&s->iap2);
                 last_syn = wc_mono_ms();
             }
-            /* Single-owner mux retry: read synchronized snapshot under g_sess_lock and honor cp_start_avail! */
+            /* Publish synchronized iAP2 start/ACK flags without unsolicited 0x4301 resend (avoid disturbing iOS consent sheet!) */
             int snap_rtsp = 0;
             uint32_t snap_ntb = 0;
             pthread_mutex_lock(&g_sess_lock);
             s->cp_start_sent_flag = (s->iap2.cp_start_sent_ms != 0) ? 1 : 0;
+            s->cp_start_acked_flag = s->iap2.cp_start_acked;
             snap_rtsp = s->rtsp_ever_connected;
             snap_ntb = s->ncm.rx_ntb_cnt;
             pthread_mutex_unlock(&g_sess_lock);
             if (s->iap2.cp_start_avail && s->iap2.cp_start_sent_ms != 0 && !snap_rtsp && snap_ntb > 0) {
                 uint64_t el = wc_mono_ms() - s->iap2.cp_start_sent_ms;
-                if (!s->iap2.cp_start_resent && el >= 6000ULL) {
-                    wc_log("iAP2: no RTSP :7000 SYN %llus after 0x4301 -> resending CarPlayStartSession (0x4301) once",
-                           (unsigned long long)(el / 1000ULL));
-                    s->iap2.cp_start_resent = 1;
-                    (void)wc_iap2_send_cp_start(&s->iap2);
-                } else if (s->iap2.cp_start_resent && !s->cp_no_syn_warned && el >= 12000ULL) {
+                if (!s->cp_no_syn_warned && el >= 15000ULL) {
                     s->cp_no_syn_warned = 1;
-                    wc_log("WARN: iPhone did not connect to :7000 %llus after 0x4301 resend -> RESTART_IPHONE_OR_FORGET_CAR",
-                           (unsigned long long)(el / 1000ULL));
-                    wc_set_status("RESTART_IPHONE_OR_FORGET_CAR");
+                    wc_log("WARN: AirPlay :7000 connection timeout (%llus after 0x4301, link_acked=%d)",
+                           (unsigned long long)(el / 1000ULL), s->iap2.cp_start_acked);
+                    wc_set_status("AIRPLAY_WAIT_TIMEOUT ack=%d", s->iap2.cp_start_acked);
                 }
             }
         }
@@ -1787,8 +1785,12 @@ static void *fifo_reader_thread(void *arg)
                     wc_airplay_send_touch(&s->ap, act, xn, yn);
                 } else if (sscanf(buf, "c %d", &cmd) == 1) {
                     if (cmd == 5) wc_airplay_send_siri(&s->ap);
-                    else if (cmd == 99) wc_airplay_send_request_ui(&s->ap);
-                    else wc_airplay_send_knob(&s->ap, cmd);
+                    else if (cmd == 99) {
+                        s->pending_req_ui = 1;
+                        if (s->ap.ctrl_recording && s->ap.event_open && wc_airplay_send_request_ui(&s->ap) == 0) {
+                            s->pending_req_ui = 0;
+                        }
+                    } else wc_airplay_send_knob(&s->ap, cmd);
                 } else if (sscanf(buf, "n %d", &nv) == 1) {
                     wc_airplay_send_night_mode(&s->ap, g_night_mode);
                 }
@@ -2252,7 +2254,14 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->ncm.ctrl_srv_ctx = sess;
             wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
                             live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, &sess->ap.aud_sr);
-            wc_airplay_set_store_dir(&sess->ap, lockdown_dir);
+            if (wc_airplay_set_store_dir(&sess->ap, lockdown_dir) != 0) {
+                wc_log("ERROR: HAP identity store bind failed (%s) -> aborting session to prevent key mismatch", lockdown_dir);
+                wc_airplay_free(&sess->ap);
+                free(sess);
+                sess = NULL;
+            }
+        }
+        if (sess) {
             wc_ncm_set_hap_identity(&sess->ncm, sess->ap.hap.acc_ltpk, WC_HAP_ACC_PI);
             sess->ap.event_tx_fn = live_ap_event_tx;
             sess->ap.event_tx_ctx = sess;
@@ -2459,20 +2468,40 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     check_hap_desync_locked(sess);
                     pthread_mutex_unlock(&g_sess_lock);
                 }
-                /* Per-10s RX packet summary while waiting for iPhone to connect RTSP :7000 */
+                /* Deliver queued user activation requestUI (c 99) once RECORD + :7001 event channel are ready */
+                if (sess->pending_req_ui) {
+                    pthread_mutex_lock(&g_sess_lock);
+                    if (sess->pending_req_ui && sess->ap.ctrl_recording && sess->ap.event_open) {
+                        if (wc_airplay_send_request_ui(&sess->ap) == 0) {
+                            sess->pending_req_ui = 0;
+                        }
+                        check_hap_desync_locked(sess);
+                    }
+                    pthread_mutex_unlock(&g_sess_lock);
+                }
+                /* Reset fault retry budget once a session proves >=30s of healthy bidirectional NCM traffic */
+                if (g_cfg_theft_retries > 0 && first_rx_ms != 0 && sess->ncm.tx_ok_cnt > 0 &&
+                    (now - first_rx_ms >= 30000ULL)) {
+                    g_cfg_theft_retries = 0;
+                }
+                /* Per-10s complete NCM RX frame-accounting summary while waiting for RTSP :7000 */
                 if (sess->rtsp_conn_id < 0 && (now - last_wait_diag_ms >= 10000ULL)) {
                     last_wait_diag_ms = now;
-                    int cp_sent = 0;
+                    int cp_sent = 0, cp_ack = 0;
                     pthread_mutex_lock(&g_sess_lock);
                     cp_sent = sess->cp_start_sent_flag;
+                    cp_ack  = sess->cp_start_acked_flag;
                     pthread_mutex_unlock(&g_sess_lock);
-                    wc_log("NCM wait-RTSP %llus: ntb=%u eth=%u ns=%u mdns=%u syn=%u other=%u tx_ok=%u tx_err=%u ident=%d cp_start=%d",
+                    wc_log("NCM wait-RTSP %llus: ntb=%u eth=%u v4=%u arp=%u ns=%u icmp=%u mdns=%u udp=%u syn=%u tcp=%u oth=%u drp=%u tx_ok=%u tx_err=%u ident=%d cp_start=%d cp_ack=%d",
                            (unsigned long long)((now - ncm_start_ms) / 1000ULL),
                            sess->ncm.rx_ntb_cnt, sess->ncm.rx_eth_cnt,
-                           sess->ncm.rx_ns_cnt, sess->ncm.rx_mdns_cnt,
-                           sess->ncm.rx_syn_cnt, sess->ncm.rx_other_cnt,
+                           sess->ncm.rx_ipv4_cnt, sess->ncm.rx_arp_cnt,
+                           sess->ncm.rx_ns_cnt, sess->ncm.rx_icmp_other_cnt,
+                           sess->ncm.rx_mdns_cnt, sess->ncm.rx_udp_other_cnt,
+                           sess->ncm.rx_syn_cnt, sess->ncm.rx_tcp_non_syn_cnt,
+                           sess->ncm.rx_other_cnt, sess->ncm.rx_drop_cnt,
                            sess->ncm.tx_ok_cnt, sess->ncm.tx_err_cnt,
-                           sess->iap2.ident_ok, cp_sent);
+                           sess->iap2.ident_ok, cp_sent, cp_ack);
                 }
                 /* Fast non-repeating mDNS burst (+0/+150/+400/+900ms) once NCM link/iAP2 is up, then 2s/4s */
                 if (link_up_t0 != 0 && !sess->ap.streaming && sess->rtsp_conn_id < 0) {
@@ -2524,15 +2553,26 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 g_cfg_theft_retries = 0;
             }
 
-            /* Close active TCP connections ONLY when USB config is still owned (never send over stolen/lost USB!) */
+            /* Graceful FIN close + brief RX drain on orderly exit so iOS CarKit/AirPlay tears down cleanly */
+            int did_fin = 0;
             pthread_mutex_lock(&g_sess_lock);
             if (!usb_lost) {
-                close_dependent_streams_locked(sess);
+                if (sess->video_conn_id >= 0) {
+                    wc_ncm_tcp_fin(&sess->ncm, sess->video_conn_id);
+                    sess->video_conn_id = -1;
+                    did_fin = 1;
+                }
+                if (sess->event_conn_id >= 0) {
+                    wc_airplay_on_event_close(&sess->ap);
+                    wc_ncm_tcp_fin(&sess->ncm, sess->event_conn_id);
+                    sess->event_conn_id = -1;
+                    did_fin = 1;
+                }
                 if (sess->rtsp_conn_id >= 0) {
-                    int rcid = sess->rtsp_conn_id;
-                    sess->rtsp_conn_id = -1;
                     wc_airplay_on_rtsp_close(&sess->ap);
-                    wc_ncm_tcp_close(&sess->ncm, rcid);
+                    wc_ncm_tcp_fin(&sess->ncm, sess->rtsp_conn_id);
+                    sess->rtsp_conn_id = -1;
+                    did_fin = 1;
                 }
             } else {
                 sess->event_conn_id = -1;
@@ -2542,6 +2582,21 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 wc_airplay_on_rtsp_close(&sess->ap);
             }
             pthread_mutex_unlock(&g_sess_lock);
+            if (did_fin) {
+                /* Drain peer FIN/ACKs briefly (<=200ms) so iPhone sees clean TCP close before USB handback */
+                uint64_t fin_end = wc_mono_ms() + 200ULL;
+                while (wc_mono_ms() < fin_end) {
+                    int fx = 0;
+                    int fr = U.bulk_transfer(h, cfg.ncm_in, rxbuf, (int)sizeof rxbuf, &fx, 40);
+                    if (fr == 0 && fx > 0) {
+                        pthread_mutex_lock(&g_sess_lock);
+                        wc_ncm_on_ntb(&sess->ncm, rxbuf, (size_t)fx);
+                        pthread_mutex_unlock(&g_sess_lock);
+                    } else if (fr != -7) {
+                        break;
+                    }
+                }
+            }
 
             sess->abort = 1;
             sess->mic_want = 0;
@@ -2691,7 +2746,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.7 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.8 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

@@ -143,7 +143,7 @@ void wc_airplay_init(wc_airplay_t *ap, int w, int h, int fps, int dpi, wc_mfi_t 
                      wc_ap_tx_fn tx_fn, void *tx_ctx,
                      wc_ap_video_fn video_fn, void *video_ctx,
                      wc_ap_audio_fn audio_fn, void *audio_ctx);
-void wc_airplay_set_store_dir(wc_airplay_t *ap, const char *store_dir);
+int  wc_airplay_set_store_dir(wc_airplay_t *ap, const char *store_dir);
 void wc_airplay_free(wc_airplay_t *ap);
 
 /* Per-socket lifecycle callbacks (resets HAP AEAD counters & buffers cleanly on reconnect!). */

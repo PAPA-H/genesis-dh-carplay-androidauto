@@ -53,10 +53,17 @@ typedef struct {
     uint32_t rx_ntb_cnt;    /* Valid NTH16 blocks accepted */
     uint32_t rx_bad_cnt;    /* Rejected/malformed non-NTH16 transfers */
     uint32_t rx_eth_cnt;    /* Unpacked Ethernet frames */
+    uint32_t rx_ipv4_cnt;   /* EtherType 0x0800 IPv4 frames */
+    uint32_t rx_arp_cnt;    /* EtherType 0x0806 ARP frames */
     uint32_t rx_ns_cnt;     /* ICMPv6 Neighbor Solicitations */
+    uint32_t rx_icmp_other_cnt; /* Other ICMPv6 types (RS/MLD/etc.) */
     uint32_t rx_mdns_cnt;   /* UDP :5353 mDNS packets */
+    uint32_t rx_udp_other_cnt;  /* Non-mDNS IPv6 UDP packets */
     uint32_t rx_syn_cnt;    /* Incoming TCP SYN segments */
-    uint32_t rx_other_cnt;  /* Other IPv6 next-header packets */
+    uint32_t rx_tcp_non_syn_cnt; /* Non-SYN IPv6 TCP segments */
+    uint32_t rx_other_cnt;  /* Other EtherType or IPv6 Next-Header packets */
+    uint32_t rx_drop_cnt;   /* Truncated/invalid Ethernet or IPv6 frames */
+    uint32_t diag_logs;
     uint32_t tx_ok_cnt;
     uint32_t tx_err_cnt;
     uint32_t ooo_tcp_cnt;
@@ -100,8 +107,11 @@ int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len);
 /* Initiate outbound userspace TCP connection to discovered peer IPv6:peer_port; returns conn_id or -1. */
 int wc_ncm_tcp_connect(wc_ncm_t *n, uint16_t peer_port);
 
-/* Close/abort a userspace TCP connection slot (used for SYN timeout recovery). */
+/* Close/abort a userspace TCP connection slot with RST (used for timeouts/errors). */
 void wc_ncm_tcp_close(wc_ncm_t *n, int conn_id);
+
+/* Orderly FIN close of a userspace TCP connection (keeps slot open briefly to ACK peer FIN). */
+void wc_ncm_tcp_fin(wc_ncm_t *n, int conn_id);
 
 /* Send payload on an established userspace TCP connection (with ACK/window/retransmit queue). */
 int wc_ncm_tcp_send(wc_ncm_t *n, int conn_id, const uint8_t *data, size_t len);
