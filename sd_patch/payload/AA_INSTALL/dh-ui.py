@@ -756,12 +756,21 @@ for _hp in _MODE_DIRS:
 PILL_LABEL = 'NAV' if MODE == 'aa' else ('WC' if MODE == 'wc' else 'CP')
 NAVI_VOL_PATH = '/rw_data/aahu/navi-vol' if MODE == 'aa' else ('/rw_data/dhwc/wc-vol' if MODE == 'wc' else '/rw_data/dhcp/cp-vol')
 # Stock Navigation Voice Guidance Volume Menu (uses exact stock MICOM 0x0113 mode=0x02 Voice + mode=0x70 Alert)
+# R1.4.1: ZERO floating button on AA/CarPlay screen by default (NBTN_HIDDEN=True).
+# Hold DIS Click (code=82) >=0.70s to open/close the centered menu; rotate DIS Jog to adjust +/-,
+# short-click or tilt Up/Down to switch VOICE(0x02)/ALERT(0x70), Back to close.
+# Optional: drop empty 'show-vol-btn' to restore the floating button, or 'disable-vol-menu' to disable menu.
 VOL_MENU_ENABLED = True
+NBTN_HIDDEN = True
 for _vp in _MODE_DIRS:
     if os.path.exists(_vp + 'disable-vol-menu') or os.path.exists(_vp + 'disable-vol-menu.txt'):
         VOL_MENU_ENABLED = False
+    if os.path.exists(_vp + 'show-vol-btn') or os.path.exists(_vp + 'show-vol-btn.txt'):
+        NBTN_HIDDEN = False
 NBTN_X, NBTN_Y, NBTN_W, NBTN_H = (1174, 8, 96, 38) if PILL_HIDDEN else (970, 10, 96, 38)
-NMENU_X, NMENU_Y, NMENU_W, NMENU_H = 910, 54, 360, 186
+NMENU_W, NMENU_H = 440, 224
+NMENU_X = max(0, (SCR_W - NMENU_W) // 2)
+NMENU_Y = max(0, (SCR_H - NMENU_H) // 2)
 NAVI_VOL_CMD_PATH = '/tmp/dh-navivol-cmd-%s' % MODE
 NAVI_VOL_STATE_PATH = '/tmp/dh-navivol-state-%s' % MODE
 # Live Right-Side Vertical Volume OSD (76x420 on right edge: completely clear of AA left dock & top bar!)
@@ -789,6 +798,7 @@ state = {
     'nvol_visible': False,
     'nbtn_visible': False,
     'nmenu_open': False,
+    'nmenu_row': 0,         # 0=VOICE(0x02), 1=ALERT(0x70)
     'nmenu_v02': -1,
     'nmenu_v70': -1,
     'nmenu_synced': False,
@@ -2207,6 +2217,8 @@ def touch_loop():
     pill_pt = None
     dis_held_keys = set()
     cp_sel_down = False    # CarPlay: DIS Click is held (C_SELDOWN sent, C_SELUP still owed)
+    sel_down_ts = 0.0      # DIS Click (code=82) press timestamp for 0.70s long-press Volume Menu trigger
+    sel_long_fired = False
     back_down_ts = 0.0     # DIS Back (code=36) press timestamp for 0.65s long-press Siri/Gemini trigger
     back_long_fired = False
     last_drag_ts = 0.0
@@ -2252,66 +2264,103 @@ def touch_loop():
         return PILL_ENABLED and (not PILL_HIDDEN) and state['nvol_visible'] and (NVOL_X <= px < (NVOL_X + NVOL_W)) and (NVOL_Y <= py < (NVOL_Y + NVOL_H))
 
     def in_nbtn(px, py):
-        return VOL_MENU_ENABLED and state['nbtn_visible'] and (NBTN_X <= px < (NBTN_X + NBTN_W)) and (NBTN_Y <= py < (NBTN_Y + NBTN_H))
+        return VOL_MENU_ENABLED and (not NBTN_HIDDEN) and state['nbtn_visible'] and (NBTN_X <= px < (NBTN_X + NBTN_W)) and (NBTN_Y <= py < (NBTN_Y + NBTN_H))
 
     def in_nmenu(px, py):
         return VOL_MENU_ENABLED and state['nmenu_open'] and (NMENU_X <= px < (NMENU_X + NMENU_W)) and (NMENU_Y <= py < (NMENU_Y + NMENU_H))
 
-    def handle_nbtn_tap():
+    def nmenu_is_open():
+        if not VOL_MENU_ENABLED:
+            return False
+        with _nmenu_lock:
+            return bool(state['nmenu_open'])
+
+    def toggle_nmenu(reason):
+        if not VOL_MENU_ENABLED:
+            return
         with _nmenu_lock:
             opening = not state['nmenu_open']
             state['nmenu_open'] = opening
             if opening:
-                state['nmenu_close_at'] = _mono_time() + 8.0
+                state['nmenu_row'] = 0
+                state['nmenu_close_at'] = _mono_time() + 10.0
                 state['nmenu_sq'] += 1
                 _write_navivol_cmd_locked()
             state['nmenu_dirty'] = True
-        log('stock navi vol menu %s' % ('opened' if opening else 'closed'))
+        log('stock navi vol menu %s (%s)' % ('opened' if opening else 'closed', reason))
+
+    def close_nmenu(reason):
+        changed = False
+        with _nmenu_lock:
+            if state['nmenu_open']:
+                state['nmenu_open'] = False
+                state['nmenu_dirty'] = True
+                changed = True
+        if changed:
+            log('stock navi vol menu closed (%s)' % reason)
+
+    def switch_nmenu_row(target_row=None):
+        with _nmenu_lock:
+            if not state['nmenu_open']:
+                return
+            state['nmenu_row'] = (1 - state['nmenu_row']) if (target_row is None) else (1 if target_row else 0)
+            state['nmenu_close_at'] = _mono_time() + 10.0
+            state['nmenu_dirty'] = True
+            r = state['nmenu_row']
+        log('stock navi vol menu focus -> %s' % ('ALERT(0x70)' if r else 'VOICE(0x02)'))
+
+    def step_nmenu_vol(delta, row_override=None):
+        if not delta:
+            return
+        msg = ''
+        with _nmenu_lock:
+            if not state['nmenu_open']:
+                return
+            if row_override is not None:
+                state['nmenu_row'] = 1 if row_override else 0
+            row = state['nmenu_row']
+            state['nmenu_close_at'] = _mono_time() + 10.0
+            if row == 0:
+                cur = state['nmenu_v02'] if state['nmenu_v02'] >= 0 else 10
+                nv = max(0, min(45, cur + delta))
+                state['nmenu_v02'] = nv
+                state['nmenu_s02'] += 1
+                _write_navivol_cmd_locked()
+                msg = 'VOICE(0x02) -> %d/45' % nv
+            else:
+                cur = state['nmenu_v70'] if state['nmenu_v70'] >= 0 else 10
+                nv = max(0, min(45, cur + delta))
+                state['nmenu_v70'] = nv
+                state['nmenu_s70'] += 1
+                _write_navivol_cmd_locked()
+                msg = 'ALERT(0x70) -> %d/45' % nv
+            state['nmenu_dirty'] = True
+        if msg:
+            log('stock navi vol menu step (%+d): %s' % (delta, msg))
+
+    def handle_nbtn_tap():
+        toggle_nmenu('button tap')
 
     def handle_nmenu_tap(px, py):
         rx = px - NMENU_X
         ry = py - NMENU_Y
-        changed = ''
-        with _nmenu_lock:
-            if not state['nmenu_open']:
-                return
-            if rx >= 312 and ry < 42:
-                state['nmenu_open'] = False
-                state['nmenu_dirty'] = True
-                changed = 'closed via X'
+        if rx >= 390 and ry < 42:
+            close_nmenu('tap X')
+            return
+        if 44 <= ry < 118:
+            if 96 <= rx < 172:
+                step_nmenu_vol(-1, row_override=0)
+            elif 360 <= rx < 434:
+                step_nmenu_vol(1, row_override=0)
             else:
-                state['nmenu_close_at'] = _mono_time() + 8.0
-                if 42 <= ry < 110:
-                    cur = state['nmenu_v02'] if state['nmenu_v02'] >= 0 else 10
-                    if 76 <= rx < 146:
-                        nv = max(0, cur - 1)
-                        state['nmenu_v02'] = nv
-                        state['nmenu_s02'] += 1
-                        _write_navivol_cmd_locked()
-                        changed = 'VOICE(0x02) -> %d/45' % nv
-                    elif 290 <= rx < 358:
-                        nv = min(45, cur + 1)
-                        state['nmenu_v02'] = nv
-                        state['nmenu_s02'] += 1
-                        _write_navivol_cmd_locked()
-                        changed = 'VOICE(0x02) -> %d/45' % nv
-                elif 110 <= ry < 184:
-                    cur = state['nmenu_v70'] if state['nmenu_v70'] >= 0 else 10
-                    if 76 <= rx < 146:
-                        nv = max(0, cur - 1)
-                        state['nmenu_v70'] = nv
-                        state['nmenu_s70'] += 1
-                        _write_navivol_cmd_locked()
-                        changed = 'ALERT(0x70) -> %d/45' % nv
-                    elif 290 <= rx < 358:
-                        nv = min(45, cur + 1)
-                        state['nmenu_v70'] = nv
-                        state['nmenu_s70'] += 1
-                        _write_navivol_cmd_locked()
-                        changed = 'ALERT(0x70) -> %d/45' % nv
-                state['nmenu_dirty'] = True
-        if changed:
-            log('stock navi vol menu tap (%d,%d): %s' % (px, py, changed))
+                switch_nmenu_row(0)
+        elif 118 <= ry < 194:
+            if 96 <= rx < 172:
+                step_nmenu_vol(-1, row_override=1)
+            elif 360 <= rx < 434:
+                step_nmenu_vol(1, row_override=1)
+            else:
+                switch_nmenu_row(1)
 
     def handle_nvol_tap(px, py):
         cur = state['aa_navi_vol']
@@ -2399,6 +2448,8 @@ def touch_loop():
 
             want_grab = bool(state['ui_shown'])
             if not want_grab:
+                sel_down_ts = 0.0
+                sel_long_fired = False
                 back_down_ts = 0.0
                 back_long_fired = False
             if (not want_grab) and cp_sel_down:
@@ -2426,6 +2477,21 @@ def touch_loop():
 
             # Flush coalesced drag move on exact 8ms deadline (backward-clock safe!)
             sel_to = 0.1
+            if sel_down_ts > 0.0 and (not sel_long_fired):
+                now_sl = _mono_time()
+                if now_sl < sel_down_ts:
+                    sel_down_ts = now_sl
+                elif (now_sl - sel_down_ts) >= 0.70:
+                    if state['ui_shown']:
+                        sel_long_fired = True
+                        state['last_dis_input_ts'] = time.time()
+                        toggle_nmenu('DIS click hold 0.70s')
+                    else:
+                        sel_down_ts = 0.0
+                else:
+                    rem_sl = 0.70 - (now_sl - sel_down_ts)
+                    if rem_sl < sel_to:
+                        sel_to = max(0.01, rem_sl)
             if back_down_ts > 0.0 and (not back_long_fired):
                 now_bk = _mono_time()
                 if now_bk < back_down_ts:
@@ -2490,12 +2556,39 @@ def touch_loop():
                         if MODE == 'aa':
                             if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
                                 if state['ui_shown']:
-                                    writer.send('r %d\n' % oval)
+                                    state['last_dis_input_ts'] = time.time()
+                                    if nmenu_is_open():
+                                        step_nmenu_vol(max(-4, min(4, oval)))
+                                    else:
+                                        writer.send('r %d\n' % oval)
                             elif ev_name == 'event1' and otype == 1:
                                 _DIS_KEY_MAP = {82: 23, 72: 19, 80: 20, 75: 21, 77: 22}
-                                if ocode == 36:
-                                    # DIS BACK: short tap = AA Back (keycode 4); hold >=0.65s = direct Gemini (no stock AppVR!)
+                                if ocode == 82 and VOL_MENU_ENABLED:
+                                    # DIS CLICK: short tap = Select (or switch menu item); hold >=0.70s = toggle Volume Menu
                                     if oval == 1 and state['ui_shown']:
+                                        sel_down_ts = _mono_time()
+                                        sel_long_fired = False
+                                        state['last_dis_input_ts'] = time.time()
+                                    elif oval == 0:
+                                        if sel_down_ts > 0.0 and (not sel_long_fired) and state['ui_shown']:
+                                            held_sl = _mono_time() - sel_down_ts
+                                            state['last_dis_input_ts'] = time.time()
+                                            if held_sl >= 0.70:
+                                                toggle_nmenu('DIS click hold release %.2fs' % held_sl)
+                                            elif nmenu_is_open():
+                                                switch_nmenu_row()
+                                            else:
+                                                writer.send('k 23 1\nk 23 0\n')
+                                        sel_down_ts = 0.0
+                                        sel_long_fired = False
+                                elif ocode == 36:
+                                    # DIS BACK: closes Volume Menu if open; else short tap = AA Back (4); hold >=0.65s = Gemini (84)
+                                    if oval == 1 and state['ui_shown'] and nmenu_is_open():
+                                        state['last_dis_input_ts'] = time.time()
+                                        back_down_ts = 0.0
+                                        back_long_fired = False
+                                        close_nmenu('DIS BACK')
+                                    elif oval == 1 and state['ui_shown']:
                                         back_down_ts = _mono_time()
                                         back_long_fired = False
                                         state['last_dis_input_ts'] = time.time()
@@ -2515,7 +2608,14 @@ def touch_loop():
                                         back_long_fired = False
                                 elif ocode in _DIS_KEY_MAP:
                                     aa_kc = _DIS_KEY_MAP[ocode]
-                                    if oval == 1 and state['ui_shown']:
+                                    if nmenu_is_open():
+                                        if oval == 1 and state['ui_shown']:
+                                            state['last_dis_input_ts'] = time.time()
+                                            if ocode == 72: switch_nmenu_row(0)
+                                            elif ocode == 80: switch_nmenu_row(1)
+                                            elif ocode == 75: step_nmenu_vol(-1)
+                                            elif ocode == 77: step_nmenu_vol(1)
+                                    elif oval == 1 and state['ui_shown']:
                                         state['last_dis_input_ts'] = time.time()
                                         dis_held_keys.add(aa_kc)
                                         writer.send('k %d 1\n' % aa_kc)
@@ -2555,26 +2655,52 @@ def touch_loop():
                                     # do NOT wake AppNavi here (real stock screen switches trigger check_front_request/deactivate!)
                                     state['last_dis_input_ts'] = 0.0
                         elif MODE in ('cp', 'wc'):
-                            # CarPlay: jog dial -> focus left/right, Click -> select down/up, Back, tilt -> D-pad
+                            # CarPlay: jog dial -> focus left/right (or Volume Menu +/-), Click -> Select / 0.70s hold Menu
                             if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
                                 if state['ui_shown']:
                                     state['last_dis_input_ts'] = time.time()
-                                    cp_cmd = 100 if oval < 0 else 101
-                                    for _cp_i in range(min(abs(oval), 4)):
-                                        writer.send('c %d\n' % cp_cmd)
+                                    if nmenu_is_open():
+                                        step_nmenu_vol(max(-4, min(4, oval)))
+                                    else:
+                                        cp_cmd = 100 if oval < 0 else 101
+                                        for _cp_i in range(min(abs(oval), 4)):
+                                            writer.send('c %d\n' % cp_cmd)
                             elif ev_name == 'event1' and otype == 1:
                                 _CP_DIS_KEY_MAP = {72: 113, 80: 114, 75: 100, 77: 101}
                                 if ocode == 82:
-                                    if oval == 1 and state['ui_shown']:
-                                        state['last_dis_input_ts'] = time.time()
-                                        cp_sel_down = True
-                                        writer.send('c 104\n')
-                                    elif oval == 0 and cp_sel_down:
-                                        if writer.send('c 105\n') or (writer.fd < 0):
-                                            cp_sel_down = False
+                                    if VOL_MENU_ENABLED:
+                                        if oval == 1 and state['ui_shown']:
+                                            sel_down_ts = _mono_time()
+                                            sel_long_fired = False
+                                            state['last_dis_input_ts'] = time.time()
+                                        elif oval == 0:
+                                            if sel_down_ts > 0.0 and (not sel_long_fired) and state['ui_shown']:
+                                                held_sl = _mono_time() - sel_down_ts
+                                                state['last_dis_input_ts'] = time.time()
+                                                if held_sl >= 0.70:
+                                                    toggle_nmenu('DIS click hold release %.2fs' % held_sl)
+                                                elif nmenu_is_open():
+                                                    switch_nmenu_row()
+                                                else:
+                                                    writer.send('c 104\nc 105\n')
+                                            sel_down_ts = 0.0
+                                            sel_long_fired = False
+                                    else:
+                                        if oval == 1 and state['ui_shown']:
+                                            state['last_dis_input_ts'] = time.time()
+                                            cp_sel_down = True
+                                            writer.send('c 104\n')
+                                        elif oval == 0 and cp_sel_down:
+                                            if writer.send('c 105\n') or (writer.fd < 0):
+                                                cp_sel_down = False
                                 elif ocode == 36:
-                                    # DIS BACK: short tap = CarPlay Back (c 106); hold >=0.65s = direct Siri (no stock AppVR!)
-                                    if oval == 1 and state['ui_shown']:
+                                    # DIS BACK: closes Volume Menu if open; else short tap = CarPlay Back (106); hold >=0.65s = Siri (5)
+                                    if oval == 1 and state['ui_shown'] and nmenu_is_open():
+                                        state['last_dis_input_ts'] = time.time()
+                                        back_down_ts = 0.0
+                                        back_long_fired = False
+                                        close_nmenu('DIS BACK')
+                                    elif oval == 1 and state['ui_shown']:
                                         back_down_ts = _mono_time()
                                         back_long_fired = False
                                         state['last_dis_input_ts'] = time.time()
@@ -2595,7 +2721,13 @@ def touch_loop():
                                 elif ocode in _CP_DIS_KEY_MAP:
                                     if oval == 1 and state['ui_shown']:
                                         state['last_dis_input_ts'] = time.time()
-                                        writer.send('c %d\n' % _CP_DIS_KEY_MAP[ocode])
+                                        if nmenu_is_open():
+                                            if ocode == 72: switch_nmenu_row(0)
+                                            elif ocode == 80: switch_nmenu_row(1)
+                                            elif ocode == 75: step_nmenu_vol(-1)
+                                            elif ocode == 77: step_nmenu_vol(1)
+                                        else:
+                                            writer.send('c %d\n' % _CP_DIS_KEY_MAP[ocode])
                                 elif ocode == 59 and oval == 1 and state['ui_shown']:
                                     # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
                                     now_vrk = time.time()
@@ -2967,9 +3099,9 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nmenu=%d' % (
+    log('starting R1.4.0 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
-        1 if VOL_MENU_ENABLED else 0))
+        'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
     # Launch clean uid=500 D-Bus volume watcher BEFORE XOpenDisplay / touch_loop (zero inherited FDs!)
     # Ensure LOG_PATH is writable by uid=500 so --vol-watch diagnostics are never lost to EACCES
@@ -3231,51 +3363,63 @@ def main():
         with _nmenu_lock:
             v02 = state['nmenu_v02']
             v70 = state['nmenu_v70']
+            sel_row = state['nmenu_row']
         libx.XSetForeground(dpy, nmenu_gc, nmenu_bg)
         libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 0, 0, NMENU_W, NMENU_H)
         # Header band + [X] close button
         libx.XSetForeground(dpy, nmenu_gc, nmenu_hdr)
-        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 2, 2, NMENU_W - 4, 34)
+        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 2, 2, NMENU_W - 4, 36)
         libx.XSetForeground(dpy, nmenu_gc, nmenu_org)
         libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 1, 1, NMENU_W - 3, NMENU_H - 3)
-        htxt = b'STOCK NAVI VOLUME'
+        htxt = b'STOCK NAVI VOLUME MENU'
         libx.XSetForeground(dpy, nmenu_gc, white)
-        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, 24, htxt, len(htxt))
+        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 16, 25, htxt, len(htxt))
         libx.XSetForeground(dpy, nmenu_gc, nmenu_btn)
-        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 316, 6, 36, 26)
+        libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 396, 6, 36, 26)
         libx.XSetForeground(dpy, nmenu_gc, white)
-        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 331, 24, b'X', 1)
+        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 411, 24, b'X', 1)
 
         rows = (
-            (46, b'VOICE', b'0x02', v02, nmenu_org),
-            (114, b'ALERT', b'0x70', v70, nmenu_cyn),
+            (0, 46, b'VOICE', b'0x02', v02, nmenu_org),
+            (1, 120, b'ALERT', b'0x70', v70, nmenu_cyn),
         )
-        for ry, name_b, tag_b, val, acc in rows:
+        for ridx, ry, name_b, tag_b, val, acc in rows:
+            active = (ridx == sel_row)
+            if active:
+                libx.XSetForeground(dpy, nmenu_gc, nmenu_hdr)
+                libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 8, ry, NMENU_W - 16, 66)
+                libx.XSetForeground(dpy, nmenu_gc, acc)
+                libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 8, ry, NMENU_W - 17, 65)
+                libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 9, ry + 1, NMENU_W - 19, 63)
+                libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, ry + 29, b'>', 1)
+            else:
+                libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
+                libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 8, ry, NMENU_W - 17, 65)
             # Label & stock mode tag
-            libx.XSetForeground(dpy, nmenu_gc, white)
-            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, ry + 24, name_b, len(name_b))
+            libx.XSetForeground(dpy, nmenu_gc, acc if active else white)
+            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 26, ry + 29, name_b, len(name_b))
             libx.XSetForeground(dpy, nmenu_gc, nmenu_dim)
-            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 14, ry + 42, tag_b, len(tag_b))
-            # [-] button (x=82..140, y=ry+6..ry+54)
+            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 26, ry + 49, tag_b, len(tag_b))
+            # [-] button (x=104..166, y=ry+9..ry+57)
             libx.XSetForeground(dpy, nmenu_gc, nmenu_btn)
-            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 82, ry + 6, 58, 48)
-            libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
-            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 82, ry + 6, 57, 47)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 104, ry + 9, 62, 48)
+            libx.XSetForeground(dpy, nmenu_gc, acc if active else nmenu_brd)
+            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 104, ry + 9, 61, 47)
             libx.XSetForeground(dpy, nmenu_gc, white)
-            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 102, ry + 28, 18, 4)
-            # [+] button (x=294..352, y=ry+6..ry+54)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 126, ry + 31, 18, 4)
+            # [+] button (x=366..428, y=ry+9..ry+57)
             libx.XSetForeground(dpy, nmenu_gc, nmenu_btn)
-            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 294, ry + 6, 58, 48)
-            libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
-            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 294, ry + 6, 57, 47)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 366, ry + 9, 62, 48)
+            libx.XSetForeground(dpy, nmenu_gc, acc if active else nmenu_brd)
+            libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, 366, ry + 9, 61, 47)
             libx.XSetForeground(dpy, nmenu_gc, white)
-            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 314, ry + 28, 18, 4)
-            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 321, ry + 21, 4, 18)
-            # Value text & horizontal fill bar (x=150..284)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 388, ry + 31, 18, 4)
+            libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, 395, ry + 24, 4, 18)
+            # Value text & horizontal fill bar (x=178..354)
             vtxt = ('%2d / 45' % val).encode('ascii') if val >= 0 else b'-- / 45'
             libx.XSetForeground(dpy, nmenu_gc, white)
-            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 194, ry + 22, vtxt, len(vtxt))
-            bx, by, bw, bh = 150, ry + 34, 134, 14
+            libx.XDrawString(dpy, nmenu_win, nmenu_gc, 242, ry + 26, vtxt, len(vtxt))
+            bx, by, bw, bh = 178, ry + 38, 176, 16
             libx.XSetForeground(dpy, nmenu_gc, nmenu_trk)
             libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, bx, by, bw, bh)
             if val > 0:
@@ -3283,8 +3427,12 @@ def main():
                 if fw > 0:
                     libx.XSetForeground(dpy, nmenu_gc, acc)
                     libx.XFillRectangle(dpy, nmenu_win, nmenu_gc, bx, by, fw, bh)
-            libx.XSetForeground(dpy, nmenu_gc, nmenu_brd)
+            libx.XSetForeground(dpy, nmenu_gc, acc if active else nmenu_brd)
             libx.XDrawRectangle(dpy, nmenu_win, nmenu_gc, bx, by, bw - 1, bh - 1)
+        # Footer DIS guide hint
+        ftxt = b'JOG: +/-   CLICK: VOICE/ALERT   BACK: CLOSE'
+        libx.XSetForeground(dpy, nmenu_gc, nmenu_dim)
+        libx.XDrawString(dpy, nmenu_win, nmenu_gc, 18, 211, ftxt, len(ftxt))
         libx.XFlush(dpy)
 
     def poll_navivol_state():
@@ -3520,7 +3668,7 @@ def main():
             return False, last_nvol_raise_ts
 
     def set_nbtn(on, top_view_win):
-        if on and VOL_MENU_ENABLED:
+        if on and VOL_MENU_ENABLED and (not NBTN_HIDDEN):
             now_nb = time.time()
             state['nbtn_visible'] = True
             if (not nbtn_mapped) or (top_view_win not in (nbtn_win, nmenu_win, vol_win) and (now_nb - last_nbtn_raise_ts >= 0.5)):

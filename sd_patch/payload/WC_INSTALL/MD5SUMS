@@ -4,7 +4,7 @@ c0d97c5f3cea24d9b85852e3b54a0e2f  dh-arbiter.py
 e9175ff6efd0e3de707deacc3af61bdc  run-dhwc.sh
 7993d3f7a42ab8731ddb64250d8dac93  start-wc.sh
 b3d8cb652aa64f547c4d7c2092e29959  aa-hud.py
-eaea899cc0d1d6b080cc101f1ad03f21  dh-ui.py
+9e87fb0a582fd4ae8c5be0b70a7aa322  dh-ui.py
 6f78e93a19fac8d189195a507e189d97  uninstall.sh
 a1b1d69782709843de7c533790a5247b  wc.conf.example
 836403e2c460d2ad2a2eb996cf7e364c  VERSION
