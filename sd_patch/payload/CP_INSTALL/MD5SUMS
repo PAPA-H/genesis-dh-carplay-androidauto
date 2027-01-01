@@ -1,7 +1,7 @@
 45ac52e71615ae539ad1b1aeb087a367  install.sh
 97b0cbb923a03291d290e19295d7593f  dhcp
 9d825928cced7138eea4e0070655cd5d  libdh-mixwin.so
-1070315d5902bdd5bbd50d7d8f1235af  dh-arbiter.py
+896dcf475fa43c3ddbe323b202765f0b  dh-arbiter.py
 5c6974bb6667ec5656e3dbae3408ce92  run-dhcp.sh
 b5ce5e33c4f44eb733e535e0e2c396bc  start-cp.sh
 a644dd2b0207bef0a7b71655b7650502  cp-video.sh
@@ -9,7 +9,7 @@ e9991e1dd2bce00d9c1619669045b7bb  cp-audio.sh
 12984fb26d19d0c9614ce5b1823d3656  cp-mic.sh
 ba7066e241ee7ce53b882c6a348f1bb5  aa-mix.py
 9f0c60c20e5ba18f5119b41d912b0a8f  aa-hud.py
-54c69a277dcec69ac86b25c9194dbfc9  dh-ui.py
+7eee0d8ed011001e43cb10820acca74c  dh-ui.py
 c15400cf09a12f13f97c15ae882ad042  uninstall.sh
 90678fed95c57e70ac97bfc37756bd91  dhcp.conf.example
-285eea0075555ad73551a0b4c5a1dd74  VERSION
+5d8ea35ae901bbe849be3d906554112e  VERSION

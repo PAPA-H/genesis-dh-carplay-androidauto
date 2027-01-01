@@ -487,6 +487,31 @@ static void handle_media_library_update(wc_iap2_t *st, const uint8_t *msg, size_
     }
 }
 
+int wc_iap2_send_cp_start(wc_iap2_t *st)
+{
+    if (!st || !st->wired_ip6[0] || st->airplay_port == 0) {
+        wc_log("iAP2 CarPlayStartSession (0x4301) skipped: wired_ip6/port not configured");
+        return -1;
+    }
+    /* Serialize CarPlayStartSession (0x4301):
+     *   Group 0x0000 (WiredIPAddresses): child 0x0000 = NUL-terminated local IPv6 link-local (no %scope)
+     *   Param 0x0002 (AirPlayPort):      big-endian uint32 (e.g. 7000)
+     */
+    uint8_t addr_grp[96];
+    size_t ago = put_tlv(addr_grp, sizeof addr_grp, 0x0000, st->wired_ip6, strlen(st->wired_ip6) + 1);
+    uint8_t tlvs[160];
+    size_t to = 0;
+    to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0000, addr_grp, ago);
+    uint8_t port4[4];
+    wr_be32(port4, (uint32_t)st->airplay_port);
+    to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0002, port4, 4);
+    wc_log("iAP2 -> sending CarPlayStartSession (0x4301, ip=%s port=%u tlvs=%uB)",
+           st->wired_ip6, (unsigned)st->airplay_port, (unsigned)to);
+    int rc = send_ctrl_msg(st, 0x4301, tlvs, to);
+    if (rc == 0) st->cp_start_sent_ms = wc_mono_ms();
+    return rc;
+}
+
 int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
 {
     if (len < 6 || msg[0] != 0x40 || msg[1] != 0x40) return -1;
@@ -606,28 +631,17 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
         }
         wc_log("iAP2 CarPlayAvailability (0x4300): wired_avail=%d xport_len=%u", wired_avail, (unsigned)strlen(xport_id));
         if (wired_avail == 0) {
+            st->cp_start_avail = 0;
             wc_log("iAP2 CarPlayAvailability: wired_avail=0 -> skipping 0x4301");
             return 0;
         }
+        st->cp_start_avail = 1;
+        st->cp_start_resent = 0;
         if (!st->wired_ip6[0] || st->airplay_port == 0) {
             wc_log("iAP2 CarPlayStartSession (0x4301) skipped: wired_ip6/port not configured");
             return 0;
         }
-        /* Serialize CarPlayStartSession (0x4301):
-         *   Group 0x0000 (WiredIPAddresses): child 0x0000 = NUL-terminated local IPv6 link-local (no %scope)
-         *   Param 0x0002 (AirPlayPort):      big-endian uint32 (e.g. 7000)
-         */
-        uint8_t addr_grp[96];
-        size_t ago = put_tlv(addr_grp, sizeof addr_grp, 0x0000, st->wired_ip6, strlen(st->wired_ip6) + 1);
-        uint8_t tlvs[160];
-        size_t to = 0;
-        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0000, addr_grp, ago);
-        uint8_t port4[4];
-        wr_be32(port4, (uint32_t)st->airplay_port);
-        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0002, port4, 4);
-        wc_log("iAP2 -> sending CarPlayStartSession (0x4301, ip=%s port=%u tlvs=%uB)",
-               st->wired_ip6, (unsigned)st->airplay_port, (unsigned)to);
-        return send_ctrl_msg(st, 0x4301, tlvs, to);
+        return wc_iap2_send_cp_start(st);
     }
 
     /* --- 3. RouteGuidance HUD/TBT (0x5201 & 0x5202 -> aa-hud.py contract) --- */
@@ -975,7 +989,9 @@ int wc_iap2_selftest_full_session(void)
     aso += put_tlv(av_sub + aso, sizeof(av_sub) - aso, 0x0001, "00008140001A713C", 17);
     o = 6 + put_tlv(cp_av + 6, sizeof(cp_av) - 6, 0x0000, av_sub, aso);
     cp_av[0] = 0x40; cp_av[1] = 0x40; wr_be16(cp_av + 2, (uint16_t)o); wr_be16(cp_av + 4, 0x4300);
-    if (wc_iap2_on_ctrl_msg(&st, cp_av, o) != 0 || mt.cp_start_seen != 1) { wc_mfi_free(&m); return -10; }
+    if (wc_iap2_on_ctrl_msg(&st, cp_av, o) != 0 || mt.cp_start_seen != 1 ||
+        !st.cp_start_avail || st.cp_start_sent_ms == 0) { wc_mfi_free(&m); return -10; }
+    if (wc_iap2_send_cp_start(&st) != 0 || mt.cp_start_seen != 2) { wc_mfi_free(&m); return -12; }
     /* Independently parse captured 0x4301 message: must have group 0x0000->child 0x0000 IPv6 + pid 0x0002 u32 port=7000 */
     char got_ip[64] = "";
     uint32_t got_port = 0;
@@ -1001,7 +1017,7 @@ int wc_iap2_selftest_full_session(void)
 
     wc_mfi_free(&m);
     if (!(mt.syn_seen == 1 && mt.cert_seen == 1 && mt.sig_seen == 1 && mt.ident_seen == 1 &&
-          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_sub_seen == 1 && mt.cp_start_seen == 1))
+          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_sub_seen == 1 && mt.cp_start_seen == 2))
         return -9;
     return 0;
 }

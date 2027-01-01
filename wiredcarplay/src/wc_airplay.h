@@ -108,6 +108,11 @@ typedef struct {
     uint16_t event_port;
     uint16_t timing_port;
     int streaming;
+    int ctrl_recording;
+    int video_configured;
+    uint64_t record_ms;
+    int req_ui_sent;
+    int screen_owner_entity;
     uint32_t ctrl_cseq;
 
     wc_buf_t rx_buf;
@@ -169,6 +174,7 @@ int wc_airplay_send_knob(wc_airplay_t *ap, int cmd);
 int wc_airplay_send_siri(wc_airplay_t *ap);
 int wc_airplay_send_night_mode(wc_airplay_t *ap, int is_night);
 int wc_airplay_send_force_keyframe(wc_airplay_t *ap);
+int wc_airplay_send_request_ui(wc_airplay_t *ap);
 
 /* Built-in offline HAP + MFi-SAP + bplist00 + DataStream ChaCha20 + AES-CTR + Mic RTP self-test. */
 int wc_airplay_selftest(void);

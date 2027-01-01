@@ -1,10 +1,10 @@
 cfc86c6cd1d5b6d3597786bc21cc0464  install.sh
-86f4453e9707699f3ba2a4d4dd728731  dhwc
-1070315d5902bdd5bbd50d7d8f1235af  dh-arbiter.py
-3da6f7f0a3bb1c32bb3eedeb9a553efa  run-dhwc.sh
+a27ac012f51160e789ab6a34a8892607  dhwc
+896dcf475fa43c3ddbe323b202765f0b  dh-arbiter.py
+8b3f1491eb914a48cf0f5cdf34ad8cc2  run-dhwc.sh
 7993d3f7a42ab8731ddb64250d8dac93  start-wc.sh
 9f0c60c20e5ba18f5119b41d912b0a8f  aa-hud.py
-54c69a277dcec69ac86b25c9194dbfc9  dh-ui.py
+7eee0d8ed011001e43cb10820acca74c  dh-ui.py
 6f78e93a19fac8d189195a507e189d97  uninstall.sh
 a1b1d69782709843de7c533790a5247b  wc.conf.example
-aee1db4f71179a4b70e42ce969c15a01  VERSION
+86b12fd11daad29eb9cf9559f765b91d  VERSION

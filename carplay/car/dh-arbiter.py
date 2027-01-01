@@ -309,13 +309,67 @@ def _call_quiet(argv, env=None):
 def cleanup_wc_udev():
     if ROOT_DIR:
         return
-    for r in ('/dev/.udev/rules.d/10-dh-wc-noipod.rules', '/dev/.udev/rules.d/10-dh-imirror-noipod.rules'):
+    removed_any = False
+    for r in (
+        '/run/udev/rules.d/99-dh-wc-noipod.rules',
+        '/dev/.udev/rules.d/99-dh-wc-noipod.rules',
+        '/dev/.udev/rules.d/10-dh-wc-noipod.rules',
+        '/dev/.udev/rules.d/10-dh-imirror-noipod.rules',
+    ):
         if os.path.exists(r):
             try:
                 os.unlink(r)
-                _call_quiet(['udevadm', 'control', '--reload-rules'])
+                removed_any = True
             except Exception:
                 pass
+    if removed_any:
+        try:
+            _call_quiet(['udevadm', 'control', '--reload-rules'])
+        except Exception:
+            pass
+    # Restore drivers_autoprobe from saved original ledger if present (never leave stuck at 0 after SIGKILL!)
+    ap_saved = os.path.join(TMP_DIR, 'dhwc-orig-autoprobe')
+    ap_sys = '/sys/bus/usb/drivers_autoprobe'
+    if os.path.exists(ap_saved):
+        try:
+            val = open(ap_saved, 'r').read().strip()
+            if os.path.exists(ap_sys):
+                open(ap_sys, 'w').write('0\n' if val == '0' else '1\n')
+        except Exception:
+            pass
+        try:
+            os.unlink(ap_saved)
+        except Exception:
+            pass
+    # Restore bus-dir, device-node, and /proc/dh_usb_port_reset permissions from supervisor-owned ledger
+    perms_file = os.path.join(TMP_DIR, 'dhwc-usb-orig-perms.txt')
+    if os.path.exists(perms_file):
+        entries = []
+        try:
+            for line in open(perms_file, 'r'):
+                parts = line.strip().split('|')
+                if len(parts) >= 5:
+                    entries.append((parts[0], int(parts[1]), int(parts[2]), int(parts[3], 8), int(parts[4])))
+        except Exception:
+            pass
+        for want_dir in (0, 1):
+            for p, uid, gid, mode, is_dir in entries:
+                if is_dir != want_dir:
+                    continue
+                if not os.path.exists(p):
+                    continue
+                try:
+                    os.chown(p, uid, gid)
+                except Exception:
+                    pass
+                try:
+                    os.chmod(p, mode)
+                except Exception:
+                    pass
+        try:
+            os.unlink(perms_file)
+        except Exception:
+            pass
 
 def teardown_session(root_proc, root_stt, token, reason):
     """
@@ -337,7 +391,7 @@ def teardown_session(root_proc, root_stt, token, reason):
         sig = signal.SIGTERM if attempt == 0 else signal.SIGKILL
         for p, stt in procs:
             sig_if_same(p, stt, sig)
-        deadline = mono_time() + (3.5 if attempt == 0 else 1.5)
+        deadline = mono_time() + (5.5 if attempt == 0 else 1.5)
         while mono_time() < deadline:
             if root_proc is not None:
                 try:
@@ -1032,6 +1086,8 @@ def main():
             os.execv(sys.executable, [sys.executable, arb_new])
 
     if not ROOT_DIR:
+        if st == 'IDLE':
+            cleanup_wc_udev()
         export_boot_logs_once()
         write_op_snapshot(first_boot=True)
         sweep_stale_tmu_diag()

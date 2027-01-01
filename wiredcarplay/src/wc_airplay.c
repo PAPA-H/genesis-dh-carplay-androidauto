@@ -233,6 +233,135 @@ static int bp_array_info(const bp_t *bp, uint64_t arr_idx, size_t *elems_pos, ui
     return 0;
 }
 
+static int bp_key_allowlisted(const char *k)
+{
+    if (!k || !k[0]) return 0;
+    static const char *const allow[] = {
+        "type", "audioType", "entity", "owner", "reason",
+        "resourceID", "appStateID", "transferType", "transferPriority",
+        "speechMode", "mode", "command", "state", "permanentEntity"
+    };
+    for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
+        if (strcmp(k, allow[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static void bp_append(char *out, size_t cap, size_t *pos, const char *s)
+{
+    if (!out || !pos || *pos + 1 >= cap) return;
+    size_t n = strlen(s);
+    size_t avail = cap - 1 - *pos;
+    if (n > avail) n = avail;
+    memcpy(out + *pos, s, n);
+    *pos += n;
+    out[*pos] = 0;
+}
+
+static void bp_dump_rec(const bp_t *bp, uint64_t idx, const char *key_ctx, int depth,
+                        char *out, size_t cap, size_t *pos)
+{
+    if (*pos + 16 >= cap) { bp_append(out, cap, pos, "..."); return; }
+    if (depth > 4) { bp_append(out, cap, pos, "<depth>"); return; }
+    size_t p = 0;
+    if (bp_obj_off(bp, idx, &p) != 0) { bp_append(out, cap, pos, "?"); return; }
+    uint8_t m = bp->buf[p++];
+    uint8_t hi = m & 0xF0;
+    char tmp[96];
+
+    if (m == 0x00) { bp_append(out, cap, pos, "null"); return; }
+    if (m == 0x08) { bp_append(out, cap, pos, "false"); return; }
+    if (m == 0x09) { bp_append(out, cap, pos, "true"); return; }
+    if (hi == 0x10) {
+        uint64_t v = 0;
+        if (bp_get_uint(bp, idx, &v) == 0) {
+            snprintf(tmp, sizeof tmp, "%" PRIu64, v);
+            bp_append(out, cap, pos, tmp);
+        } else {
+            bp_append(out, cap, pos, "int?");
+        }
+        return;
+    }
+    if (hi == 0x20) { bp_append(out, cap, pos, "real"); return; }
+    if (hi == 0x40) {
+        const uint8_t *d = NULL; size_t dl = 0;
+        if (bp_get_data(bp, idx, &d, &dl) == 0) {
+            snprintf(tmp, sizeof tmp, "data(%u)", (unsigned)dl);
+            bp_append(out, cap, pos, tmp);
+        } else {
+            bp_append(out, cap, pos, "data?");
+        }
+        return;
+    }
+    if (hi == 0x50 || hi == 0x60) {
+        uint64_t cnt = 0;
+        if (bp_read_count(bp, p, m & 0x0F, &cnt, &p) != 0) { bp_append(out, cap, pos, "str?"); return; }
+        if (bp_key_allowlisted(key_ctx)) {
+            char sv[48];
+            if (bp_get_str(bp, idx, sv, sizeof sv) == 0) {
+                snprintf(tmp, sizeof tmp, "'%s'", sv);
+                bp_append(out, cap, pos, tmp);
+                return;
+            }
+        }
+        snprintf(tmp, sizeof tmp, "str(%" PRIu64 ")", cnt);
+        bp_append(out, cap, pos, tmp);
+        return;
+    }
+    if (hi == 0xA0) {
+        size_t epos = 0; uint64_t cnt = 0;
+        if (bp_array_info(bp, idx, &epos, &cnt) != 0) { bp_append(out, cap, pos, "[?]"); return; }
+        bp_append(out, cap, pos, "[");
+        uint64_t lim = (cnt > 12) ? 12 : cnt;
+        for (uint64_t i = 0; i < lim; i++) {
+            if (i > 0) bp_append(out, cap, pos, ",");
+            uint64_t ei = bp_rd_be(bp->buf + epos + (size_t)i * bp->ref_sz, bp->ref_sz);
+            bp_dump_rec(bp, ei, key_ctx, depth + 1, out, cap, pos);
+        }
+        if (cnt > lim) bp_append(out, cap, pos, ",...");
+        bp_append(out, cap, pos, "]");
+        return;
+    }
+    if (hi == 0xD0) {
+        uint64_t cnt = 0;
+        if (bp_read_count(bp, p, m & 0x0F, &cnt, &p) != 0 || cnt > 256 ||
+            cnt * 2 * bp->ref_sz > bp->off_tbl - p) {
+            bp_append(out, cap, pos, "{?}");
+            return;
+        }
+        size_t vpos = p + (size_t)cnt * bp->ref_sz;
+        bp_append(out, cap, pos, "{");
+        uint64_t lim = (cnt > 32) ? 32 : cnt;
+        for (uint64_t i = 0; i < lim; i++) {
+            if (i > 0) bp_append(out, cap, pos, ",");
+            uint64_t ki = bp_rd_be(bp->buf + p + (size_t)i * bp->ref_sz, bp->ref_sz);
+            uint64_t vi = bp_rd_be(bp->buf + vpos + (size_t)i * bp->ref_sz, bp->ref_sz);
+            char ks[48] = "?";
+            (void)bp_get_str(bp, ki, ks, sizeof ks);
+            bp_append(out, cap, pos, ks);
+            bp_append(out, cap, pos, ":");
+            bp_dump_rec(bp, vi, ks, depth + 1, out, cap, pos);
+        }
+        if (cnt > lim) bp_append(out, cap, pos, ",...");
+        bp_append(out, cap, pos, "}");
+        return;
+    }
+    snprintf(tmp, sizeof tmp, "t0x%02x", m);
+    bp_append(out, cap, pos, tmp);
+}
+
+static void dump_plist(const char *tag, const uint8_t *body, size_t blen)
+{
+    if (!body || blen < 40) return;
+    bp_t bp;
+    if (bp_init(&bp, body, blen) != 0) return;
+    char out[900];
+    out[0] = 0;
+    size_t pos = 0;
+    bp_dump_rec(&bp, bp.top_obj, NULL, 0, out, sizeof out, &pos);
+    wc_log("AirPlay plist[%s] (%uB): %s", tag, (unsigned)blen, out);
+}
+
 /* ---------- Real Apple Binary Plist (bplist00) Writer (fixed 2B refs, 4B offsets) ---------- */
 #define BPW_MAX_OBJS 512
 typedef struct {
@@ -450,6 +579,11 @@ static void ap_session_reset(wc_airplay_t *ap)
     ap->mic_cipher = WC_CIPHER_NONE;
     ap->mic_peer_port = 0;
     ap->streaming = 0;
+    ap->ctrl_recording = 0;
+    ap->video_configured = 0;
+    ap->record_ms = 0;
+    ap->req_ui_sent = 0;
+    ap->screen_owner_entity = 0;
     ap->encrypted = 0;
     ap->session_et = 0;
     ap->has_base_aes = 0;
@@ -656,7 +790,7 @@ static int build_resource_dict(bpw_t *w, uint64_t res_id)
     int rk[6], rv[6];
     rk[0] = bpw_str(w, "resourceID");         rv[0] = bpw_uint(w, res_id);
     rk[1] = bpw_str(w, "transferType");       rv[1] = bpw_uint(w, 1);   /* Take */
-    rk[2] = bpw_str(w, "transferPriority");   rv[2] = bpw_uint(w, 100); /* UserInitiated */
+    rk[2] = bpw_str(w, "transferPriority");   rv[2] = bpw_uint(w, 100); /* NiceToHave (500=UserInitiated) */
     rk[3] = bpw_str(w, "takeConstraint");     rv[3] = bpw_uint(w, 100); /* Anytime */
     rk[4] = bpw_str(w, "borrowConstraint");   rv[4] = bpw_uint(w, 100);
     rk[5] = bpw_str(w, "unborrowConstraint"); rv[5] = bpw_uint(w, 100);
@@ -684,15 +818,14 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     int disp_dict = bpw_dict(&w, dk, dv, 8);
     int displays_arr = bpw_array(&w, &disp_dict, 1);
 
-    /* Audio formats */
-    int af_arr[5];
+    /* Audio formats (AIS R22 compliant: generic entries omit audioType; duplex input is strict subset of output!) */
+    int af_arr[6];
     int af_cnt = 0;
     if (!ap->bt_audio_only) {
-        int ak0[3], av0[3];
+        int ak0[2], av0[2];
         ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 100);
-        ak0[1] = bpw_str(&w, "audioType");          av0[1] = bpw_str(&w, "default");
-        ak0[2] = bpw_str(&w, "audioOutputFormats"); av0[2] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 3);
+        ak0[1] = bpw_str(&w, "audioOutputFormats"); av0[1] = bpw_uint(&w, 0x00000810ULL);
+        af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 2);
 
         int ak1[3], av1[3];
         ak1[0] = bpw_str(&w, "type");               av1[0] = bpw_uint(&w, 100);
@@ -703,30 +836,60 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
         int ak2[4], av2[4];
         ak2[0] = bpw_str(&w, "type");               av2[0] = bpw_uint(&w, 100);
         ak2[1] = bpw_str(&w, "audioType");          av2[1] = bpw_str(&w, "speechRecognition");
-        ak2[2] = bpw_str(&w, "audioOutputFormats"); av2[2] = bpw_uint(&w, 0x00000800ULL);
+        ak2[2] = bpw_str(&w, "audioOutputFormats"); av2[2] = bpw_uint(&w, 0x00000810ULL);
         ak2[3] = bpw_str(&w, "audioInputFormats");  av2[3] = bpw_uint(&w, 0x00000010ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak2, av2, 4);
 
         int ak3[4], av3[4];
         ak3[0] = bpw_str(&w, "type");               av3[0] = bpw_uint(&w, 100);
         ak3[1] = bpw_str(&w, "audioType");          av3[1] = bpw_str(&w, "telephony");
-        ak3[2] = bpw_str(&w, "audioOutputFormats"); av3[2] = bpw_uint(&w, 0x00000800ULL);
+        ak3[2] = bpw_str(&w, "audioOutputFormats"); av3[2] = bpw_uint(&w, 0x00000810ULL);
         ak3[3] = bpw_str(&w, "audioInputFormats");  av3[3] = bpw_uint(&w, 0x00000010ULL);
         af_arr[af_cnt++] = bpw_dict(&w, ak3, av3, 4);
 
-        int ak4[3], av4[3];
+        int ak4[2], av4[2];
         ak4[0] = bpw_str(&w, "type");               av4[0] = bpw_uint(&w, 101);
-        ak4[1] = bpw_str(&w, "audioType");          av4[1] = bpw_str(&w, "default");
-        ak4[2] = bpw_str(&w, "audioOutputFormats"); av4[2] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak4, av4, 3);
+        ak4[1] = bpw_str(&w, "audioOutputFormats"); av4[1] = bpw_uint(&w, 0x00000800ULL);
+        af_arr[af_cnt++] = bpw_dict(&w, ak4, av4, 2);
+
+        int ak5[3], av5[3];
+        ak5[0] = bpw_str(&w, "type");               av5[0] = bpw_uint(&w, 101);
+        ak5[1] = bpw_str(&w, "audioType");          av5[1] = bpw_str(&w, "alert");
+        ak5[2] = bpw_str(&w, "audioOutputFormats"); av5[2] = bpw_uint(&w, 0x00000800ULL);
+        af_arr[af_cnt++] = bpw_dict(&w, ak5, av5, 3);
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
 
-    int al_k[2], al_v[2];
-    al_k[0] = bpw_str(&w, "type");                al_v[0] = bpw_uint(&w, 100);
-    al_k[1] = bpw_str(&w, "outputLatencyMicros"); al_v[1] = bpw_uint(&w, 50000);
-    int al_d = bpw_dict(&w, al_k, al_v, 2);
-    int audio_latencies = bpw_array(&w, &al_d, 1);
+    int al_arr[4];
+    int al_cnt = 0;
+    if (!ap->bt_audio_only) {
+        int al0_k[3], al0_v[3];
+        al0_k[0] = bpw_str(&w, "type");                al0_v[0] = bpw_uint(&w, 100);
+        al0_k[1] = bpw_str(&w, "audioType");           al0_v[1] = bpw_str(&w, "media");
+        al0_k[2] = bpw_str(&w, "outputLatencyMicros"); al0_v[2] = bpw_uint(&w, 50000);
+        al_arr[al_cnt++] = bpw_dict(&w, al0_k, al0_v, 3);
+
+        int al1_k[4], al1_v[4];
+        al1_k[0] = bpw_str(&w, "type");                al1_v[0] = bpw_uint(&w, 100);
+        al1_k[1] = bpw_str(&w, "audioType");           al1_v[1] = bpw_str(&w, "speechRecognition");
+        al1_k[2] = bpw_str(&w, "outputLatencyMicros"); al1_v[2] = bpw_uint(&w, 50000);
+        al1_k[3] = bpw_str(&w, "inputLatencyMicros");  al1_v[3] = bpw_uint(&w, 50000);
+        al_arr[al_cnt++] = bpw_dict(&w, al1_k, al1_v, 4);
+
+        int al2_k[4], al2_v[4];
+        al2_k[0] = bpw_str(&w, "type");                al2_v[0] = bpw_uint(&w, 100);
+        al2_k[1] = bpw_str(&w, "audioType");           al2_v[1] = bpw_str(&w, "telephony");
+        al2_k[2] = bpw_str(&w, "outputLatencyMicros"); al2_v[2] = bpw_uint(&w, 50000);
+        al2_k[3] = bpw_str(&w, "inputLatencyMicros");  al2_v[3] = bpw_uint(&w, 50000);
+        al_arr[al_cnt++] = bpw_dict(&w, al2_k, al2_v, 4);
+
+        int al3_k[3], al3_v[3];
+        al3_k[0] = bpw_str(&w, "type");                al3_v[0] = bpw_uint(&w, 101);
+        al3_k[1] = bpw_str(&w, "audioType");           al3_v[1] = bpw_str(&w, "alert");
+        al3_k[2] = bpw_str(&w, "outputLatencyMicros"); al3_v[2] = bpw_uint(&w, 50000);
+        al_arr[al_cnt++] = bpw_dict(&w, al3_k, al3_v, 3);
+    }
+    int audio_latencies = bpw_array(&w, al_arr, al_cnt);
 
     /* USB HID 1.11 Touchscreen & DIS Knob descriptors */
     int hk0[4], hv0[4];
@@ -777,7 +940,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     int modes_dict = bpw_dict(&w, mk, mv, 2);
 
     /* Top-level /info dictionary (includes real Ed25519 pk, pi, vv, initialModes & modes) */
-    int tk[20], tv[20];
+    int tk[24], tv[24];
     int tc = 0;
     tk[tc] = bpw_str(&w, "deviceID");        tv[tc++] = bpw_str(&w, WC_HAP_ACC_ID);
     tk[tc] = bpw_str(&w, "features");        tv[tc++] = bpw_uint(&w, WC_CARPLAY_FEATURES_U64);
@@ -836,6 +999,7 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
         wc_log("AirPlay SETUP rejected: malformed bplist00 (blen=%u)", (unsigned)blen);
         return -1;
     }
+    if (is_bp) dump_plist("SETUP", body, blen);
 
     const uint8_t *ekey = NULL, *eiv = NULL;
     size_t ekey_len = 0, eiv_len = 0;
@@ -890,15 +1054,25 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
         int resp_scnt = 0;
         for (uint64_t i = 0; i < scnt && resp_scnt < 16; i++) {
             uint64_t sd = bp_rd_be(bp.buf + epos + (size_t)i * bp.ref_sz, bp.ref_sz);
-            uint64_t stype = 0, sconn_id = 0, sct = 1, ssr = 44100, s_dport = 0, v = 0;
-            int has_conn_id = 0;
+            uint64_t stype = 0, sconn_id = 0, sct = 1, ssr = 44100, safmt = 0, s_dport = 0, v = 0;
+            int has_conn_id = 0, has_sr = 0;
             const uint8_t *shk = NULL; size_t shk_len = 0;
             char atype[48] = "";
             if (bp_dict_find(&bp, sd, "type", &v) == 0) bp_get_uint(&bp, v, &stype);
             if (bp_dict_find(&bp, sd, "streamConnectionID", &v) == 0 && bp_get_uint(&bp, v, &sconn_id) == 0)
                 has_conn_id = 1;
             if (bp_dict_find(&bp, sd, "ct", &v) == 0) bp_get_uint(&bp, v, &sct);
-            if (bp_dict_find(&bp, sd, "sr", &v) == 0) bp_get_uint(&bp, v, &ssr);
+            if (bp_dict_find(&bp, sd, "sr", &v) == 0 && bp_get_uint(&bp, v, &ssr) == 0 && ssr > 0)
+                has_sr = 1;
+            if (bp_dict_find(&bp, sd, "audioFormat", &v) == 0) bp_get_uint(&bp, v, &safmt);
+            if (!has_sr && safmt != 0) {
+                /* AIS R22 Table 23-28/23-40 LPCM bitmask fallback when sr is omitted */
+                if (safmt & 0x0000000CULL)      ssr = 8000;
+                else if (safmt & 0x00000030ULL) ssr = 16000;
+                else if (safmt & 0x000000C0ULL) ssr = 24000;
+                else if (safmt & 0x00000C00ULL) ssr = 44100;
+                else if (safmt & 0x00003000ULL) ssr = 48000;
+            }
             if (bp_dict_find(&bp, sd, "dataPort", &v) == 0) bp_get_uint(&bp, v, &s_dport);
             if (bp_dict_find(&bp, sd, "shk", &v) == 0) bp_get_data(&bp, v, &shk, &shk_len);
             if (bp_dict_find(&bp, sd, "audioType", &v) == 0) bp_get_str(&bp, v, atype, sizeof atype);
@@ -907,8 +1081,8 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
             int has_ds = (ap->hap.verified &&
                           wc_hap_derive_datastream_keys(&ap->hap, sconn_id, ds_dl, ds_ul) == 0);
 
-            wc_log("AirPlay SETUP stream[%" PRIu64 "]: type=%" PRIu64 " connID=%" PRIu64 " ct=%" PRIu64 " sr=%" PRIu64 " audioType='%s' peerPort=%" PRIu64 " shk=%u et=%" PRIu64 " hap_ds=%d",
-                   i, stype, sconn_id, sct, ssr, atype, s_dport, (unsigned)shk_len, ap->session_et, has_ds);
+            wc_log("AirPlay SETUP stream[%" PRIu64 "]: type=%" PRIu64 " connID=%" PRIu64 " ct=%" PRIu64 " sr=%" PRIu64 " afmt=0x%" PRIx64 " audioType='%s' peerPort=%" PRIu64 " shk=%u et=%" PRIu64 " hap_ds=%d",
+                   i, stype, sconn_id, sct, ssr, safmt, atype, s_dport, (unsigned)shk_len, ap->session_et, has_ds);
 
             if (stype == 110) { /* Screen Video */
                 ap->has_vid_alt_key = 0;
@@ -950,6 +1124,7 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
                 if (has_conn_id) {
                     sk[sc] = bpw_str(&w, "streamConnectionID"); sv[sc++] = bpw_uint(&w, sconn_id);
                 }
+                ap->video_configured = 1;
                 resp_streams[resp_scnt++] = bpw_dict(&w, sk, sv, sc);
             } else if (stype == 100 || stype == 101 || stype == 102 || stype == 103) { /* Audio */
                 wc_aud_slot_t *slot = alloc_aud_slot(ap, stype, sconn_id);
@@ -1070,13 +1245,20 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_event, int is_http, cons
         wc_log("AirPlay RTSP partial TEARDOWN (type=100 audio/mic stopped, video remains active)");
     }
     if (!partial || video_down) {
-        ap->streaming = 0;
-        memset(ap->aud_slots, 0, sizeof ap->aud_slots);
-        if (ap->mic_active) {
-            ap->mic_active = 0;
-            if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 0, 0);
+        ap->video_configured = 0;
+        if (!partial) {
+            ap->streaming = 0;
+            ap->ctrl_recording = 0;
+            ap->record_ms = 0;
+            ap->req_ui_sent = 0;
+            memset(ap->aud_slots, 0, sizeof ap->aud_slots);
+            if (ap->mic_active) {
+                ap->mic_active = 0;
+                if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 0, 0);
+            }
         }
-        wc_log("AirPlay RTSP TEARDOWN (full=%d video=%d) -> session ended", !partial, video_down);
+        wc_log("AirPlay RTSP TEARDOWN (full=%d video=%d) -> %s", !partial, video_down,
+               !partial ? "session ended" : "video stopped");
     } else if (!main_audio_down) {
         wc_log("AirPlay RTSP partial TEARDOWN ignored (alt audio stream)");
     }
@@ -1104,30 +1286,35 @@ static int handle_rtsp_msg(wc_airplay_t *ap, int is_event,
 {
     if (out_arm_hap_transient) *out_arm_hap_transient = 0;
     if (out_arm_hap_verify)    *out_arm_hap_verify = 0;
-    if (strncmp(hdr, "RTSP/1.", 7) == 0 || strncmp(hdr, "HTTP/1.", 7) == 0) {
-        return 0;
-    }
-
     const char *eol = strstr(hdr, "\r\n");
     char line0[128];
     size_t l0 = eol ? (size_t)(eol - hdr) : strlen(hdr);
     if (l0 >= sizeof line0) l0 = sizeof(line0) - 1;
     memcpy(line0, hdr, l0); line0[l0] = 0;
 
-    char cseq[32], req_ctype[96], hkp_s[32], ua_s[96], cli_name[64];
+    char cseq[32], req_ctype[96], hkp_s[32], ua_s[96];
     extract_hdr_val_ci(hdr, "CSeq:", cseq, sizeof cseq);
     extract_hdr_val_ci(hdr, "Content-Type:", req_ctype, sizeof req_ctype);
     extract_hdr_val_ci(hdr, "X-Apple-HKP:", hkp_s, sizeof hkp_s);
     extract_hdr_val_ci(hdr, "User-Agent:", ua_s, sizeof ua_s);
-    extract_hdr_val_ci(hdr, "X-Apple-Client-Name:", cli_name, sizeof cli_name);
+
+    if (strncmp(hdr, "RTSP/1.", 7) == 0 || strncmp(hdr, "HTTP/1.", 7) == 0) {
+        wc_log("AirPlay %s RX RESP [%s] cseq=%s blen=%u enc=%d",
+               is_event ? "EVT(:7001)" : "CTRL(:7000)", line0,
+               cseq[0] ? cseq : "-", (unsigned)blen,
+               is_event ? ap->hap.event_ch.active : ap->hap.ctrl_ch.active);
+        if (body && blen >= 40) dump_plist("RESP", body, blen);
+        return 0;
+    }
+
     int is_http = (eol && (size_t)(eol - hdr) >= 8 && strstr(hdr, "HTTP/1.") && strstr(hdr, "HTTP/1.") < eol);
     int hkp_val = hkp_s[0] ? atoi(hkp_s) : -1;
 
-    /* Log request line + non-secret diagnostic headers (skip noisy /feedback spam after first 2) */
+    /* Log request line + non-secret diagnostic headers (skip noisy /feedback spam) */
     if (strncmp(hdr, "POST /feedback", 14) != 0) {
-        wc_log("AirPlay %s RX [%s] cseq=%s blen=%u ctype='%s' hkp='%s' ua='%s' client='%s' enc=%d",
+        wc_log("AirPlay %s RX [%s] cseq=%s blen=%u ctype='%s' hkp='%s' ua='%s' enc=%d",
                is_event ? "EVT(:7001)" : "CTRL(:7000)", line0,
-               cseq[0] ? cseq : "-", (unsigned)blen, req_ctype, hkp_s, ua_s, cli_name,
+               cseq[0] ? cseq : "-", (unsigned)blen, req_ctype, hkp_s, ua_s,
                is_event ? ap->hap.event_ch.active : ap->hap.ctrl_ch.active);
     }
 
@@ -1225,9 +1412,12 @@ static int handle_rtsp_msg(wc_airplay_t *ap, int is_event,
     }
 
     if (strncmp(hdr, "RECORD ", 7) == 0) {
+        ap->ctrl_recording = 1;
+        if (ap->record_ms == 0) ap->record_ms = wc_mono_ms();
         if (!ap->streaming) {
             ap->streaming = 1;
-            wc_log("AirPlay RTSP RECORD -> phase 8 (streaming) carplay connected");
+            wc_log("AirPlay RTSP RECORD -> phase 8 (streaming) carplay connected (video_configured=%d)",
+                   ap->video_configured);
         }
         return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
     }
@@ -1244,15 +1434,41 @@ static int handle_rtsp_msg(wc_airplay_t *ap, int is_event,
         bp_t bp;
         char ctype_s[64] = "";
         if (body && blen >= 40 && bp_init(&bp, body, blen) == 0) {
-            uint64_t tv = 0;
+            uint64_t tv = 0, pv = 0, rv = 0;
             if (bp_dict_find(&bp, bp.top_obj, "type", &tv) == 0) bp_get_str(&bp, tv, ctype_s, sizeof ctype_s);
+            dump_plist("CMD", body, blen);
+            if (strcmp(ctype_s, "modesChanged") == 0 &&
+                bp_dict_find(&bp, bp.top_obj, "params", &pv) == 0 &&
+                bp_dict_find(&bp, pv, "resources", &rv) == 0) {
+                size_t epos = 0; uint64_t rcnt = 0;
+                if (bp_array_info(&bp, rv, &epos, &rcnt) == 0) {
+                    for (uint64_t i = 0; i < rcnt; i++) {
+                        uint64_t rd = bp_rd_be(bp.buf + epos + (size_t)i * bp.ref_sz, bp.ref_sz);
+                        uint64_t rid = 0, ent = 0, kv = 0;
+                        if (bp_dict_find(&bp, rd, "resourceID", &kv) == 0 && bp_get_uint(&bp, kv, &rid) == 0 && rid == 1) {
+                            if (bp_dict_find(&bp, rd, "entity", &kv) == 0 && bp_get_uint(&bp, kv, &ent) == 0) {
+                                ap->screen_owner_entity = (int)ent;
+                                wc_log("AirPlay modesChanged: screen(res=1) entity=%" PRIu64, ent);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (strcmp(ctype_s, "requestUI") == 0) {
             wc_log("AirPlay POST /command RX type='requestUI' -> dongle command 3");
         } else {
             wc_log("AirPlay POST /command RX type='%s' blen=%u", ctype_s, (unsigned)blen);
         }
-        return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
+        /* Always reply with valid empty bplist00 dictionary {} (AIS CarPlay requirement) */
+        bpw_t cw;
+        bpw_init(&cw);
+        int ctop = bpw_dict(&cw, NULL, NULL, 0);
+        int crc = (bpw_finish(&cw, ctop) == 0)
+                ? rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", cw.body.p, cw.body.n)
+                : -1;
+        bpw_free(&cw);
+        return crc;
     }
 
     if (strncmp(hdr, "POST /audioMode", 15) == 0 ||
@@ -1276,14 +1492,9 @@ static int handle_rtsp_msg(wc_airplay_t *ap, int is_event,
             NULL, 0);
     }
 
-    /* Honest 501 Not Implemented for /fp-setup or unknown endpoints (Opus P0 #6 & Codex) */
-    char hx[120] = "";
-    for (size_t i = 0; body && i < blen && i < 32; i++) {
-        char b[4]; snprintf(b, sizeof b, "%02x ", body[i]);
-        strncat(hx, b, sizeof(hx) - strlen(hx) - 1);
-    }
-    wc_log("AirPlay RTSP UNSUPPORTED request [%s] blen=%u head=[%s] -> returning 501",
-           line0, (unsigned)blen, hx);
+    /* Honest 501 Not Implemented for /fp-setup or unknown endpoints (no raw hex body leak!) */
+    if (body && blen >= 40) dump_plist("UNSUP", body, blen);
+    wc_log("AirPlay RTSP UNSUPPORTED request [%s] blen=%u -> returning 501", line0, (unsigned)blen);
     return rtsp_send_status_ex(ap, is_event, is_http, 501, "Not Implemented", cseq, NULL, NULL, NULL, 0);
 }
 
@@ -1755,7 +1966,7 @@ void wc_airplay_send_timing_req(wc_airplay_t *ap)
 /* ---------- Outbound Real Binary-Plist CarPlay Commands strictly over Event Channel (:7001) ---------- */
 static int send_bplist_command(wc_airplay_t *ap, const uint8_t *bp_body, size_t bp_len)
 {
-    if (!ap || !ap->streaming || !bp_body || !bp_len) return -1;
+    if (!ap || (!ap->ctrl_recording && !ap->streaming) || !bp_body || !bp_len) return -1;
     /* Opus P0 #2 & Codex P2: NEVER fall back to :7000, and return -1 if :7001 is not open yet so forceKeyFrame retries! */
     if (!ap->event_open || !ap->event_tx_fn) return -1;
     char hdr[256];
@@ -1857,12 +2068,26 @@ int wc_airplay_send_night_mode(wc_airplay_t *ap, int is_night)
 
 int wc_airplay_send_force_keyframe(wc_airplay_t *ap)
 {
+    if (!ap || !ap->video_configured) return -1;
     bpw_t w;
     bpw_init(&w);
     int tk = bpw_str(&w, "type"), tv = bpw_str(&w, "forceKeyFrame");
     int top = bpw_dict(&w, &tk, &tv, 1);
     int rc = (bpw_finish(&w, top) == 0) ? send_bplist_command(ap, w.body.p, w.body.n) : -1;
     bpw_free(&w);
+    return rc;
+}
+
+int wc_airplay_send_request_ui(wc_airplay_t *ap)
+{
+    if (!ap) return -1;
+    bpw_t w;
+    bpw_init(&w);
+    int tk = bpw_str(&w, "type"), tv = bpw_str(&w, "requestUI");
+    int top = bpw_dict(&w, &tk, &tv, 1);
+    int rc = (bpw_finish(&w, top) == 0) ? send_bplist_command(ap, w.body.p, w.body.n) : -1;
+    bpw_free(&w);
+    wc_log("AirPlay -> sending POST /command requestUI on :7001 (rc=%d)", rc);
     return rc;
 }
 
@@ -1993,6 +2218,53 @@ int wc_airplay_selftest(void)
         bp_dict_find(&ibp, mdv, "resources", &resv) != 0) {
         wc_airplay_free(&ap); wc_mfi_free(&mfi); return -111;
     }
+    /* Verify AIS R22 audioFormats subset invariant AND audioLatencies audioType schema */
+    {
+        uint64_t afv = 0, afcnt = 0; size_t afpos = 0;
+        if (bp_dict_find(&ibp, ibp.top_obj, "audioFormats", &afv) != 0 ||
+            bp_array_info(&ibp, afv, &afpos, &afcnt) != 0 || afcnt < 6) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -113;
+        }
+        for (uint64_t i = 0; i < afcnt; i++) {
+            uint64_t d = bp_rd_be(ibp.buf + afpos + (size_t)i * ibp.ref_sz, ibp.ref_sz);
+            uint64_t iv = 0, ov = 0, inf = 0, outf = 0;
+            if (bp_dict_find(&ibp, d, "audioInputFormats", &iv) == 0 && bp_get_uint(&ibp, iv, &inf) == 0) {
+                if (bp_dict_find(&ibp, d, "audioOutputFormats", &ov) != 0 ||
+                    bp_get_uint(&ibp, ov, &outf) != 0 || (inf & ~outf) != 0) {
+                    wc_airplay_free(&ap); wc_mfi_free(&mfi); return -114;
+                }
+            }
+        }
+        uint64_t alv = 0, alcnt = 0; size_t alpos = 0;
+        if (bp_dict_find(&ibp, ibp.top_obj, "audioLatencies", &alv) != 0 ||
+            bp_array_info(&ibp, alv, &alpos, &alcnt) != 0 || alcnt < 4) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -134;
+        }
+        for (uint64_t i = 0; i < alcnt; i++) {
+            uint64_t d = bp_rd_be(ibp.buf + alpos + (size_t)i * ibp.ref_sz, ibp.ref_sz);
+            uint64_t atv = 0; char ats[32] = "";
+            if (bp_dict_find(&ibp, d, "audioType", &atv) != 0 || bp_get_str(&ibp, atv, ats, sizeof ats) != 0 || !ats[0]) {
+                wc_airplay_free(&ap); wc_mfi_free(&mfi); return -135;
+            }
+        }
+        /* Verify bt_audio_only=1 returns empty audioFormats AND empty audioLatencies */
+        ap.bt_audio_only = 1;
+        if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_info, strlen(r_info)) != 0) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -136;
+        }
+        ap.bt_audio_only = 0;
+        size_t bbl = 0;
+        const uint8_t *bb = strip_rtsp_hdr(mk.last_tx, mk.last_tx_len, &bbl);
+        bp_t bbp;
+        uint64_t baf = 0, bal = 0, bafc = 99, balc = 99; size_t bpos = 0;
+        if (!bb || bp_init(&bbp, bb, bbl) != 0 ||
+            bp_dict_find(&bbp, bbp.top_obj, "audioFormats", &baf) != 0 ||
+            bp_array_info(&bbp, baf, &bpos, &bafc) != 0 || bafc != 0 ||
+            bp_dict_find(&bbp, bbp.top_obj, "audioLatencies", &bal) != 0 ||
+            bp_array_info(&bbp, bal, &bpos, &balc) != 0 || balc != 0) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -137;
+        }
+    }
 
     /* 2. Verify /fp-setup honestly returns 501 Not Implemented (Opus P0 #6) */
     const char *r_fp = "POST /fp-setup RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 4\r\n\r\nFPLY";
@@ -2019,19 +2291,75 @@ int wc_airplay_selftest(void)
                  (const uint8_t *)"Events-Write-Encryption-Key", 27, cli_evt.rx_key, 32);
     cli_evt.active = 1;
 
+    /* Verify RECORD before SETUP 110: forceKeyFrame blocked, requestUI allowed, POST /command returns {} bplist! */
+    {
+        const char *pre_rec = "RECORD rtsp://carplay/1 RTSP/1.0\r\nCSeq: 8\r\n\r\n";
+        wc_buf_t pe = { NULL, 0, 0 }, prx = { NULL, 0, 0 };
+        mk.tx_stream.n = 0;
+        wc_hap_chan_encrypt_pack(&cli_ctrl, (const uint8_t *)pre_rec, strlen(pre_rec), &pe);
+        if (wc_airplay_on_rtsp_data(&ap, pe.p, pe.n) != 0) return -115;
+        wc_buf_free(&pe);
+        if (!ap.ctrl_recording || ap.video_configured) return -116;
+        if (wc_airplay_send_force_keyframe(&ap) == 0) return -117;
+        mk.evt_stream.n = 0;
+        if (wc_airplay_send_request_ui(&ap) != 0) return -118;
+        wc_buf_t dec_ui = { NULL, 0, 0 };
+        if (wc_hap_chan_decrypt_feed(&cli_evt, "cli_evt_ui", mk.evt_stream.p, mk.evt_stream.n, &dec_ui) != 0 ||
+            memmem(dec_ui.p, dec_ui.n, "requestUI", 9) == NULL) {
+            wc_buf_free(&dec_ui); return -118;
+        }
+        wc_buf_free(&dec_ui);
+        mk.evt_stream.n = 0;
+        if (wc_hap_chan_decrypt_feed(&cli_ctrl, "cli_pre", mk.tx_stream.p, mk.tx_stream.n, &prx) != 0) return -119;
+        wc_buf_free(&prx);
+
+        /* Send encrypted POST /command modesChanged -> verify valid empty bplist00 {} reply + entity parsed */
+        bpw_t mc; bpw_init(&mc);
+        int rk[2], rv2[2];
+        rk[0] = bpw_str(&mc, "resourceID"); rv2[0] = bpw_uint(&mc, 1);
+        rk[1] = bpw_str(&mc, "entity");     rv2[1] = bpw_uint(&mc, 1);
+        int rdict = bpw_dict(&mc, rk, rv2, 2);
+        int rarr  = bpw_array(&mc, &rdict, 1);
+        int pk_r  = bpw_str(&mc, "resources");
+        int pdict = bpw_dict(&mc, &pk_r, &rarr, 1);
+        int ck[2], cv[2];
+        ck[0] = bpw_str(&mc, "type");   cv[0] = bpw_str(&mc, "modesChanged");
+        ck[1] = bpw_str(&mc, "params"); cv[1] = pdict;
+        int ctop = bpw_dict(&mc, ck, cv, 2);
+        bpw_finish(&mc, ctop);
+        char mch[256];
+        int mchl = snprintf(mch, sizeof mch,
+            "POST /command RTSP/1.0\r\nCSeq: 9\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: %u\r\n\r\n",
+            (unsigned)mc.body.n);
+        wc_buf_t mp = { NULL, 0, 0 }, me = { NULL, 0, 0 }, mr = { NULL, 0, 0 };
+        wc_buf_put(&mp, mch, (size_t)mchl);
+        wc_buf_put(&mp, mc.body.p, mc.body.n);
+        bpw_free(&mc);
+        mk.tx_stream.n = 0;
+        wc_hap_chan_encrypt_pack(&cli_ctrl, mp.p, mp.n, &me);
+        if (wc_airplay_on_rtsp_data(&ap, me.p, me.n) != 0) return -131;
+        if (wc_hap_chan_decrypt_feed(&cli_ctrl, "cli_cmd", mk.tx_stream.p, mk.tx_stream.n, &mr) != 0) return -132;
+        size_t cmbl = 0;
+        const uint8_t *cmb = strip_rtsp_hdr(mr.p, mr.n, &cmbl);
+        bp_t cmbp;
+        if (!cmb || bp_init(&cmbp, cmb, cmbl) != 0 || ap.screen_owner_entity != 1) return -133;
+        wc_buf_free(&mp); wc_buf_free(&me); wc_buf_free(&mr);
+    }
+
     /* Send encrypted Phase-2 SETUP WITHOUT 'et' or 'shk' -> must arm HAP DataStream ChaCha20 (never plaintext!) */
     bpw_t s2w; bpw_init(&s2w);
     int vk[2], vv[2];
     vk[0] = bpw_str(&s2w, "type");               vv[0] = bpw_uint(&s2w, 110);
     vk[1] = bpw_str(&s2w, "streamConnectionID"); vv[1] = bpw_uint(&s2w, 77777);
     int vd = bpw_dict(&s2w, vk, vv, 2);
-    int ak[5], av[5];
+    int ak[6], av[6];
     ak[0] = bpw_str(&s2w, "type");               av[0] = bpw_uint(&s2w, 100);
     ak[1] = bpw_str(&s2w, "streamConnectionID"); av[1] = bpw_uint(&s2w, 88888);
     ak[2] = bpw_str(&s2w, "audioType");          av[2] = bpw_str(&s2w, "speechRecognition");
     ak[3] = bpw_str(&s2w, "ct");                 av[3] = bpw_uint(&s2w, 1);
-    ak[4] = bpw_str(&s2w, "dataPort");           av[4] = bpw_uint(&s2w, 55000);
-    int ad = bpw_dict(&s2w, ak, av, 5);
+    ak[4] = bpw_str(&s2w, "audioFormat");        av[4] = bpw_uint(&s2w, 0x10);
+    ak[5] = bpw_str(&s2w, "dataPort");           av[5] = bpw_uint(&s2w, 55000);
+    int ad = bpw_dict(&s2w, ak, av, 6);
     int sarr[2] = { vd, ad };
     int sa = bpw_array(&s2w, sarr, 2);
     int sk_t = bpw_str(&s2w, "streams");
@@ -2055,7 +2383,8 @@ int wc_airplay_selftest(void)
         size_t ch = (enc_req.n - o > 19) ? 19 : (enc_req.n - o);
         if (wc_airplay_on_rtsp_data(&ap, enc_req.p + o, ch) != 0) return -120;
     }
-    if (!ap.streaming || ap.vid_cipher != WC_CIPHER_CHACHA20 ||
+    if (!ap.streaming || !ap.video_configured || ap.aud_sr != 16000 ||
+        ap.vid_cipher != WC_CIPHER_CHACHA20 ||
         ap.mic_cipher != WC_CIPHER_CHACHA20 || !ap.mic_active ||
         memcmp(ap.aud_chacha_key, ap.mic_chacha_key, 32) == 0) {
         return -121;

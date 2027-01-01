@@ -32,6 +32,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <grp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -170,6 +171,126 @@ static int g_aud_ch = 0;
 static int g_vid_drop_streak = 0;
 static int g_w4_stall_retries = 0;
 static int g_cfg_theft_retries = 0;
+
+/* ---------- Zero-Race Apple USB Bus + Device Node Locking & drivers_autoprobe Guard ---------- */
+#define WC_ORIG_PERMS_PATH "/tmp/dhwc-usb-orig-perms.txt"
+#define WC_ORIG_AP_PATH    "/tmp/dhwc-orig-autoprobe"
+
+static int g_lock_proven = 0;
+static int g_last_apple_devnum = -1;
+
+static int orig_perms_has_path(const char *path)
+{
+    FILE *f = fopen(WC_ORIG_PERMS_PATH, "r");
+    if (!f) return 0;
+    char line[256];
+    size_t plen = strlen(path);
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, path, plen) == 0 && line[plen] == '|') {
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void apple_lock_path(const char *path, mode_t target_mode, int is_dir)
+{
+    if (!path || !path[0]) return;
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (!orig_perms_has_path(path)) {
+        FILE *f = fopen(WC_ORIG_PERMS_PATH, "a");
+        if (!f) return; /* Never mutate permissions if we cannot persist restoration record! */
+        fprintf(f, "%s|%u|%u|%o|%d\n", path, (unsigned)st.st_uid, (unsigned)st.st_gid,
+                (unsigned)(st.st_mode & 07777), is_dir ? 1 : 0);
+        fclose(f);
+    }
+    (void)chown(path, 0, 0);
+    (void)chmod(path, target_mode);
+}
+
+/* Returns 1 if uid=500 open(O_RDWR) failed specifically with EACCES/EPERM (or node absent when !must_exist) */
+static int test_uid500_blocked(const char *path, int must_exist)
+{
+    if (!path || access(path, F_OK) != 0) return must_exist ? 0 : 1;
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        (void)setgroups(0, NULL);
+        if (setgid(500) != 0 || setuid(500) != 0) _exit(2);
+        int fd = open(path, O_RDWR);
+        if (fd >= 0) { close(fd); _exit(0); }
+        _exit((errno == EACCES || errno == EPERM) ? 1 : 3);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) return 0;
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 1) ? 1 : 0;
+}
+
+static void apple_unlock_all(void)
+{
+    FILE *f = fopen(WC_ORIG_PERMS_PATH, "r");
+    if (f) {
+        for (int pass = 0; pass < 2; pass++) {
+            rewind(f);
+            char line[256];
+            while (fgets(line, sizeof line, f)) {
+                char p[160];
+                unsigned uid = 0, gid = 0, mode = 0;
+                int is_dir = 0;
+                if (sscanf(line, "%159[^|]|%u|%u|%o|%d", p, &uid, &gid, &mode, &is_dir) == 5 &&
+                    is_dir == pass && access(p, F_OK) == 0) {
+                    (void)chown(p, (uid_t)uid, (gid_t)gid);
+                    (void)chmod(p, (mode_t)mode);
+                }
+            }
+        }
+        fclose(f);
+        unlink(WC_ORIG_PERMS_PATH);
+    }
+    g_lock_proven = 0;
+}
+
+static void usb_set_autoprobe(int en)
+{
+    const char *p = "/sys/bus/usb/drivers_autoprobe";
+    if (!en) {
+        if (access(WC_ORIG_AP_PATH, F_OK) != 0) {
+            int orig = 1;
+            FILE *rf = fopen(p, "r");
+            if (rf) {
+                int v = 1;
+                if (fscanf(rf, "%d", &v) == 1) orig = v ? 1 : 0;
+                fclose(rf);
+            }
+            FILE *wf = fopen(WC_ORIG_AP_PATH, "w");
+            if (wf) { fprintf(wf, "%d\n", orig); fclose(wf); }
+        }
+        int fd = open(p, O_WRONLY);
+        if (fd < 0 || write(fd, "0\n", 2) != 2) {
+            wc_log("WARN: failed to disable drivers_autoprobe (errno=%d)", errno);
+        }
+        if (fd >= 0) close(fd);
+    } else {
+        int orig = 1;
+        FILE *sf = fopen(WC_ORIG_AP_PATH, "r");
+        if (sf) {
+            int v = 1;
+            if (fscanf(sf, "%d", &v) == 1) orig = v ? 1 : 0;
+            fclose(sf);
+            unlink(WC_ORIG_AP_PATH);
+            int fd = open(p, O_WRONLY);
+            const char *val = orig ? "1\n" : "0\n";
+            if (fd < 0 || write(fd, val, 2) != 2) {
+                wc_log("WARN: failed to restore drivers_autoprobe=%d (errno=%d)", orig, errno);
+            }
+            if (fd >= 0) close(fd);
+        }
+    }
+}
 
 static void reap_pgrp(pid_t p)
 {
@@ -1059,10 +1180,99 @@ static int apple_usb_present(void)
     return found;
 }
 
+static int sysfs_apple_devnum(void)
+{
+    DIR *d = opendir("/sys/bus/usb/devices");
+    if (!d) return -1;
+    int res = -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' || strchr(de->d_name, ':')) continue;
+        char p[192], vid[16], pid[16], dev[16];
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/idVendor", de->d_name);
+        if (read_sysfs_line(p, vid, sizeof vid) != 0 || strcasecmp(vid, "05ac") != 0) continue;
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/idProduct", de->d_name);
+        if (read_sysfs_line(p, pid, sizeof pid) != 0) continue;
+        unsigned long pn = strtoul(pid, NULL, 16);
+        if (pn < APPLE_PID_MIN || pn > APPLE_PID_MAX) continue;
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/devnum", de->d_name);
+        if (read_sysfs_line(p, dev, sizeof dev) == 0) {
+            res = atoi(dev);
+            break;
+        }
+    }
+    closedir(d);
+    return res;
+}
+
+static void apple_lock_now(int run_proof)
+{
+    int found_any = 0;
+    int all_blocked = 1;
+    int last_bus = 0, last_dev = 0;
+    int last_db = 0, last_pb = 0;
+
+    apple_lock_path("/proc/dh_usb_port_reset", 0600, 0);
+    int rb = run_proof ? test_uid500_blocked("/proc/dh_usb_port_reset", 0) : 1;
+    if (run_proof && !rb) all_blocked = 0;
+
+    DIR *d = opendir("/sys/bus/usb/devices");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.' || strchr(de->d_name, ':')) continue;
+            char p[192], vid[16], pid[16], bus[16], dev[16];
+            snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/idVendor", de->d_name);
+            if (read_sysfs_line(p, vid, sizeof vid) != 0 || strcasecmp(vid, "05ac") != 0) continue;
+            snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/idProduct", de->d_name);
+            if (read_sysfs_line(p, pid, sizeof pid) != 0) continue;
+            unsigned long pn = strtoul(pid, NULL, 16);
+            if (pn < APPLE_PID_MIN || pn > APPLE_PID_MAX) continue;
+            snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/busnum", de->d_name);
+            if (read_sysfs_line(p, bus, sizeof bus) != 0) continue;
+            snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/devnum", de->d_name);
+            if (read_sysfs_line(p, dev, sizeof dev) != 0) continue;
+            int bnum = atoi(bus), dnum = atoi(dev);
+            if (bnum <= 0 || dnum <= 0) continue;
+            char bdir[64], pdir[64], dnode[64], pnode[64];
+            snprintf(bdir, sizeof bdir, "/dev/bus/usb/%03d", bnum);
+            snprintf(pdir, sizeof pdir, "/proc/bus/usb/%03d", bnum);
+            snprintf(dnode, sizeof dnode, "/dev/bus/usb/%03d/%03d", bnum, dnum);
+            snprintf(pnode, sizeof pnode, "/proc/bus/usb/%03d/%03d", bnum, dnum);
+            apple_lock_path(bdir, 0700, 1);
+            apple_lock_path(pdir, 0700, 1);
+            apple_lock_path(dnode, 0600, 0);
+            apple_lock_path(pnode, 0600, 0);
+            last_bus = bnum; last_dev = dnum;
+            if (run_proof) {
+                last_db = test_uid500_blocked(dnode, 1);
+                last_pb = test_uid500_blocked(pnode, 0);
+                if (!last_db || !last_pb) all_blocked = 0;
+            }
+            found_any = 1;
+        }
+        closedir(d);
+    }
+    if (!found_any) {
+        /* Keep DH front console bus 002 gated across wIndex=4 disconnect/re-enumeration gap */
+        apple_lock_path("/dev/bus/usb/002", 0700, 1);
+        apple_lock_path("/proc/bus/usb/002", 0700, 1);
+    }
+    if (run_proof && found_any) {
+        g_lock_proven = all_blocked ? 1 : 0;
+        wc_log("USB LOCK PROOF bus=%d addr=%d dev_blocked=%d proc_blocked=%d reset_blocked=%d uid500_blocked=%d",
+               last_bus, last_dev, last_db, last_pb, rb, g_lock_proven);
+    }
+}
+
 static void restore_stock_udev_if_auth_only(void)
 {
     if (!auth_only_opt) return;
-    if (unlink("/dev/.udev/rules.d/10-dh-wc-noipod.rules") == 0) {
+    int removed = 0;
+    if (unlink("/run/udev/rules.d/99-dh-wc-noipod.rules") == 0) removed = 1;
+    if (unlink("/dev/.udev/rules.d/99-dh-wc-noipod.rules") == 0) removed = 1;
+    if (unlink("/dev/.udev/rules.d/10-dh-wc-noipod.rules") == 0) removed = 1;
+    if (removed) {
         pid_t pid = fork();
         if (pid == 0) {
             int dn = open("/dev/null", O_WRONLY);
@@ -1077,6 +1287,7 @@ static void restore_stock_udev_if_auth_only(void)
             waitpid(pid, &st, 0);
         }
     }
+    apple_unlock_all();
 }
 
 static void handback_apple_usb(libusb_device_handle *h, const char *serial, int orig_cfg, const int *detached_ifs, int n_detached)
@@ -1127,6 +1338,9 @@ typedef struct {
     int out_err_streak;
     int rtsp_tx_desync;
     int event_tx_desync;
+    int rtsp_ever_connected;
+    int cp_start_sent_flag;
+    int cp_no_syn_warned;
     volatile int mic_want;
     volatile int active;
     volatile int abort;
@@ -1257,6 +1471,7 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
             }
             close_dependent_streams_locked(s);
             s->rtsp_conn_id = conn_id;
+            s->rtsp_ever_connected = 1;
             s->rtsp_tx_desync = 0;
             wc_airplay_on_rtsp_open(&s->ap);
         } else if (s->rtsp_conn_id == conn_id) {
@@ -1502,6 +1717,28 @@ static void *iap2_control_thread(void *arg)
                 wc_iap2_send_syn(&s->iap2);
                 last_syn = wc_mono_ms();
             }
+            /* Single-owner mux retry: read synchronized snapshot under g_sess_lock and honor cp_start_avail! */
+            int snap_rtsp = 0;
+            uint32_t snap_ntb = 0;
+            pthread_mutex_lock(&g_sess_lock);
+            s->cp_start_sent_flag = (s->iap2.cp_start_sent_ms != 0) ? 1 : 0;
+            snap_rtsp = s->rtsp_ever_connected;
+            snap_ntb = s->ncm.rx_ntb_cnt;
+            pthread_mutex_unlock(&g_sess_lock);
+            if (s->iap2.cp_start_avail && s->iap2.cp_start_sent_ms != 0 && !snap_rtsp && snap_ntb > 0) {
+                uint64_t el = wc_mono_ms() - s->iap2.cp_start_sent_ms;
+                if (!s->iap2.cp_start_resent && el >= 6000ULL) {
+                    wc_log("iAP2: no RTSP :7000 SYN %llus after 0x4301 -> resending CarPlayStartSession (0x4301) once",
+                           (unsigned long long)(el / 1000ULL));
+                    s->iap2.cp_start_resent = 1;
+                    (void)wc_iap2_send_cp_start(&s->iap2);
+                } else if (s->iap2.cp_start_resent && !s->cp_no_syn_warned && el >= 12000ULL) {
+                    s->cp_no_syn_warned = 1;
+                    wc_log("WARN: iPhone did not connect to :7000 %llus after 0x4301 resend -> RESTART_IPHONE_OR_FORGET_CAR",
+                           (unsigned long long)(el / 1000ULL));
+                    wc_set_status("RESTART_IPHONE_OR_FORGET_CAR");
+                }
+            }
         }
         live_hud_emit(NULL, "status 0\n");
         live_hud_emit(NULL, "reset\n");
@@ -1550,6 +1787,7 @@ static void *fifo_reader_thread(void *arg)
                     wc_airplay_send_touch(&s->ap, act, xn, yn);
                 } else if (sscanf(buf, "c %d", &cmd) == 1) {
                     if (cmd == 5) wc_airplay_send_siri(&s->ap);
+                    else if (cmd == 99) wc_airplay_send_request_ui(&s->ap);
                     else wc_airplay_send_knob(&s->ap, cmd);
                 } else if (sscanf(buf, "n %d", &nv) == 1) {
                     wc_airplay_send_night_mode(&s->ap, g_night_mode);
@@ -1575,7 +1813,9 @@ typedef struct {
     uint16_t out_align;
 } ncm_tx_params_t;
 
-static int ncm_claim_if_retry(libusb_device_handle *h, int ifn, int *detached_ifs, int *n_detached, int max_det)
+/* Returns 1=claimed, 0=failed, -2=external config theft detected (abort immediately!) */
+static int ncm_claim_if_retry(libusb_device_handle *h, int ifn, int expected_cfg,
+                              int *detached_ifs, int *n_detached, int max_det)
 {
     if (ifn < 0) return 0;
     for (int tries = 0; tries < 5 && g_running; tries++) {
@@ -1588,23 +1828,34 @@ static int ncm_claim_if_retry(libusb_device_handle *h, int ifn, int *detached_if
         }
         int cr = U.claim_interface(h, ifn);
         if (cr == 0) return 1;
+        int cur_cfg = -1;
+        if (expected_cfg > 0 && U.get_configuration(h, &cur_cfg) == 0 && cur_cfg > 0 && cur_cfg != expected_cfg) {
+            wc_log("EXTERNAL CONFIG THEFT during claim_interface(if=%d rc=%d): cur_cfg=%d != want=%d -> aborting retries",
+                   ifn, cr, cur_cfg, expected_cfg);
+            return -2;
+        }
         wc_log("ncm claim_interface(if=%d) try=%d rc=%d", ifn, tries + 1, cr);
         usleep(200000);
     }
     return 0;
 }
 
-static int ncm_bringup_pair(libusb_device_handle *h, const cp_ncm_pair_t *p,
+static int ncm_bringup_pair(libusb_device_handle *h, int expected_cfg, const cp_ncm_pair_t *p,
                             ncm_tx_params_t *tp, int *detached_ifs, int *n_detached, int max_det,
-                            int *out_claimed_ctrl, int *out_claimed_data, int *out_alt_ok)
+                            int *out_claimed_ctrl, int *out_claimed_data, int *out_alt_ok, int *out_theft)
 {
     tp->out_max = MAX_USB_BULK;
     tp->out_div = 4;
     tp->out_rem = 0;
     tp->out_align = 4;
     int params_ok = 0;
-    *out_claimed_ctrl = ncm_claim_if_retry(h, p->ctrl_if, detached_ifs, n_detached, max_det);
-    *out_claimed_data = ncm_claim_if_retry(h, p->data_if, detached_ifs, n_detached, max_det);
+    if (out_theft) *out_theft = 0;
+    int cr_c = ncm_claim_if_retry(h, p->ctrl_if, expected_cfg, detached_ifs, n_detached, max_det);
+    if (cr_c == -2) { *out_claimed_ctrl = 0; *out_claimed_data = 0; *out_alt_ok = 0; if (out_theft) *out_theft = 1; return -2; }
+    *out_claimed_ctrl = (cr_c == 1) ? 1 : 0;
+    int cr_d = ncm_claim_if_retry(h, p->data_if, expected_cfg, detached_ifs, n_detached, max_det);
+    if (cr_d == -2) { *out_claimed_data = 0; *out_alt_ok = 0; if (out_theft) *out_theft = 1; return -2; }
+    *out_claimed_data = (cr_d == 1) ? 1 : 0;
     /* CDC-NCM 1.0: establish alt=0 on data interface BEFORE negotiating NTB parameters */
     if (*out_claimed_data) {
         int a0 = U.set_interface_alt_setting(h, p->data_if, 0);
@@ -1693,6 +1944,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         return 0;
     }
     wc_mask_serial(serial, mser, sizeof mser);
+    /* Lock Apple bus dir + device node + /proc/dh_usb_port_reset BEFORE wIndex=4! */
+    apple_lock_now(0);
     int orig_cfg = -1;
     U.get_configuration(h, &orig_cfg);
     wc_log("direct iPhone opened: %04x:%04x serial=%s orig_cfg=%d", dd.idVendor, dd.idProduct, mser, orig_cfg);
@@ -1770,6 +2023,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             uint64_t el = wc_mono_ms() - w4_t0;
             if (el >= 30000ULL) break;
             usleep(80000);
+            /* Re-assert 0700 bus dir & 0600 new Apple node immediately on every re-enum tick! */
+            apple_lock_now(0);
             el = wc_mono_ms() - w4_t0;
             int do_diag = (el >= 1000ULL && (last_diag_ms == 0 || (el - last_diag_ms >= 2000ULL)));
             if (do_diag) last_diag_ms = el;
@@ -1819,13 +2074,21 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     }
 
     g_w4_stall_retries = 0;
+    /* Lock newly enumerated node and PROVE uid=500 AppMediaPlayer is blocked before set_configuration(5)! */
+    apple_lock_now(1);
+    if (switched_w4 && !g_lock_proven && !probe_once) {
+        wc_log("WARN: uid=500 USB lock NOT proven -> holding 16s in cfg=2 fallback before set_configuration(%d)", cfg.cfg_val);
+        for (int w = 0; w < 160 && g_running; w++) usleep(100000);
+        apple_lock_now(1);
+    }
     populate_ncm_pair_strings(h, &cfg);
     wc_log("MATCHED CarPlay config=%d (mux_if=%d in=0x%02x out=0x%02x; ncm_pair=%d/%d ctrl=%d data=%d alt=%d in=0x%02x out=0x%02x)",
            cfg.cfg_val, cfg.mux_if, cfg.mux_in, cfg.mux_out,
            cfg.active_ncm, cfg.num_ncm_pairs,
            cfg.ncm_ctrl_if, cfg.ncm_data_if, cfg.ncm_data_alt, cfg.ncm_in, cfg.ncm_out);
 
-    /* Detach active-config kernel drivers; skip redundant set_configuration when already in cfg_val */
+    /* Suppress kernel cdc_ncm autoload (mccicdcncm_net/usb0) STRICTLY across set_configuration -> interface claims! */
+    usb_set_autoprobe(0);
     detach_active_config_drivers(h);
     int ver_cfg = -1;
     U.get_configuration(h, &ver_cfg);
@@ -1839,28 +2102,65 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     }
 
     if (ver_cfg != cfg.cfg_val) {
+        usb_set_autoprobe(1);
         wc_set_status("SET_CFG_FAIL want=%d got=%d", cfg.cfg_val, ver_cfg);
         handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
         U.close(h);
+        if (ver_cfg > 0 && g_running && ++g_cfg_theft_retries <= 3) {
+            wc_log("set_configuration mismatch (want=%d got=%d) -> scheduling clean retry (%d/3)",
+                   cfg.cfg_val, ver_cfg, g_cfg_theft_retries);
+            for (int w = 0; w < 15 && g_running; w++) usleep(100000);
+            return 0;
+        }
         return 1;
     }
 
-    int claimed_mux = ncm_claim_if_retry(h, cfg.mux_if, detached_ifs, &n_detached, 6);
+    int bringup_theft = 0;
+    int mux_rc = ncm_claim_if_retry(h, cfg.mux_if, cfg.cfg_val, detached_ifs, &n_detached, 6);
+    if (mux_rc == -2) bringup_theft = 1;
+    int claimed_mux = (mux_rc == 1) ? 1 : 0;
     wc_log("usbmux if=%d claimed=%d (in=0x%02x out=0x%02x)", cfg.mux_if, claimed_mux, cfg.mux_in, cfg.mux_out);
 
-    ncm_tx_params_t tp;
+    ncm_tx_params_t tp = { MAX_USB_BULK, 4, 0, 4 };
     int claimed_ctrl = 0, claimed_data = 0, alt_ok = 0;
-    ncm_bringup_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
-                     &claimed_ctrl, &claimed_data, &alt_ok);
-    if ((!claimed_ctrl || !claimed_data || !alt_ok) && cfg.num_ncm_pairs > 1) {
-        wc_log("NCM pair[%d] bring-up failed (ctrl=%d data=%d alt=%d) -> trying alternate pair[%d]",
-               cfg.active_ncm, claimed_ctrl, claimed_data, alt_ok, 1 - cfg.active_ncm);
-        ncm_teardown_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
-        cfg.active_ncm = 1 - cfg.active_ncm;
-        sync_active_ncm_fields(&cfg);
-        ncm_bringup_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
-                         &claimed_ctrl, &claimed_data, &alt_ok);
+    int claimed_alt_ctrl = 0, claimed_alt_data = 0;
+    if (!bringup_theft) {
+        int brc = ncm_bringup_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
+                                   &claimed_ctrl, &claimed_data, &alt_ok, &bringup_theft);
+        if (brc != -2 && (!claimed_ctrl || !claimed_data || !alt_ok) && cfg.num_ncm_pairs > 1) {
+            wc_log("NCM pair[%d] bring-up failed (ctrl=%d data=%d alt=%d) -> trying alternate pair[%d]",
+                   cfg.active_ncm, claimed_ctrl, claimed_data, alt_ok, 1 - cfg.active_ncm);
+            ncm_teardown_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
+            cfg.active_ncm = 1 - cfg.active_ncm;
+            sync_active_ncm_fields(&cfg);
+            (void)ncm_bringup_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
+                                   &claimed_ctrl, &claimed_data, &alt_ok, &bringup_theft);
+        }
+        /* Reserve unused alternate NCM pair at alt=0 so kernel cdc_ncm never attaches usb0 to it! */
+        if (!bringup_theft && claimed_ctrl && claimed_data && alt_ok && cfg.num_ncm_pairs > 1) {
+            const cp_ncm_pair_t *altp = &cfg.ncm_pairs[1 - cfg.active_ncm];
+            int ac = ncm_claim_if_retry(h, altp->ctrl_if, cfg.cfg_val, detached_ifs, &n_detached, 6);
+            int ad = (ac == -2) ? -2 : ncm_claim_if_retry(h, altp->data_if, cfg.cfg_val, detached_ifs, &n_detached, 6);
+            if (ac == -2 || ad == -2) {
+                bringup_theft = 1;
+            } else {
+                if (ac == 1) claimed_alt_ctrl = 1;
+                if (ad == 1) {
+                    claimed_alt_data = 1;
+                    int a0r = U.set_interface_alt_setting(h, altp->data_if, 0);
+                    if (a0r != 0) {
+                        int cur_c = -1;
+                        if (U.get_configuration(h, &cur_c) == 0 && cur_c > 0 && cur_c != cfg.cfg_val)
+                            bringup_theft = 1;
+                        wc_log("WARN: alternate NCM data if=%d alt=0 rc=%d cur_cfg=%d", altp->data_if, a0r, cur_c);
+                    }
+                }
+                wc_log("NCM reserved alternate pair[%d] (ctrl=%d:%d data=%d:%d alt=0) to block kernel cdc_ncm",
+                       1 - cfg.active_ncm, altp->ctrl_if, claimed_alt_ctrl, altp->data_if, claimed_alt_data);
+            }
+        }
     }
+    usb_set_autoprobe(1);
     uint32_t ntb_out_max = tp.out_max;
 
     int retry_without_replug = 0;
@@ -1930,7 +2230,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             wc_set_status("PROBE_FAIL mux=%d lrc=%d link=%d auth=%d ident=%d post=%d err=%d mfi=%d",
                           claimed_mux, lrc, link_up, auth_ok, ident_ok, post_done, stream_err, wc_mfi_is_ready(mfi));
         }
-    } else if (wc_mfi_is_ready(mfi) && claimed_ctrl && claimed_data && alt_ok) {
+    } else if (!bringup_theft && wc_mfi_is_ready(mfi) && claimed_ctrl && claimed_data && alt_ok) {
         /* Live Userspace CDC-NCM + IPv6 + mDNS + AirPlay + usbmux/iAP2 HUD Session */
         live_sess_t *sess = calloc(1, sizeof *sess);
         if (sess) {
@@ -1993,6 +2293,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             uint64_t last_int_poll = 0;
             uint64_t last_kf_ms = 0;
             uint64_t last_kf_try_ms = 0;
+            uint64_t last_lock_ms = ncm_start_ms;
+            uint64_t last_wait_diag_ms = ncm_start_ms;
+            uint64_t first_rx_ms = 0;
+            uint32_t tx_err_at_first_rx = 0;
             int warned_no_ntb = 0;
             int in_err_logs = 0;
             int mdns_fail_streak = 0;
@@ -2047,17 +2351,17 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     rx_used = 0;
                     rx_idle_slices = 0;
                     errs++;
+                    int cur_cfg = -1;
+                    U.get_configuration(h, &cur_cfg);
+                    if (cur_cfg > 0 && cur_cfg != cfg.cfg_val) {
+                        wc_log("EXTERNAL CONFIG THEFT DETECTED (br=%d errs=%d cur_cfg=%d != want=%d) -> aborting for clean re-init",
+                               br, errs, cur_cfg, cfg.cfg_val);
+                        exit_reason = "config_theft";
+                        break;
+                    }
                     if (++in_err_logs <= 5) {
-                        int cur_cfg = -1;
-                        U.get_configuration(h, &cur_cfg);
                         wc_log("NCM bulk-IN error br=%d ep=0x%02x (pair=%d errs=%d cur_cfg=%d want_cfg=%d)",
                                br, cfg.ncm_in, cfg.active_ncm, errs, cur_cfg, cfg.cfg_val);
-                        if (cur_cfg > 0 && cur_cfg != cfg.cfg_val) {
-                            wc_log("EXTERNAL CONFIG THEFT DETECTED (cur_cfg=%d != want=%d) -> aborting for clean re-init",
-                                   cur_cfg, cfg.cfg_val);
-                            exit_reason = "config_theft";
-                            break;
-                        }
                     }
                     if (br == -4) {
                         wc_log("NCM device disconnected (br=-4) -> ending session");
@@ -2071,6 +2375,11 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     usleep(50000);
                 }
                 uint64_t now = wc_mono_ms();
+                /* Keep Apple USB node locked every 250ms for first 20s in case late udev change fires */
+                if ((now - ncm_start_ms < 20000ULL) && (now - last_lock_ms >= 250ULL)) {
+                    apple_lock_now(0);
+                    last_lock_ms = now;
+                }
                 /* Drain CDC-NCM Interrupt EP only when Bulk-IN is idle OR every 250ms (zero stall during video!) */
                 if (cfg.ncm_int_ep && ((br == -7 && xfer == 0) || (now - last_int_poll >= 250))) {
                     int ix = 0;
@@ -2104,9 +2413,14 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 }
                 int streaming_now = sess->ap.streaming;
                 pthread_mutex_unlock(&g_sess_lock);
-                if (sess->ncm.rx_ntb_cnt > 0 && sess->ncm.tx_ok_cnt == 0 && sess->ncm.tx_err_cnt >= 10) {
-                    wc_log("NCM OUT pipe stalled (rx_ntb=%u tx_ok=0 tx_err=%u) -> resetting Apple USB for clean retry",
-                           sess->ncm.rx_ntb_cnt, sess->ncm.tx_err_cnt);
+                if (first_rx_ms == 0 && sess->ncm.rx_ntb_cnt > 0) {
+                    first_rx_ms = now;
+                    tx_err_at_first_rx = sess->ncm.tx_err_cnt;
+                }
+                if (first_rx_ms != 0 && (now - first_rx_ms >= 2000ULL) &&
+                    sess->ncm.tx_ok_cnt == 0 && (sess->ncm.tx_err_cnt - tx_err_at_first_rx) >= 10) {
+                    wc_log("NCM OUT pipe stalled (rx_ntb=%u tx_ok=0 post_rx_tx_err=%u) -> resetting Apple USB for clean retry",
+                           sess->ncm.rx_ntb_cnt, sess->ncm.tx_err_cnt - tx_err_at_first_rx);
                     exit_reason = "out_stalled";
                     break;
                 }
@@ -2138,12 +2452,27 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 if ((g_need_kf && (now - last_kf_try_ms >= 300)) || (wait_idr_now && (now - last_kf_ms >= 1500))) {
                     last_kf_try_ms = now;
                     pthread_mutex_lock(&g_sess_lock);
-                    if (sess->ap.streaming && wc_airplay_send_force_keyframe(&sess->ap) == 0) {
+                    if (sess->ap.video_configured && wc_airplay_send_force_keyframe(&sess->ap) == 0) {
                         g_need_kf = 0;
                         last_kf_ms = now;
                     }
                     check_hap_desync_locked(sess);
                     pthread_mutex_unlock(&g_sess_lock);
+                }
+                /* Per-10s RX packet summary while waiting for iPhone to connect RTSP :7000 */
+                if (sess->rtsp_conn_id < 0 && (now - last_wait_diag_ms >= 10000ULL)) {
+                    last_wait_diag_ms = now;
+                    int cp_sent = 0;
+                    pthread_mutex_lock(&g_sess_lock);
+                    cp_sent = sess->cp_start_sent_flag;
+                    pthread_mutex_unlock(&g_sess_lock);
+                    wc_log("NCM wait-RTSP %llus: ntb=%u eth=%u ns=%u mdns=%u syn=%u other=%u tx_ok=%u tx_err=%u ident=%d cp_start=%d",
+                           (unsigned long long)((now - ncm_start_ms) / 1000ULL),
+                           sess->ncm.rx_ntb_cnt, sess->ncm.rx_eth_cnt,
+                           sess->ncm.rx_ns_cnt, sess->ncm.rx_mdns_cnt,
+                           sess->ncm.rx_syn_cnt, sess->ncm.rx_other_cnt,
+                           sess->ncm.tx_ok_cnt, sess->ncm.tx_err_cnt,
+                           sess->iap2.ident_ok, cp_sent);
                 }
                 /* Fast non-repeating mDNS burst (+0/+150/+400/+900ms) once NCM link/iAP2 is up, then 2s/4s */
                 if (link_up_t0 != 0 && !sess->ap.streaming && sess->rtsp_conn_id < 0) {
@@ -2182,17 +2511,37 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             wc_log("NCM loop exit (reason=%s errs=%d usb_rx=%u ntb_rx=%u bad_rx=%u eth_rx=%u tx_ok=%u tx_err=%u)",
                    exit_reason, errs, sess->ncm.rx_usb_cnt, sess->ncm.rx_ntb_cnt,
                    sess->ncm.rx_bad_cnt, sess->ncm.rx_eth_cnt, sess->ncm.tx_ok_cnt, sess->ncm.tx_err_cnt);
-            int need_handback_before_retry = (strcmp(exit_reason, "out_stalled") == 0);
-            if ((strcmp(exit_reason, "config_theft") == 0 ||
-                 strcmp(exit_reason, "bulk_in_err_limit") == 0 ||
-                 need_handback_before_retry) &&
-                g_running && ++g_cfg_theft_retries <= 3) {
-                wc_log("scheduling automatic session retry (%d/3, reason=%s) without requiring replug",
+            int usb_lost = (strcmp(exit_reason, "config_theft") == 0 ||
+                            strcmp(exit_reason, "usb_disconnected") == 0);
+            int want_retry = (usb_lost ||
+                              strcmp(exit_reason, "bulk_in_err_limit") == 0 ||
+                              strcmp(exit_reason, "out_stalled") == 0);
+            if (want_retry && g_running && ++g_cfg_theft_retries <= 3) {
+                wc_log("scheduling automatic session retry (%d/3, reason=%s) with clean handback",
                        g_cfg_theft_retries, exit_reason);
-                retry_without_replug = need_handback_before_retry ? 2 : 1;
+                retry_without_replug = 2;
             } else if (sess->ncm.rx_ntb_cnt > 0 && sess->ncm.tx_ok_cnt > 0) {
                 g_cfg_theft_retries = 0;
             }
+
+            /* Close active TCP connections ONLY when USB config is still owned (never send over stolen/lost USB!) */
+            pthread_mutex_lock(&g_sess_lock);
+            if (!usb_lost) {
+                close_dependent_streams_locked(sess);
+                if (sess->rtsp_conn_id >= 0) {
+                    int rcid = sess->rtsp_conn_id;
+                    sess->rtsp_conn_id = -1;
+                    wc_airplay_on_rtsp_close(&sess->ap);
+                    wc_ncm_tcp_close(&sess->ncm, rcid);
+                }
+            } else {
+                sess->event_conn_id = -1;
+                sess->video_conn_id = -1;
+                sess->rtsp_conn_id = -1;
+                wc_airplay_on_event_close(&sess->ap);
+                wc_airplay_on_rtsp_close(&sess->ap);
+            }
+            pthread_mutex_unlock(&g_sess_lock);
 
             sess->abort = 1;
             sess->mic_want = 0;
@@ -2219,9 +2568,13 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             wc_log("session ended");
         }
     } else {
-        wc_log("CDC-NCM bring-up incomplete (ctrl=%d data=%d alt=%d mfi=%d)",
-               claimed_ctrl, claimed_data, alt_ok, wc_mfi_is_ready(mfi));
-        wc_set_status("NCM_INCOMPLETE cfg=%d", cfg.cfg_val);
+        wc_log("CDC-NCM bring-up incomplete (ctrl=%d data=%d alt=%d theft=%d mfi=%d)",
+               claimed_ctrl, claimed_data, alt_ok, bringup_theft, wc_mfi_is_ready(mfi));
+        wc_set_status("NCM_INCOMPLETE cfg=%d theft=%d", cfg.cfg_val, bringup_theft);
+        if (bringup_theft && g_running && ++g_cfg_theft_retries <= 3) {
+            wc_log("bring-up hit external config theft -> scheduling clean handback retry (%d/3)", g_cfg_theft_retries);
+            retry_without_replug = 2;
+        }
     }
 
     if (claimed_mux) {
@@ -2232,6 +2585,9 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         claimed_mux = 0;
     }
     ncm_teardown_pair(h, cfg.cfg_val, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
+    if (cfg.num_ncm_pairs > 1) {
+        ncm_teardown_pair(h, cfg.cfg_val, &cfg.ncm_pairs[1 - cfg.active_ncm], &claimed_alt_ctrl, &claimed_alt_data);
+    }
     if (retry_without_replug) {
         if (retry_without_replug == 2) {
             handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
@@ -2242,6 +2598,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     }
     handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
     U.close(h);
+    apple_unlock_all();
     return 1;
 }
 
@@ -2334,7 +2691,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.6 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.7 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 
@@ -2374,19 +2731,32 @@ int main(int argc, char **argv)
     int absent_ticks = 0;
     while (g_running) {
         if (!did_run) {
+            g_last_apple_devnum = sysfs_apple_devnum();
             did_run = run_usb_carplay_session(&mfi);
+            if (did_run) g_last_apple_devnum = sysfs_apple_devnum();
             absent_ticks = 0;
             if (probe_once && did_run) break;
-        } else if (!apple_usb_present()) {
-            /* Require >= 5s continuous USB absence (10 x 500ms) before re-arming! */
-            if (++absent_ticks >= 10) {
-                wc_log("direct iPhone unplugged (>=5s); resetting state for next connect");
+        } else {
+            int cur_dn = sysfs_apple_devnum();
+            if (cur_dn > 0 && g_last_apple_devnum > 0 && cur_dn != g_last_apple_devnum) {
+                /* Fast USB re-enumeration / port reset changed devnum -> re-arm immediately! */
+                wc_log("direct iPhone re-enumerated (devnum %d -> %d); re-arming immediately",
+                       g_last_apple_devnum, cur_dn);
+                g_last_apple_devnum = cur_dn;
                 did_run = 0;
                 absent_ticks = 0;
-                wc_set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
+            } else if (!apple_usb_present()) {
+                /* Require >= 5s continuous USB absence (10 x 500ms) before re-arming! */
+                if (++absent_ticks >= 10) {
+                    wc_log("direct iPhone unplugged (>=5s); resetting state for next connect");
+                    did_run = 0;
+                    absent_ticks = 0;
+                    g_last_apple_devnum = -1;
+                    wc_set_status("IDLE waiting for direct iPhone (05ac:1290..12af)");
+                }
+            } else {
+                absent_ticks = 0;
             }
-        } else {
-            absent_ticks = 0;
         }
         usleep(500000);
     }
@@ -2399,6 +2769,8 @@ int main(int argc, char **argv)
     mix_set(0);
     pipe_close(&g_mix);
     pipe_close(&g_hud);
+    usb_set_autoprobe(1);
+    apple_unlock_all();
     wc_mfi_free(&mfi);
     wc_log("dhwc exited cleanly");
     return 0;

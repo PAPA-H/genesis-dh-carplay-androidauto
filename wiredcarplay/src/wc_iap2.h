@@ -36,6 +36,9 @@ typedef struct {
     char wired_ip6[64];
     uint16_t airplay_port;
     uint8_t usb_mux_if;
+    int cp_start_avail;
+    uint64_t cp_start_sent_ms;
+    int cp_start_resent;
 
     /* HUD RouteGuidance join state (0x5200..0x5203) */
     int rg_state;
@@ -76,6 +79,9 @@ uint8_t wc_iap2_cksum(const uint8_t *buf, size_t len);
 
 /* Initiate iAP2 Link SYN (0xFF 0x5A) */
 int wc_iap2_send_syn(wc_iap2_t *st);
+
+/* Send CarPlayStartSession (0x4301) advertising local IPv6 + AirPlay port */
+int wc_iap2_send_cp_start(wc_iap2_t *st);
 
 /* Feed one complete iAP2 Link packet (starting with 0xFF 0x5A). Drives auth -> ident -> 0x5200/0x5000/0x4C00 -> live HUD & Media! */
 int wc_iap2_on_link_packet(wc_iap2_t *st, const uint8_t *pkt, size_t len);

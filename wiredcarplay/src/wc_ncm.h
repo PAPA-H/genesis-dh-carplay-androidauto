@@ -53,6 +53,10 @@ typedef struct {
     uint32_t rx_ntb_cnt;    /* Valid NTH16 blocks accepted */
     uint32_t rx_bad_cnt;    /* Rejected/malformed non-NTH16 transfers */
     uint32_t rx_eth_cnt;    /* Unpacked Ethernet frames */
+    uint32_t rx_ns_cnt;     /* ICMPv6 Neighbor Solicitations */
+    uint32_t rx_mdns_cnt;   /* UDP :5353 mDNS packets */
+    uint32_t rx_syn_cnt;    /* Incoming TCP SYN segments */
+    uint32_t rx_other_cnt;  /* Other IPv6 next-header packets */
     uint32_t tx_ok_cnt;
     uint32_t tx_err_cnt;
     uint32_t ooo_tcp_cnt;

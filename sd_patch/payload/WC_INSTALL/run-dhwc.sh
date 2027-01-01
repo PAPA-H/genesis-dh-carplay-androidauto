@@ -77,9 +77,84 @@ EV=${WC_TOUCH:-$(awk '
 EV=${EV#/dev/input/}
 TOUCH_DEV="/dev/input/${EV:-event0}"
 
-# Helper: lock/restore Apple USB nodes so uid=500 AppMediaPlayer cannot steal iPhone into config #2 mid-session!
+ORIG_PERMS_FILE=/tmp/dhwc-usb-orig-perms.txt
+ORIG_AP_FILE=/tmp/dhwc-orig-autoprobe
+FIFO=/tmp/wc.fifo
+UIPID=""
+DAEMON_PID=""
+
+restore_saved_perms() {
+  if [ -r "$ORIG_PERMS_FILE" ]; then
+    # Restore regular files/nodes first (is_dir=0), then directories (is_dir=1)
+    for PASS in 0 1; do
+      while IFS='|' read -r P OU OG OM IDIR; do
+        [ -n "$P" ] && [ "${IDIR:-0}" = "$PASS" ] && [ -e "$P" ] || continue
+        chown "$OU:$OG" "$P" 2>/dev/null || true
+        chmod "$OM" "$P" 2>/dev/null || true
+      done < "$ORIG_PERMS_FILE"
+    done
+    rm -f "$ORIG_PERMS_FILE" 2>/dev/null || true
+  fi
+}
+
+cleanup() {
+  [ -n "$DAEMON_PID" ] && kill -TERM "$DAEMON_PID" 2>/dev/null || true
+  [ -n "$DAEMON_PID" ] && wait "$DAEMON_PID" 2>/dev/null || true
+  [ -n "$UIPID" ] && kill -TERM "$UIPID" 2>/dev/null || true
+  [ -n "$UIPID" ] && wait "$UIPID" 2>/dev/null || true
+  if [ -f /run/udev/rules.d/99-dh-wc-noipod.rules ] || [ -f /dev/.udev/rules.d/99-dh-wc-noipod.rules ] || [ -f /dev/.udev/rules.d/10-dh-wc-noipod.rules ]; then
+    rm -f /run/udev/rules.d/99-dh-wc-noipod.rules /dev/.udev/rules.d/99-dh-wc-noipod.rules /dev/.udev/rules.d/10-dh-wc-noipod.rules 2>/dev/null
+    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
+  fi
+  if [ -w /sys/bus/usb/drivers_autoprobe ]; then
+    if [ -r "$ORIG_AP_FILE" ]; then
+      APV=$(cat "$ORIG_AP_FILE" 2>/dev/null)
+      [ "$APV" = "0" ] && echo 0 > /sys/bus/usb/drivers_autoprobe 2>/dev/null || echo 1 > /sys/bus/usb/drivers_autoprobe 2>/dev/null
+      rm -f "$ORIG_AP_FILE" 2>/dev/null || true
+    fi
+  fi
+  restore_saved_perms
+  rm -f /tmp/dhwc-active "$FIFO" 2>/dev/null
+}
+# Install traps BEFORE mutating ANY permissions or udev rules!
+trap 'cleanup; exit 143' INT TERM
+trap 'cleanup' EXIT
+
+# Detect Apple USB bus number(s) (default to bus 002 on DH front console if re-enumerating)
+APPLE_BUSES=""
+for sd in /sys/bus/usb/devices/*; do
+  [ -r "$sd/idVendor" ] || continue
+  V=$(cat "$sd/idVendor" 2>/dev/null)
+  [ "$V" = "05ac" ] || continue
+  BN=$(cat "$sd/busnum" 2>/dev/null)
+  [ -n "$BN" ] || continue
+  B3=$(printf '%03d' "$BN" 2>/dev/null)
+  case " $APPLE_BUSES " in
+    *" $B3 "*) ;;
+    *) APPLE_BUSES="${APPLE_BUSES:+$APPLE_BUSES }$B3" ;;
+  esac
+done
+[ -z "$APPLE_BUSES" ] && [ -d /dev/bus/usb/002 ] && APPLE_BUSES="002"
+
+# Record original owner/mode ONCE to supervisor-owned ledger (skip locking if stat fails!)
+record_and_lock_path() {
+  P="$1"
+  NEW_MODE="$2"
+  IDIR="$3"
+  [ -e "$P" ] || return 0
+  if [ ! -f "$ORIG_PERMS_FILE" ] || ! awk -F'|' -v p="$P" '$1==p{f=1} END{exit !f}' "$ORIG_PERMS_FILE" 2>/dev/null; then
+    OU=$(stat -c '%u' "$P" 2>/dev/null || echo "")
+    OG=$(stat -c '%g' "$P" 2>/dev/null || echo "")
+    OM=$(stat -c '%a' "$P" 2>/dev/null || echo "")
+    [ -n "$OU" ] && [ -n "$OG" ] && [ -n "$OM" ] || return 0
+    printf '%s|%s|%s|%s|%s\n' "$P" "$OU" "$OG" "$OM" "$IDIR" >> "$ORIG_PERMS_FILE" 2>/dev/null || return 0
+  fi
+  chown 0:0 "$P" 2>/dev/null || true
+  chmod "$NEW_MODE" "$P" 2>/dev/null || true
+}
+
+# Helper: lock existing Apple USB device nodes (uid=0, mode=0600) with exact original-mode recording
 lock_apple_usb_nodes() {
-  MODE_P="$1"
   for sd in /sys/bus/usb/devices/*; do
     [ -r "$sd/idVendor" ] || continue
     V=$(cat "$sd/idVendor" 2>/dev/null)
@@ -89,40 +164,46 @@ lock_apple_usb_nodes() {
     [ -n "$BN" ] && [ -n "$DN" ] || continue
     DEVN=$(printf '/dev/bus/usb/%03d/%03d' "$BN" "$DN" 2>/dev/null)
     PROCN=$(printf '/proc/bus/usb/%03d/%03d' "$BN" "$DN" 2>/dev/null)
-    [ -e "$DEVN" ] && chmod "$MODE_P" "$DEVN" 2>/dev/null || true
-    [ -e "$PROCN" ] && chmod "$MODE_P" "$PROCN" 2>/dev/null || true
+    record_and_lock_path "$DEVN" 0600 0
+    record_and_lock_path "$PROCN" 0600 0
   done
 }
 
-# Temporarily block OEM AppMediaPlayer (uid=500 meego) from grabbing Apple USB while dhwc owns it
-if [ -d /dev/.udev/rules.d ] || mkdir -p /dev/.udev/rules.d 2>/dev/null; then
-  cat > /dev/.udev/rules.d/10-dh-wc-noipod.rules <<'EOF'
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", OWNER:="root", GROUP:="root", MODE:="0600", ENV{UDISKS_IGNORE}="1"
-EOF
-  command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
+# Temporarily block OEM AppMediaPlayer (uid=500 meego) from grabbing Apple USB or resetting USB port #2 while dhwc owns it
+rm -f /dev/.udev/rules.d/10-dh-wc-noipod.rules /run/udev/rules.d/10-dh-wc-noipod.rules 2>/dev/null || true
+UDEV_RULE_CONTENT='ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", OWNER:="root", GROUP:="root", MODE:="0600", ENV{UDISKS_IGNORE}="1"'
+UDEV_TARGETS=""
+if [ -d /run/udev ]; then
+  mkdir -p /run/udev/rules.d 2>/dev/null || true
+  if [ -d /run/udev/rules.d ]; then
+    printf '%s\n' "$UDEV_RULE_CONTENT" > /run/udev/rules.d/99-dh-wc-noipod.rules 2>/dev/null && UDEV_TARGETS="${UDEV_TARGETS} /run/udev/rules.d/99-dh-wc-noipod.rules"
+  fi
 fi
-lock_apple_usb_nodes 0600
+if [ -d /dev/.udev/rules.d ] || mkdir -p /dev/.udev/rules.d 2>/dev/null; then
+  printf '%s\n' "$UDEV_RULE_CONTENT" > /dev/.udev/rules.d/99-dh-wc-noipod.rules 2>/dev/null && UDEV_TARGETS="${UDEV_TARGETS} /dev/.udev/rules.d/99-dh-wc-noipod.rules"
+fi
+UDEV_VER=$(udevadm --version 2>/dev/null || echo "none")
+UDEV_RELOAD=$(udevadm control --reload-rules 2>&1 || echo "err")
 
-FIFO=/tmp/wc.fifo
+# Zero-race gate: lock bus dir (/dev/bus/usb/002 & /proc/bus/usb/002) to 0700 root:root BEFORE wIndex=4 re-enum!
+for B3 in $APPLE_BUSES; do
+  record_and_lock_path "/dev/bus/usb/$B3" 0700 1
+  record_and_lock_path "/proc/bus/usb/$B3" 0700 1
+done
+record_and_lock_path /proc/dh_usb_port_reset 0600 0
+lock_apple_usb_nodes
+
+# Compact 1-line forensic proof of udev, bus lock, and AppMediaPlayer privileges
+AMP_PID=$(pidof AppMediaPlayer 2>/dev/null | cut -d' ' -f1)
+AMP_CREDS="none"
+if [ -n "$AMP_PID" ] && [ -r "/proc/$AMP_PID/status" ]; then
+  AMP_CREDS=$(awk '/^(Uid|Groups|CapEff):/{gsub(/[ \t]+/," "); printf "%s; ", $0}' "/proc/$AMP_PID/status" 2>/dev/null)
+fi
+BUS_LS=$(ls -ld /run/udev /dev/.udev /dev/bus/usb/002 /proc/bus/usb/002 /proc/dh_usb_port_reset 2>/dev/null | tr '\n' '|' )
+echo "$(date) run-dhwc R1.4.7: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
+
 rm -f "$FIFO" 2>/dev/null
 mkfifo -m 0600 "$FIFO" 2>/dev/null || true
-
-UIPID=""
-DAEMON_PID=""
-cleanup() {
-  [ -n "$DAEMON_PID" ] && kill -TERM "$DAEMON_PID" 2>/dev/null || true
-  [ -n "$DAEMON_PID" ] && wait "$DAEMON_PID" 2>/dev/null || true
-  [ -n "$UIPID" ] && kill -TERM "$UIPID" 2>/dev/null || true
-  [ -n "$UIPID" ] && wait "$UIPID" 2>/dev/null || true
-  if [ -f /dev/.udev/rules.d/10-dh-wc-noipod.rules ]; then
-    rm -f /dev/.udev/rules.d/10-dh-wc-noipod.rules 2>/dev/null
-    command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
-  fi
-  lock_apple_usb_nodes 0666
-  rm -f /tmp/dhwc-active "$FIFO" 2>/dev/null
-}
-trap 'cleanup; exit 143' INT TERM
-trap 'cleanup' EXIT
 
 # Launch dh-ui.py in dedicated 'wc' mode (skip overlay/touch grab when WC_AUTH_ONLY=1)
 if [ "${WC_AUTH_ONLY:-0}" != "1" ] && [ -x /usr/bin/python ] && [ -f "$D/dh-ui.py" ]; then

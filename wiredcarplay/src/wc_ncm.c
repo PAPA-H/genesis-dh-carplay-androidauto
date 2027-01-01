@@ -456,6 +456,7 @@ static void handle_icmpv6(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t s
         wr_be16(ra + 2, ck);
         send_ip6_pkt(n, dst_mac, dst_ip6, IP6_NH_ICMPV6, ra, sizeof ra);
     } else if (type == 135 && ilen >= 24) { /* Neighbor Solicitation -> Neighbor Advertisement (136) */
+        n->rx_ns_cnt++;
         static const uint8_t unspec[16] = { 0 };
         static const uint8_t all_nodes_ip6[16] = { 0xFF, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x01 };
         static const uint8_t all_nodes_mac[6]  = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
@@ -507,6 +508,7 @@ static void handle_tcp(wc_ncm_t *n, const uint8_t src_mac[6], const uint8_t src_
     }
 
     if ((flags & TCP_SYN) && !(flags & TCP_ACK)) {
+        n->rx_syn_cnt++;
         if (cid < 0) cid = free_id;
         if (cid < 0) return;
         wc_tcp_conn_t *c = &n->conns[cid];
@@ -680,17 +682,27 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
         uint16_t ul = rd_be16(payload + 4);
         if (ul >= 8 && ul <= plen) {
             if (dp == 5353 && ul >= 20) {
+                n->rx_mdns_cnt++;
                 const uint8_t *dns = payload + 8;
                 size_t dlen = ul - 8;
                 int is_resp = (dns[2] & 0x80) != 0;
+                uint16_t qd = rd_be16(dns + 4), an = rd_be16(dns + 6), ns = rd_be16(dns + 8), ar = rd_be16(dns + 10);
                 if (!is_resp) {
-                    /* Incoming mDNS query -> immediately announce _airplay._tcp.local:7000 */
-                    if (++n->mdns_rx_logs <= 6) wc_log("NCM mDNS query RX (%uB)", (unsigned)dlen);
-                    wc_ncm_send_mdns_announce(n, 7000);
+                    /* Incoming mDNS query -> parse first QNAME/QTYPE and immediately announce _airplay._tcp.local:7000 */
+                    char qname[192] = "-";
+                    uint16_t qtype = 0;
+                    if (qd > 0 && dlen > 12) {
+                        size_t qo = dns_read_name(dns, dlen, 12, qname, sizeof qname);
+                        if (qo + 2 <= dlen) qtype = rd_be16(dns + qo);
+                    }
+                    int arc = wc_ncm_send_mdns_announce(n, 7000);
+                    if (++n->mdns_rx_logs <= 20) {
+                        wc_log("NCM mDNS query RX (%uB qd=%u q0='%s' qt=%u) -> announce rc=%d",
+                               (unsigned)dlen, qd, qname, qtype, arc);
+                    }
                 } else {
                     /* Parse mDNS response and strictly match SRV record's own owner name against _carplay-ctrl */
-                    uint16_t qd = rd_be16(dns + 4), an = rd_be16(dns + 6), ns = rd_be16(dns + 8), ar = rd_be16(dns + 10);
-                    if (++n->mdns_rx_logs <= 6) {
+                    if (++n->mdns_rx_logs <= 20) {
                         wc_log("NCM mDNS response RX (%uB qd=%u an=%u ns=%u ar=%u)", (unsigned)dlen, qd, an, ns, ar);
                     }
                     char rr_name[192];
@@ -722,6 +734,8 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
                 n->udp_rx(n->udp_ctx, sp, dp, payload + 8, ul - 8);
             }
         }
+    } else {
+        n->rx_other_cnt++;
     }
 }
 
