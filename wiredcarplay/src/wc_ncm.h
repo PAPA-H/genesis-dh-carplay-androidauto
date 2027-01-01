@@ -36,7 +36,11 @@ typedef struct {
     uint16_t ntb_seq;
     uint16_t next_ephem_port;
     uint32_t max_ntb_out;   /* clamped <= 16384B for Linux 2.6.37 usbfs */
+    uint16_t ndp_out_div;   /* wNdpOutDivisor from GET_NTB_PARAMETERS */
+    uint16_t ndp_out_rem;   /* wNdpOutPayloadRemainder */
+    uint16_t ndp_out_align; /* wNdpOutAlignment */
     uint32_t rx_ntb_cnt;
+    uint32_t tx_err_cnt;
     uint32_t ooo_tcp_cnt;
     uint32_t mdns_rx_logs;
     int non_ip6_logged;
@@ -59,6 +63,9 @@ void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
                  wc_ncm_usb_tx_fn usb_tx, void *usb_ctx,
                  wc_ncm_tcp_rx_fn tcp_rx, void *tcp_ctx,
                  wc_ncm_udp_rx_fn udp_rx, void *udp_ctx);
+
+/* Apply negotiated CDC-NCM GET_NTB_PARAMETERS TX alignment/divisor/remainder. */
+void wc_ncm_set_tx_params(wc_ncm_t *n, uint32_t max_ntb_out, uint16_t div, uint16_t rem, uint16_t align);
 
 /* Pack one Ethernet frame into CDC-NCM NTB16 and transmit via usb_tx. */
 int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len);

@@ -610,6 +610,7 @@ static struct {
     void (*exit)(libusb_context *);
     uint8_t (*get_bus_number)(libusb_device *);
     uint8_t (*get_device_address)(libusb_device *);
+    int (*clear_halt)(libusb_device_handle *, uint8_t);
 } U;
 
 static libusb_context *uctx = NULL;
@@ -631,6 +632,7 @@ static int usb_load(void)
     *(void **)&U.exit = dlsym(U.so, "libusb_exit");
     *(void **)&U.get_bus_number = dlsym(U.so, "libusb_get_bus_number");
     *(void **)&U.get_device_address = dlsym(U.so, "libusb_get_device_address");
+    *(void **)&U.clear_halt = dlsym(U.so, "libusb_clear_halt");
     if (U.init(&uctx) != 0) { wc_log("libusb_init failed"); return -1; }
     return 0;
 }
@@ -721,15 +723,86 @@ static int usb_bulk_write_16k(libusb_device_handle *h, uint8_t ep, const uint8_t
 }
 
 typedef struct {
+    int ctrl_if;
+    uint8_t int_ep;
+    int data_if, data_alt;
+    uint8_t in_ep, out_ep;
+    uint8_t i_ctrl_str, i_data_str;
+    char ctrl_str[64];
+} cp_ncm_pair_t;
+
+typedef struct {
     int cfg_val;
     int mux_if;
     uint8_t mux_in, mux_out;
+    cp_ncm_pair_t ncm_pairs[2];
+    int num_ncm_pairs;
+    int active_ncm;
     int ncm_ctrl_if;
     uint8_t ncm_int_ep;
     int ncm_data_if, ncm_data_alt;
     uint8_t ncm_in, ncm_out;
     int has_valeria;
 } cp_usb_cfg_t;
+
+static void sync_active_ncm_fields(cp_usb_cfg_t *cfg)
+{
+    if (cfg->num_ncm_pairs <= 0) return;
+    if (cfg->active_ncm < 0 || cfg->active_ncm >= cfg->num_ncm_pairs) cfg->active_ncm = 0;
+    const cp_ncm_pair_t *p = &cfg->ncm_pairs[cfg->active_ncm];
+    cfg->ncm_ctrl_if  = p->ctrl_if;
+    cfg->ncm_int_ep   = p->int_ep;
+    cfg->ncm_data_if  = p->data_if;
+    cfg->ncm_data_alt = p->data_alt;
+    cfg->ncm_in       = p->in_ep;
+    cfg->ncm_out      = p->out_ep;
+}
+
+static int str_contains_ci(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static void populate_ncm_pair_strings(libusb_device_handle *h, cp_usb_cfg_t *cfg)
+{
+    int preferred = -1;
+    for (int i = 0; i < cfg->num_ncm_pairs; i++) {
+        cp_ncm_pair_t *p = &cfg->ncm_pairs[i];
+        p->ctrl_str[0] = 0;
+        if (p->i_ctrl_str) {
+            int n = U.get_string_descriptor_ascii(h, p->i_ctrl_str, (uint8_t *)p->ctrl_str, (int)sizeof(p->ctrl_str) - 1);
+            if (n > 0 && n < (int)sizeof(p->ctrl_str)) p->ctrl_str[n] = 0;
+        }
+        if (!p->ctrl_str[0] && p->i_data_str) {
+            int n = U.get_string_descriptor_ascii(h, p->i_data_str, (uint8_t *)p->ctrl_str, (int)sizeof(p->ctrl_str) - 1);
+            if (n > 0 && n < (int)sizeof(p->ctrl_str)) p->ctrl_str[n] = 0;
+        }
+        wc_log("NCM pair[%d]: ctrl=%d data=%d alt=%d in=0x%02x out=0x%02x int=0x%02x str='%s'",
+               i, p->ctrl_if, p->data_if, p->data_alt, p->in_ep, p->out_ep, p->int_ep,
+               p->ctrl_str[0] ? p->ctrl_str : "-");
+        if (preferred < 0 && str_contains_ci(p->ctrl_str, "carplay")) {
+            preferred = i;
+        }
+    }
+    if (preferred >= 0) {
+        cfg->active_ncm = preferred;
+        sync_active_ncm_fields(cfg);
+        wc_log("NCM pair[%d] selected by interface name ('%s')", preferred, cfg->ncm_pairs[preferred].ctrl_str);
+    }
+}
 
 static int scan_apple_configs(libusb_device *dev, const struct libusb_device_descriptor *dd, int active_cfg, cp_usb_cfg_t *out)
 {
@@ -747,6 +820,10 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
         memset(&cand, 0, sizeof cand);
         cand.cfg_val = cd->bConfigurationValue;
         cand.mux_if = cand.ncm_ctrl_if = cand.ncm_data_if = -1;
+        for (int k = 0; k < 2; k++) {
+            cand.ncm_pairs[k].ctrl_if = -1;
+            cand.ncm_pairs[k].data_if = -1;
+        }
 
         char cbuf[256];
         snprintf(cbuf, sizeof cbuf, " cfg%d(", cd->bConfigurationValue);
@@ -774,13 +851,20 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
                         }
                     }
                 } else if (id->bInterfaceClass == 0x02 && id->bInterfaceSubClass == 0x0d) {
-                    /* Real iPhone cfg5 exposes 2 CDC-NCM pairs (if=2/3 with Interrupt EP + if=4/5): keep FIRST pair! */
-                    if (cand.ncm_ctrl_if < 0) {
-                        cand.ncm_ctrl_if = id->bInterfaceNumber;
+                    /* Record ALL CDC-NCM pairs (real iPhone cfg5 exposes pair0=2/3 and pair1=4/5!) */
+                    int slot = -1;
+                    for (int k = 0; k < 2; k++) {
+                        if (cand.ncm_pairs[k].ctrl_if == id->bInterfaceNumber) { slot = k; break; }
+                        if (cand.ncm_pairs[k].ctrl_if < 0) { slot = k; break; }
+                    }
+                    if (slot >= 0) {
+                        cand.ncm_pairs[slot].ctrl_if = id->bInterfaceNumber;
+                        if (id->iInterface && !cand.ncm_pairs[slot].i_ctrl_str)
+                            cand.ncm_pairs[slot].i_ctrl_str = id->iInterface;
                         for (int ei = 0; ei < id->bNumEndpoints; ei++) {
                             const struct libusb_endpoint_descriptor *ep = &id->endpoint[ei];
                             if ((ep->bmAttributes & 3) == 3 && (ep->bEndpointAddress & 0x80)) {
-                                cand.ncm_int_ep = ep->bEndpointAddress;
+                                cand.ncm_pairs[slot].int_ep = ep->bEndpointAddress;
                             }
                         }
                     }
@@ -793,11 +877,19 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
                             else eout = ep->bEndpointAddress;
                         }
                     }
-                    if (ein && eout && cand.ncm_data_if < 0) {
-                        cand.ncm_data_if = id->bInterfaceNumber;
-                        cand.ncm_data_alt = id->bAlternateSetting;
-                        cand.ncm_in = ein;
-                        cand.ncm_out = eout;
+                    if (ein && eout) {
+                        int slot = -1;
+                        for (int k = 0; k < 2; k++) {
+                            if (cand.ncm_pairs[k].ctrl_if >= 0 && cand.ncm_pairs[k].data_if < 0) { slot = k; break; }
+                        }
+                        if (slot >= 0) {
+                            cand.ncm_pairs[slot].data_if = id->bInterfaceNumber;
+                            cand.ncm_pairs[slot].data_alt = id->bAlternateSetting;
+                            cand.ncm_pairs[slot].in_ep = ein;
+                            cand.ncm_pairs[slot].out_ep = eout;
+                            if (id->iInterface && !cand.ncm_pairs[slot].i_data_str)
+                                cand.ncm_pairs[slot].i_data_str = id->iInterface;
+                        }
                     }
                 }
             }
@@ -805,7 +897,20 @@ static int scan_apple_configs(libusb_device *dev, const struct libusb_device_des
         strncat(summary, ")", sizeof(summary) - strlen(summary) - 1);
         U.free_config_descriptor(cd);
 
-        if (!found && !cand.has_valeria && cand.mux_if >= 0 && cand.ncm_ctrl_if >= 0 && cand.ncm_data_if >= 0) {
+        /* Compact valid NCM pairs (both ctrl_if and data_if present) */
+        int nvalid = 0;
+        for (int k = 0; k < 2; k++) {
+            if (cand.ncm_pairs[k].ctrl_if >= 0 && cand.ncm_pairs[k].data_if >= 0 &&
+                cand.ncm_pairs[k].in_ep && cand.ncm_pairs[k].out_ep) {
+                if (nvalid != k) cand.ncm_pairs[nvalid] = cand.ncm_pairs[k];
+                nvalid++;
+            }
+        }
+        cand.num_ncm_pairs = nvalid;
+        cand.active_ncm = 0;
+        sync_active_ncm_fields(&cand);
+
+        if (!found && !cand.has_valeria && cand.mux_if >= 0 && cand.num_ncm_pairs > 0) {
             *out = cand;
             found = 1;
         }
@@ -1332,6 +1437,102 @@ static void *fifo_reader_thread(void *arg)
     return NULL;
 }
 
+typedef struct {
+    uint32_t out_max;
+    uint16_t out_div;
+    uint16_t out_rem;
+    uint16_t out_align;
+} ncm_tx_params_t;
+
+static int ncm_claim_if_retry(libusb_device_handle *h, int ifn, int *detached_ifs, int *n_detached, int max_det)
+{
+    if (ifn < 0) return 0;
+    for (int tries = 0; tries < 5 && g_running; tries++) {
+        if (U.kernel_driver_active(h, ifn) == 1) {
+            int dr = U.detach_kernel_driver(h, ifn);
+            wc_log("ncm detach kernel driver if=%d try=%d rc=%d", ifn, tries + 1, dr);
+            if (dr == 0 && detached_ifs && n_detached && *n_detached < max_det) {
+                detached_ifs[(*n_detached)++] = ifn;
+            }
+        }
+        int cr = U.claim_interface(h, ifn);
+        if (cr == 0) return 1;
+        wc_log("ncm claim_interface(if=%d) try=%d rc=%d", ifn, tries + 1, cr);
+        usleep(200000);
+    }
+    return 0;
+}
+
+static int ncm_bringup_pair(libusb_device_handle *h, const cp_ncm_pair_t *p,
+                            ncm_tx_params_t *tp, int *detached_ifs, int *n_detached, int max_det,
+                            int *out_claimed_ctrl, int *out_claimed_data, int *out_alt_ok)
+{
+    tp->out_max = MAX_USB_BULK;
+    tp->out_div = 4;
+    tp->out_rem = 0;
+    tp->out_align = 4;
+    *out_claimed_ctrl = ncm_claim_if_retry(h, p->ctrl_if, detached_ifs, n_detached, max_det);
+    if (*out_claimed_ctrl) {
+        uint8_t ntb[28];
+        memset(ntb, 0, sizeof ntb);
+        int nr = U.control_transfer(h, 0xA1, 0x80, 0, (uint16_t)p->ctrl_if, ntb, 28, 1500);
+        if (nr >= 28) {
+            uint32_t inMax   = rd_le32(ntb + 4);
+            uint32_t outMax  = rd_le32(ntb + 16);
+            uint16_t outDiv  = rd_le16(ntb + 20);
+            uint16_t outRem  = rd_le16(ntb + 22);
+            uint16_t outAln  = rd_le16(ntb + 24);
+            uint16_t outDgr  = rd_le16(ntb + 26);
+            if (outMax >= 2048 && outMax < tp->out_max) tp->out_max = outMax;
+            if (outDiv >= 1 && outDiv <= 64) tp->out_div = outDiv;
+            if (outRem < tp->out_div) tp->out_rem = outRem;
+            if (outAln >= 4 && outAln <= 64) tp->out_align = outAln;
+            wc_log("CDC-NCM if=%d GET_NTB_PARAMETERS OK: inMax=%u outMax=%u(clamped=%u) div=%u rem=%u align=%u maxDgr=%u",
+                   p->ctrl_if, inMax, outMax, tp->out_max, outDiv, outRem, outAln, outDgr);
+            uint8_t sz4[4];
+            wr_le32(sz4, MAX_USB_BULK);
+            int sr = U.control_transfer(h, 0x21, 0x86, 0, (uint16_t)p->ctrl_if, sz4, 4, 1000);
+            wc_log("CDC-NCM if=%d SET_NTB_INPUT_SIZE(16384) rc=%d", p->ctrl_if, sr);
+            int pf = U.control_transfer(h, 0x21, 0x43, 0x000F, (uint16_t)p->ctrl_if, NULL, 0, 1000);
+            if (pf < 0) {
+                usleep(100000);
+                pf = U.control_transfer(h, 0x21, 0x43, 0x000F, (uint16_t)p->ctrl_if, NULL, 0, 1000);
+            }
+            wc_log("CDC-NCM if=%d SET_ETHERNET_PACKET_FILTER(0x0F) rc=%d int_ep=0x%02x", p->ctrl_if, pf, p->int_ep);
+        } else {
+            wc_log("CDC-NCM if=%d GET_NTB_PARAMETERS rc=%d", p->ctrl_if, nr);
+        }
+    }
+    *out_claimed_data = ncm_claim_if_retry(h, p->data_if, detached_ifs, n_detached, max_det);
+    *out_alt_ok = 0;
+    if (*out_claimed_data) {
+        for (int tries = 0; tries < 3 && !(*out_alt_ok) && g_running; tries++) {
+            int ar = U.set_interface_alt_setting(h, p->data_if, p->data_alt);
+            if (ar == 0) {
+                *out_alt_ok = 1;
+                wc_log("CDC-NCM data if=%d alt=%d rc=0", p->data_if, p->data_alt);
+                break;
+            }
+            wc_log("CDC-NCM data if=%d alt=%d try=%d rc=%d", p->data_if, p->data_alt, tries + 1, ar);
+            usleep(150000);
+        }
+    }
+    return (*out_claimed_ctrl && *out_claimed_data && *out_alt_ok) ? 0 : -1;
+}
+
+static void ncm_teardown_pair(libusb_device_handle *h, const cp_ncm_pair_t *p, int *claimed_ctrl, int *claimed_data)
+{
+    if (*claimed_data) {
+        (void)U.set_interface_alt_setting(h, p->data_if, 0);
+        U.release_interface(h, p->data_if);
+        *claimed_data = 0;
+    }
+    if (*claimed_ctrl) {
+        U.release_interface(h, p->ctrl_if);
+        *claimed_ctrl = 0;
+    }
+}
+
 static int run_usb_carplay_session(wc_mfi_t *mfi)
 {
     struct libusb_device_descriptor dd;
@@ -1376,7 +1577,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     cp_usb_cfg_t cfg;
     int already_cp = (scan_apple_configs(U.get_device(h), &dd, orig_cfg, &cfg) == 0);
     int switched_w4 = 0;
-    int detached_ifs[3] = { -1, -1, -1 };
+    int detached_ifs[6] = { -1, -1, -1, -1, -1, -1 };
     int n_detached = 0;
 
     if (!already_cp) {
@@ -1462,8 +1663,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     }
 
     g_w4_stall_retries = 0;
-    wc_log("MATCHED CarPlay config=%d (mux_if=%d in=0x%02x out=0x%02x; ncm_ctrl=%d ncm_data=%d alt=%d in=0x%02x out=0x%02x)",
+    populate_ncm_pair_strings(h, &cfg);
+    wc_log("MATCHED CarPlay config=%d (mux_if=%d in=0x%02x out=0x%02x; ncm_pair=%d/%d ctrl=%d data=%d alt=%d in=0x%02x out=0x%02x)",
            cfg.cfg_val, cfg.mux_if, cfg.mux_in, cfg.mux_out,
+           cfg.active_ncm, cfg.num_ncm_pairs,
            cfg.ncm_ctrl_if, cfg.ncm_data_if, cfg.ncm_data_alt, cfg.ncm_in, cfg.ncm_out);
 
     /* Detach ALL active-config kernel drivers BEFORE set_configuration(), then target interfaces AFTER */
@@ -1480,60 +1683,23 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
         return 1;
     }
 
-    int ifs[3] = { cfg.mux_if, cfg.ncm_ctrl_if, cfg.ncm_data_if };
-    for (int i = 0; i < 3; i++) {
-        if (ifs[i] >= 0 && U.kernel_driver_active(h, ifs[i]) == 1) {
-            int dr = U.detach_kernel_driver(h, ifs[i]);
-            wc_log("post-setcfg detach kernel driver if=%d rc=%d", ifs[i], dr);
-            if (dr == 0 && n_detached < 3) detached_ifs[n_detached++] = ifs[i];
-        }
-    }
-
-    uint32_t ntb_out_max = MAX_USB_BULK;
-    int claimed_ctrl = (U.claim_interface(h, cfg.ncm_ctrl_if) == 0);
-    if (claimed_ctrl) {
-        uint8_t ntb[28];
-        memset(ntb, 0, sizeof ntb);
-        int nr = U.control_transfer(h, 0xA1, 0x80, 0, (uint16_t)cfg.ncm_ctrl_if, ntb, 28, 1500);
-        if (nr >= 28) {
-            uint32_t inMax = rd_le32(ntb + 4);
-            uint32_t outMax = rd_le32(ntb + 16);
-            if (outMax >= 2048 && outMax < ntb_out_max) ntb_out_max = outMax;
-            wc_log("CDC-NCM GET_NTB_PARAMETERS OK: inMax=%u outMax=%u -> clamped=%u", inMax, outMax, ntb_out_max);
-            uint8_t sz4[4];
-            wr_le32(sz4, MAX_USB_BULK);
-            int sr = U.control_transfer(h, 0x21, 0x86, 0, (uint16_t)cfg.ncm_ctrl_if, sz4, 4, 1000);
-            wc_log("CDC-NCM SET_NTB_INPUT_SIZE(16384) rc=%d", sr);
-            /* Send SET_ETHERNET_PACKET_FILTER (all multicast + directed + broadcast) per CDC-ECM/NCM spec */
-            int pf = U.control_transfer(h, 0x21, 0x43, 0x000F, (uint16_t)cfg.ncm_ctrl_if, NULL, 0, 1000);
-            wc_log("CDC-NCM SET_ETHERNET_PACKET_FILTER(0x0F) rc=%d int_ep=0x%02x", pf, cfg.ncm_int_ep);
-        } else {
-            wc_log("CDC-NCM GET_NTB_PARAMETERS rc=%d", nr);
-        }
-    }
-
-    int claimed_mux = 0;
-    if (cfg.mux_if >= 0) {
-        for (int tries = 0; tries < 5 && !claimed_mux && g_running; tries++) {
-            if (U.kernel_driver_active(h, cfg.mux_if) == 1) {
-                U.detach_kernel_driver(h, cfg.mux_if);
-            }
-            if (U.claim_interface(h, cfg.mux_if) == 0) {
-                claimed_mux = 1;
-                break;
-            }
-            usleep(200000);
-        }
-    }
+    int claimed_mux = ncm_claim_if_retry(h, cfg.mux_if, detached_ifs, &n_detached, 6);
     wc_log("usbmux if=%d claimed=%d (in=0x%02x out=0x%02x)", cfg.mux_if, claimed_mux, cfg.mux_in, cfg.mux_out);
 
-    int claimed_data = (U.claim_interface(h, cfg.ncm_data_if) == 0);
-    int alt_ok = 0;
-    if (claimed_data) {
-        int ar = U.set_interface_alt_setting(h, cfg.ncm_data_if, cfg.ncm_data_alt);
-        alt_ok = (ar == 0);
-        wc_log("CDC-NCM data if=%d alt=%d rc=%d", cfg.ncm_data_if, cfg.ncm_data_alt, ar);
+    ncm_tx_params_t tp;
+    int claimed_ctrl = 0, claimed_data = 0, alt_ok = 0;
+    ncm_bringup_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
+                     &claimed_ctrl, &claimed_data, &alt_ok);
+    if ((!claimed_ctrl || !claimed_data || !alt_ok) && cfg.num_ncm_pairs > 1) {
+        wc_log("NCM pair[%d] bring-up failed (ctrl=%d data=%d alt=%d) -> trying alternate pair[%d]",
+               cfg.active_ncm, claimed_ctrl, claimed_data, alt_ok, 1 - cfg.active_ncm);
+        ncm_teardown_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
+        cfg.active_ncm = 1 - cfg.active_ncm;
+        sync_active_ncm_fields(&cfg);
+        ncm_bringup_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &tp, detached_ifs, &n_detached, 6,
+                         &claimed_ctrl, &claimed_data, &alt_ok);
     }
+    uint32_t ntb_out_max = tp.out_max;
 
     if (probe_once || diag_probe || auth_only_opt) {
         /* Safe auth/protocol probe: run lockdownd + com.apple.carkit.service + iAP2 Auth & Ident (NO unencrypted AirPlay audio!), then hand back wIndex=0! */
@@ -1615,6 +1781,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             static const uint8_t hu_mac[6] = { 0x02, 0x44, 0x48, 0x20, 0x15, 0x01 };
             wc_ncm_init(&sess->ncm, hu_mac, ntb_out_max,
                         live_ncm_usb_tx, sess, live_ncm_tcp_rx, sess, live_ncm_udp_rx, sess);
+            wc_ncm_set_tx_params(&sess->ncm, tp.out_max, tp.out_div, tp.out_rem, tp.out_align);
             sess->ncm.tcp_evt = live_ncm_tcp_evt;
             sess->ncm.tcp_evt_ctx = sess;
             sess->ncm.ctrl_srv_cb = live_ncm_ctrl_srv_cb;
@@ -1661,7 +1828,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             uint64_t last_kf_ms = 0;
             uint64_t last_kf_try_ms = 0;
             uint64_t ncm_start_ms = last_mdns;
+            uint64_t ident_ok_ms = 0;
+            int ncm_switches = 0;
             int warned_no_ntb = 0;
+            int in_err_logs = 0;
             uint8_t rxbuf[MAX_USB_BULK];
             uint8_t intbuf[64];
             int errs = 0;
@@ -1675,9 +1845,70 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     pthread_mutex_unlock(&g_sess_lock);
                 } else if (br != 0 && br != -7) {
                     errs++;
+                    if (++in_err_logs <= 5) {
+                        wc_log("NCM bulk-IN error br=%d ep=0x%02x (pair=%d errs=%d)", br, cfg.ncm_in, cfg.active_ncm, errs);
+                    }
+                    if (br == -4) {
+                        wc_log("NCM device disconnected (br=-4) -> ending session");
+                        break;
+                    }
+                    if (br == -9 && U.clear_halt) {
+                        int chr = U.clear_halt(h, cfg.ncm_in);
+                        wc_log("NCM clear_halt(0x%02x) rc=%d", cfg.ncm_in, chr);
+                    }
                     usleep(50000);
                 }
                 uint64_t now = wc_mono_ms();
+                if (ident_ok_ms == 0 && sess->iap2.ident_ok) {
+                    ident_ok_ms = now;
+                }
+                /* Dual-NCM Auto-Switch: iPhone cfg5 exposes pair0(2/3) & pair1(4/5). If active pair receives
+                 * zero NTB16 frames (or stalls repeatedly), seamlessly switch to the alternate NCM pair! */
+                int want_ncm_switch = (sess->ncm.rx_ntb_cnt == 0 && cfg.num_ncm_pairs > 1 && ncm_switches < 1 &&
+                                       ((ident_ok_ms > 0 && (now - ident_ok_ms >= 3500)) ||
+                                        (now - ncm_start_ms >= 7000) || (errs >= 5)));
+                if (want_ncm_switch) {
+                    int old_idx = cfg.active_ncm;
+                    int new_idx = 1 - old_idx;
+                    wc_log("NCM AUTO-SWITCH: 0 NTB16 on pair[%d] (ctrl=%d data=%d errs=%d) -> switching to pair[%d] (ctrl=%d data=%d str='%s')",
+                           old_idx, cfg.ncm_pairs[old_idx].ctrl_if, cfg.ncm_pairs[old_idx].data_if, errs,
+                           new_idx, cfg.ncm_pairs[new_idx].ctrl_if, cfg.ncm_pairs[new_idx].data_if,
+                           cfg.ncm_pairs[new_idx].ctrl_str[0] ? cfg.ncm_pairs[new_idx].ctrl_str : "-");
+                    ncm_switches++;
+                    ncm_teardown_pair(h, &cfg.ncm_pairs[old_idx], &claimed_ctrl, &claimed_data);
+                    cfg.active_ncm = new_idx;
+                    sync_active_ncm_fields(&cfg);
+                    ncm_tx_params_t tp2;
+                    int alt2 = 0;
+                    if (ncm_bringup_pair(h, &cfg.ncm_pairs[new_idx], &tp2, detached_ifs, &n_detached, 6,
+                                         &claimed_ctrl, &claimed_data, &alt2) == 0) {
+                        pthread_mutex_lock(&g_sess_lock);
+                        sess->cfg = cfg;
+                        sess->rtsp_conn_id = -1;
+                        sess->event_conn_id = -1;
+                        sess->ctrl_conn_id = -1;
+                        wc_ncm_init(&sess->ncm, hu_mac, tp2.out_max,
+                                    live_ncm_usb_tx, sess, live_ncm_tcp_rx, sess, live_ncm_udp_rx, sess);
+                        wc_ncm_set_tx_params(&sess->ncm, tp2.out_max, tp2.out_div, tp2.out_rem, tp2.out_align);
+                        sess->ncm.tcp_evt = live_ncm_tcp_evt;
+                        sess->ncm.tcp_evt_ctx = sess;
+                        sess->ncm.ctrl_srv_cb = live_ncm_ctrl_srv_cb;
+                        sess->ncm.ctrl_srv_ctx = sess;
+                        wc_ncm_send_mdns_announce(&sess->ncm, 7000);
+                        pthread_mutex_unlock(&g_sess_lock);
+                        errs = 0;
+                        in_err_logs = 0;
+                        warned_no_ntb = 0;
+                        ncm_start_ms = now;
+                        last_mdns = now;
+                        wc_log("NCM AUTO-SWITCH OK -> listening on pair[%d] (in=0x%02x out=0x%02x int=0x%02x)",
+                               new_idx, cfg.ncm_in, cfg.ncm_out, cfg.ncm_int_ep);
+                        continue;
+                    } else {
+                        wc_log("NCM AUTO-SWITCH bring-up failed on pair[%d] -> aborting session", new_idx);
+                        break;
+                    }
+                }
                 /* Drain CDC-NCM Interrupt EP only when Bulk-IN is idle OR every 250ms (zero stall during video!) */
                 if (cfg.ncm_int_ep && ((br == -7 && xfer == 0) || (now - last_int_poll >= 250))) {
                     int ix = 0;
@@ -1779,8 +2010,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     }
 
     if (claimed_mux)  U.release_interface(h, cfg.mux_if);
-    if (claimed_data) U.release_interface(h, cfg.ncm_data_if);
-    if (claimed_ctrl) U.release_interface(h, cfg.ncm_ctrl_if);
+    ncm_teardown_pair(h, &cfg.ncm_pairs[cfg.active_ncm], &claimed_ctrl, &claimed_data);
     handback_apple_usb(h, serial, orig_cfg, detached_ifs, n_detached);
     U.close(h);
     return 1;
@@ -1869,7 +2099,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.2 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.4 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

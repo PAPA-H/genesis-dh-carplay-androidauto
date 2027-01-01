@@ -58,17 +58,33 @@ void wc_ncm_init(wc_ncm_t *n, const uint8_t mac[6], uint32_t max_ntb_out,
     mac_to_eui64_ll(mac, n->local_ip6);
     n->next_ephem_port = 49152;
     n->max_ntb_out = (max_ntb_out >= 2048 && max_ntb_out <= MAX_USB_BULK) ? max_ntb_out : MAX_USB_BULK;
+    n->ndp_out_div = 4;
+    n->ndp_out_rem = 0;
+    n->ndp_out_align = 4;
     n->usb_tx = usb_tx; n->usb_ctx = usb_ctx;
     n->tcp_rx = tcp_rx; n->tcp_ctx = tcp_ctx;
     n->udp_rx = udp_rx; n->udp_ctx = udp_ctx;
 }
 
+void wc_ncm_set_tx_params(wc_ncm_t *n, uint32_t max_ntb_out, uint16_t div, uint16_t rem, uint16_t align)
+{
+    if (!n) return;
+    if (max_ntb_out >= 2048 && max_ntb_out <= MAX_USB_BULK) n->max_ntb_out = max_ntb_out;
+    n->ndp_out_div   = (div >= 1 && div <= 64) ? div : 4;
+    n->ndp_out_rem   = (rem < n->ndp_out_div) ? rem : 0;
+    n->ndp_out_align = (align >= 4 && align <= 64) ? align : 4;
+}
+
 int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
 {
     if (!n || !n->usb_tx || eth_len < 14 || eth_len > WC_NCM_MTU + 18) return -1;
-    /* NTH16 (12B) + NDP16 (16B: header 8B + entry 4B + zero terminator 4B) + aligned eth frame */
-    const uint16_t ndp_off = 12;
-    const uint16_t dat_off = 32; /* 4-byte aligned after 12 + 16 = 28 */
+    /* NTH16 (12B) + aligned NDP16 (16B: header 8B + entry 4B + zero terminator 4B) + div/rem-aligned eth frame */
+    uint16_t align = (n->ndp_out_align >= 4 && n->ndp_out_align <= 64) ? n->ndp_out_align : 4;
+    uint16_t div   = (n->ndp_out_div >= 1 && n->ndp_out_div <= 64) ? n->ndp_out_div : 4;
+    uint16_t rem   = (n->ndp_out_rem < div) ? n->ndp_out_rem : 0;
+    uint16_t ndp_off = (uint16_t)(((12U + align - 1U) / align) * align);
+    uint16_t dat_off = (uint16_t)(ndp_off + 16U);
+    while ((dat_off % div) != rem) dat_off++;
     size_t total = (size_t)dat_off + eth_len;
     if (total > n->max_ntb_out || total > MAX_USB_BULK) return -1;
 
@@ -88,7 +104,11 @@ int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
     wr_le16(ntb + ndp_off + 8, dat_off);
     wr_le16(ntb + ndp_off + 10, (uint16_t)eth_len);
     memcpy(ntb + dat_off, eth, eth_len);
-    return n->usb_tx(n->usb_ctx, ntb, total);
+    int rc = n->usb_tx(n->usb_ctx, ntb, total);
+    if (rc != 0 && ++n->tx_err_cnt <= 5) {
+        wc_log("NCM TX usb_tx failed rc=%d total=%u dat_off=%u (err #%u)", rc, (unsigned)total, dat_off, n->tx_err_cnt);
+    }
+    return rc;
 }
 
 static int send_ip6_pkt(wc_ncm_t *n, const uint8_t dst_mac[6], const uint8_t dst_ip6[16],
@@ -674,8 +694,11 @@ int wc_ncm_selftest(void)
     if (wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len) != 1 || strcmp(mk.rx_tcp, req) != 0)
         return -3;
 
-    /* 4. HU sends response back via wc_ncm_tcp_send */
+    /* 4. HU sends response back via wc_ncm_tcp_send (including div=4, rem=2 CDC-NCM alignment!) */
+    wc_ncm_set_tx_params(&n, 16384, 4, 2, 4);
     if (wc_ncm_tcp_send(&n, 0, (const uint8_t *)"RTSP/1.0 200 OK\r\n", 17) != 0)
         return -4;
+    if ((rd_le16(mk.last_ntb + rd_le16(mk.last_ntb + 10) + 8) % 4) != 2)
+        return -5;
     return 0;
 }
