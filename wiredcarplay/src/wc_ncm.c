@@ -84,7 +84,8 @@ int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
     uint16_t rem   = (n->ndp_out_rem < div) ? n->ndp_out_rem : 0;
     uint16_t ndp_off = (uint16_t)(((12U + align - 1U) / align) * align);
     uint16_t dat_off = (uint16_t)(ndp_off + 16U);
-    while ((dat_off % div) != rem) dat_off++;
+    /* USB CDC-NCM 1.0/1.1 sec 3.3.4: wNdpOutDivisor/Remainder align the payload AFTER the 14B Ethernet header! */
+    while (((dat_off + 14U) % div) != rem) dat_off++;
     size_t total = (size_t)dat_off + eth_len;
     if (total > n->max_ntb_out || total > MAX_USB_BULK) return -1;
 
@@ -105,7 +106,12 @@ int wc_ncm_send_eth(wc_ncm_t *n, const uint8_t *eth, size_t eth_len)
     wr_le16(ntb + ndp_off + 10, (uint16_t)eth_len);
     memcpy(ntb + dat_off, eth, eth_len);
     int rc = n->usb_tx(n->usb_ctx, ntb, total);
-    if (rc != 0 && ++n->tx_err_cnt <= 5) {
+    if (rc == 0) {
+        if (++n->tx_ok_cnt == 1) {
+            wc_log("NCM TX first NTB16 OK (total=%u ndp_off=%u dat_off=%u ip_off=%u)",
+                   (unsigned)total, ndp_off, dat_off, (unsigned)(dat_off + 14U));
+        }
+    } else if (++n->tx_err_cnt <= 5) {
         wc_log("NCM TX usb_tx failed rc=%d total=%u dat_off=%u (err #%u)", rc, (unsigned)total, dat_off, n->tx_err_cnt);
     }
     return rc;
@@ -581,12 +587,28 @@ static void handle_eth_frame(wc_ncm_t *n, const uint8_t *eth, size_t len)
 
 int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len)
 {
-    if (!n || len < 12) return -1;
-    if (rd_le32(ntb + 0) != NTH16_SIG) return -1;
+    if (!n || !ntb || len == 0) return -1;
+    n->rx_usb_cnt++;
+    if (len < 12 || rd_le32(ntb + 0) != NTH16_SIG) {
+        if (++n->rx_bad_cnt <= 5) {
+            char hx[64] = "";
+            for (size_t i = 0; i < len && i < 16; i++) {
+                char b[4]; snprintf(b, sizeof b, "%02x ", ntb[i]);
+                strncat(hx, b, sizeof(hx) - strlen(hx) - 1);
+            }
+            wc_log("NCM RX rejected non-NTH16 len=%u head=[%s]", (unsigned)len, hx);
+        }
+        return -1;
+    }
     size_t block_len = rd_le16(ntb + 8);
     if (block_len == 0) block_len = len; /* Per CDC-NCM spec: 0 means full USB transfer length */
     uint16_t ndp_off = rd_le16(ntb + 10);
-    if (block_len > len || ndp_off < 12) return -1;
+    if (block_len > len || ndp_off < 12) {
+        if (++n->rx_bad_cnt <= 5) {
+            wc_log("NCM RX malformed NTH16 len=%u block_len=%u ndp_off=%u", (unsigned)len, (unsigned)block_len, ndp_off);
+        }
+        return -1;
+    }
 
     n->rx_ntb_cnt++;
     if (n->rx_ntb_cnt == 1) {
@@ -605,6 +627,7 @@ int wc_ncm_on_ntb(wc_ncm_t *n, const uint8_t *ntb, size_t len)
             uint16_t d_len = rd_le16(ntb + o + 2);
             if (d_idx == 0 && d_len == 0) break;
             if ((size_t)d_idx + d_len <= block_len) {
+                n->rx_eth_cnt++;
                 handle_eth_frame(n, ntb + d_idx, d_len);
                 frames++;
             }
@@ -694,11 +717,19 @@ int wc_ncm_selftest(void)
     if (wc_ncm_on_ntb(&n, pmk.last_ntb, pmk.last_len) != 1 || strcmp(mk.rx_tcp, req) != 0)
         return -3;
 
-    /* 4. HU sends response back via wc_ncm_tcp_send (including div=4, rem=2 CDC-NCM alignment!) */
-    wc_ncm_set_tx_params(&n, 16384, 4, 2, 4);
+    /* 4. Independent CDC-NCM 1.0 sec 3.3.4 payload-offset alignment checks ((dat_off + 14) % div == rem):
+     *    With ndp_off=12, ndp_len=16 (end=28):
+     *    - div=4, rem=0 -> dat_off=30 (IP header at 44, 44 % 4 == 0)
+     *    - div=4, rem=2 -> dat_off=28 (IP header at 42, 42 % 4 == 2) */
+    wc_ncm_set_tx_params(&n, 16384, 4, 0, 4);
     if (wc_ncm_tcp_send(&n, 0, (const uint8_t *)"RTSP/1.0 200 OK\r\n", 17) != 0)
         return -4;
-    if ((rd_le16(mk.last_ntb + rd_le16(mk.last_ntb + 10) + 8) % 4) != 2)
+    if (rd_le16(mk.last_ntb + rd_le16(mk.last_ntb + 10) + 8) != 30U)
         return -5;
+    wc_ncm_set_tx_params(&n, 16384, 4, 2, 4);
+    if (wc_ncm_tcp_send(&n, 0, (const uint8_t *)"RTSP/1.0 200 OK\r\n", 17) != 0)
+        return -6;
+    if (rd_le16(mk.last_ntb + rd_le16(mk.last_ntb + 10) + 8) != 28U)
+        return -7;
     return 0;
 }

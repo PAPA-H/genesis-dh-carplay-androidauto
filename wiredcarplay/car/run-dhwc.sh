@@ -77,13 +77,31 @@ EV=${WC_TOUCH:-$(awk '
 EV=${EV#/dev/input/}
 TOUCH_DEV="/dev/input/${EV:-event0}"
 
-# Temporarily suppress OEM AppMediaPlayer iPod popup while dhwc owns direct Apple USB
+# Helper: lock/restore Apple USB nodes so uid=500 AppMediaPlayer cannot steal iPhone into config #2 mid-session!
+lock_apple_usb_nodes() {
+  MODE_P="$1"
+  for sd in /sys/bus/usb/devices/*; do
+    [ -r "$sd/idVendor" ] || continue
+    V=$(cat "$sd/idVendor" 2>/dev/null)
+    [ "$V" = "05ac" ] || continue
+    BN=$(cat "$sd/busnum" 2>/dev/null)
+    DN=$(cat "$sd/devnum" 2>/dev/null)
+    [ -n "$BN" ] && [ -n "$DN" ] || continue
+    DEVN=$(printf '/dev/bus/usb/%03d/%03d' "$BN" "$DN" 2>/dev/null)
+    PROCN=$(printf '/proc/bus/usb/%03d/%03d' "$BN" "$DN" 2>/dev/null)
+    [ -e "$DEVN" ] && chmod "$MODE_P" "$DEVN" 2>/dev/null || true
+    [ -e "$PROCN" ] && chmod "$MODE_P" "$PROCN" 2>/dev/null || true
+  done
+}
+
+# Temporarily block OEM AppMediaPlayer (uid=500 meego) from grabbing Apple USB while dhwc owns it
 if [ -d /dev/.udev/rules.d ] || mkdir -p /dev/.udev/rules.d 2>/dev/null; then
   cat > /dev/.udev/rules.d/10-dh-wc-noipod.rules <<'EOF'
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ENV{UDISKS_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", OWNER:="root", GROUP:="root", MODE:="0600", ENV{UDISKS_IGNORE}="1"
 EOF
   command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
 fi
+lock_apple_usb_nodes 0600
 
 FIFO=/tmp/wc.fifo
 rm -f "$FIFO" 2>/dev/null
@@ -100,6 +118,7 @@ cleanup() {
     rm -f /dev/.udev/rules.d/10-dh-wc-noipod.rules 2>/dev/null
     command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1 || true
   fi
+  lock_apple_usb_nodes 0666
   rm -f /tmp/dhwc-active "$FIFO" 2>/dev/null
 }
 trap 'cleanup; exit 143' INT TERM

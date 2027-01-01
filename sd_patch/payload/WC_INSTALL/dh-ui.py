@@ -169,7 +169,7 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         st = {'mix': False, 'vol': -1, 'max': 45, 'main_vol': -1, 'main_max': 45, 'svs_ts': 0.0, 'dbg': 0, 'kdbg': 0, 'lcd_mode': 2, 'ill_night': 0, 'last_night': -1,
               'afw_n': 0, 'vcmd': 0, 'q_n': 0, 'q_due': 0.0, 'q_why': '', 'q_last': 0.0, 'q_raw': None, 'q_force': False,
               'v02': -1, 'v70': -1, 'main01': -1, 'nv_synced': 0, 'cmd_sig': None, 'cmd_s02': 0, 'cmd_s70': 0, 'ack_s02': 0, 'ack_s70': 0, 'cmd_sq': 0, 'fast_until': 0.0,
-              'bt_vr': 0, 'bt_call': 0, 'bt_vr_ts': 0.0, 'bt_vr_end': 0.0}
+              'bt_vr': 0, 'bt_vr_conf': 0, 'bt_call': 0, 'bt_call_conf': 0, 'bt_vr_ts': 0.0, 'bt_vr_end': 0.0}
         afw_seen = {}       # (event id, dst) -> times logged
         navivol_cmd = osd_path.replace('dh-vol-', 'dh-navivol-cmd-').replace('.osd', '')
         navivol_state = osd_path.replace('dh-vol-', 'dh-navivol-state-').replace('.osd', '')
@@ -179,13 +179,14 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
             tmp = bt_state_path + '.tmp'
             try:
                 f = open(tmp, 'w')
-                f.write('%.3f %d %d %.3f %.3f\n' % (
-                    _mono_time(), st['bt_vr'], st['bt_call'], st['bt_vr_ts'], st['bt_vr_end']))
+                f.write('%.3f %d %d %.3f %.3f %d\n' % (
+                    _mono_time(), st['bt_vr'], st['bt_call'], st['bt_vr_ts'], st['bt_vr_end'], st['bt_vr_conf']))
                 f.close()
                 os.chmod(tmp, 0x1a4)
                 os.rename(tmp, bt_state_path)
             except Exception:
                 pass
+        write_bt_state()
 
         def write_navivol_state():
             tmp = navivol_state + '.tmp'
@@ -425,29 +426,48 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                         except Exception:
                             pass
                     # Real BT call vs BT Siri VR classifier (ALWAYS runs unconditionally, never capped by afw_n!):
-                    # Proven from real-car bus-diag.log:
-                    # - Real phone call: id=9137 src=8 p0=1 OR id in (130, 139, 1016, 6020) involving src/dst=8
-                    # - BT Siri VR:      id=2000 involving src/dst=8 (with id=9137 p0=0); ends on id=2003 src=8 / id=2008 dst=8
+                    # Proven from real-car bus-diag.log + Opus/Codex audit:
+                    # - Real phone call active: id=9137 src=8 p0=1 OR id in (130, 139, 1016, 6020) involving src/dst=8
+                    # - Real phone call ended:  id=140 src=8 (unconditional); id=9137 p0=0 ONLY if live call (139/9137=1) NOT confirmed!
+                    # - BT Siri VR confirmed:   id=2000 src=8 (60s cap); id=2000 dst=8 is request-only (5s cap unless src=8 confirms)
                     if (ev_id == 9137 and ev_src == 8 and ev_p0 == 1) or (ev_id in (130, 139, 1016, 6020) and (ev_src == 8 or ev_dst == 8)):
+                        if ev_id in (139, 9137):
+                            st['bt_call_conf'] = 1
                         if st['bt_call'] != 1 or st['bt_vr'] != 0:
                             st['bt_call'] = 1
                             st['bt_vr'] = 0
+                            st['bt_vr_conf'] = 0
                             write_bt_state()
-                            vlog('BT state -> CALL active (afw id=%d src=%d dst=%d p0=%d)' % (ev_id, ev_src, ev_dst, ev_p0))
-                    elif (ev_id == 9137 and ev_src == 8 and ev_p0 == 0) or (ev_id == 140 and ev_src == 8):
-                        if st['bt_call'] != 0:
+                            vlog('BT state -> CALL active (afw id=%d src=%d dst=%d p0=%d conf=%d)' % (ev_id, ev_src, ev_dst, ev_p0, st['bt_call_conf']))
+                    elif ev_id == 140 and ev_src == 8:
+                        if st['bt_call'] != 0 or st['bt_call_conf'] != 0:
+                            st['bt_call'] = 0
+                            st['bt_call_conf'] = 0
+                            write_bt_state()
+                            vlog('BT state -> CALL ended (afw id=140 src=8)')
+                    elif ev_id == 9137 and ev_src == 8 and ev_p0 == 0:
+                        # 9137 p0=0 only indicates phone screen hidden: never end a confirmed live call (139/9137=1)!
+                        if st['bt_call'] != 0 and st['bt_call_conf'] == 0:
                             st['bt_call'] = 0
                             write_bt_state()
-                            vlog('BT state -> CALL ended (afw id=%d src=%d p0=%d)' % (ev_id, ev_src, ev_p0))
-                    elif ev_id == 2000 and (ev_src == 8 or ev_dst == 8):
+                            vlog('BT state -> unconfirmed CALL screen closed (afw id=9137 p0=0)')
+                    elif ev_id == 2000 and ev_src == 8:
                         if st['bt_call'] == 0:
+                            st['bt_vr'] = 1
+                            st['bt_vr_conf'] = 1
+                            st['bt_vr_ts'] = _mono_time()
+                            write_bt_state()
+                            vlog('BT state -> SIRI/VR confirmed (afw id=2000 src=8 p0=%d)' % ev_p0)
+                    elif ev_id == 2000 and ev_dst == 8:
+                        if st['bt_call'] == 0 and st['bt_vr_conf'] == 0:
                             st['bt_vr'] = 1
                             st['bt_vr_ts'] = _mono_time()
                             write_bt_state()
-                            vlog('BT state -> SIRI/VR active (afw id=2000 src=%d dst=%d p0=%d)' % (ev_src, ev_dst, ev_p0))
+                            vlog('BT state -> SIRI/VR requested (afw id=2000 dst=8 p0=%d)' % ev_p0)
                     elif (ev_id == 2003 and ev_src == 8) or (ev_id == 2008 and ev_dst == 8):
                         if st['bt_vr'] != 0:
                             st['bt_vr'] = 0
+                            st['bt_vr_conf'] = 0
                             st['bt_vr_end'] = _mono_time()
                             write_bt_state()
                             vlog('BT state -> SIRI/VR ended (afw id=%d src=%d dst=%d)' % (ev_id, ev_src, ev_dst))
@@ -886,6 +906,7 @@ state = {
     'deactivate_reason': '',
     'last_tap_ts': 0.0,
     'last_dis_input_ts': 0.0,
+    'last_unhandled_key_ts': 0.0,
     'dis_obs_ready': False,
     'running': True,
     'send_bt_audio': False,
@@ -2923,6 +2944,7 @@ def touch_loop():
                                         writer.send('k %d 1\n' % aa_kc)
                                 elif ocode == 59 and oval == 1 and state['ui_shown']:
                                     # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
+                                    close_nmenu('steering VR key')
                                     now_vrk = time.time()
                                     fire_vr = False
                                     with _vr_lock:
@@ -2960,9 +2982,10 @@ def touch_loop():
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Non-navigation hard key (e.g. steering key 65): clear DIS absorb window,
-                                    # do NOT wake AppNavi here (real stock screen switches trigger check_front_request/deactivate!)
+                                    # Non-navigation hard key (e.g. steering key 65, HOME key 27): clear DIS absorb window
+                                    # and mark unhandled key timestamp so Siri post-return never swallows manual OEM switches!
                                     state['last_dis_input_ts'] = 0.0
+                                    state['last_unhandled_key_ts'] = time.time()
                         elif MODE in ('cp', 'wc'):
                             # CarPlay: jog dial -> focus left/right (or Volume Menu +/-), Click -> Select / 0.70s hold Menu
                             if ev_name == 'event2' and otype == 2 and ocode == 1 and oval != 0 and -16 <= oval <= 16:
@@ -3048,6 +3071,7 @@ def touch_loop():
                                             writer.send('c %d\n' % _CP_DIS_KEY_MAP[ocode])
                                 elif ocode == 59 and oval == 1 and state['ui_shown']:
                                     # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
+                                    close_nmenu('steering VR key')
                                     now_vrk = time.time()
                                     fire_vr = False
                                     with _vr_lock:
@@ -3085,9 +3109,10 @@ def touch_loop():
                                     state['trigger_deactivate'] = True
                                     resume_appnavi('DIS MAP/NAVI key')
                                 elif oval == 1 and state['ui_shown']:
-                                    # Non-navigation hard key (e.g. steering key 65): clear DIS absorb window,
-                                    # do NOT wake AppNavi here (real stock screen switches trigger check_front_request/deactivate!)
+                                    # Non-navigation hard key (e.g. steering key 65, HOME key 27): clear DIS absorb window
+                                    # and mark unhandled key timestamp so Siri post-return never swallows manual OEM switches!
                                     state['last_dis_input_ts'] = 0.0
+                                    state['last_unhandled_key_ts'] = time.time()
 
             # CRITICAL (C5): if wake pipe fired (AppCamera/hide), drain & restart loop immediately
             # so grab release + synthetic UP ALWAYS run before processing new evdev records!
@@ -3445,7 +3470,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.4 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.5 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -3889,31 +3914,35 @@ def main():
     vr_intercept_ts = 0.0
     pre_vr_stock_wins = set()
     bt_vr_intercept_active = False
-    bt_vr_intercept_ts = 0.0
+    bt_vr_intercept_deadline = 0.0
     pre_bt_vr_stock_wins = set()
-    bt_st = {'sig': None, 'vr': 0, 'call': 0, 'vr_ts': 0.0, 'vr_end': 0.0}
+    bt_st = {'sig': None, 'valid': False, 'vr': 0, 'vr_conf': 0, 'call': 0, 'vr_ts': 0.0, 'vr_end': 0.0}
 
     def poll_bt_state():
         try:
             stb = os.stat(BT_STATE_PATH)
         except Exception:
             bt_st['sig'] = None
+            bt_st['valid'] = False
             bt_st['vr'] = 0
+            bt_st['vr_conf'] = 0
             bt_st['call'] = 0
             return
+        sig = (stb.st_ino, stb.st_mtime, stb.st_size)
+        if sig == bt_st['sig']:
+            return
         try:
-            sig = (stb.st_ino, stb.st_mtime, stb.st_size)
-            if sig == bt_st['sig']:
-                return
-            bt_st['sig'] = sig
             f = open(BT_STATE_PATH, 'r')
             parts = f.read().strip().split()
             f.close()
-            if len(parts) >= 5:
+            if len(parts) >= 6:
                 bt_st['vr'] = int(parts[1])
                 bt_st['call'] = int(parts[2])
                 bt_st['vr_ts'] = float(parts[3])
                 bt_st['vr_end'] = float(parts[4])
+                bt_st['vr_conf'] = int(parts[5])
+                bt_st['valid'] = True
+                bt_st['sig'] = sig
         except Exception:
             pass
     init_start_ts = 0.0
@@ -4418,6 +4447,31 @@ def main():
             if not stock_media_up:
                 stock_dismissed = False
 
+            # SAFETY-CRITICAL (Codex P0-4): Unconditional real-call priority BEFORE camera-resume,
+            # auto-activate, trigger_activate, or activation grace! Real phone calls ALWAYS win.
+            poll_bt_state()
+            if bt_st['valid'] and bt_st['call'] == 1:
+                auto_activate_pending = False
+                camera_resume_pending = False
+                camera_resume_at = 0.0
+                state['trigger_activate'] = False
+                bt_vr_intercept_active = False
+                bt_vr_intercept_deadline = 0.0
+                if user_active or state['ui_shown']:
+                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate('real BT call active')
+                    vid_lost_since = 0.0
+                    vr_intercept_active = False
+                    nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
+                    last_stock_switch_ts = last_deactivate_ts
+                if stock_media_up:
+                    stock_dismissed = True
+                    video_was_live = False
+                    vid_lost_since = 0.0
+                    set_ui_shown(False)
+                    set_dis_xgrab(False)
+
             # Auto-resume AA after Rearview Camera (R -> D/P) once V4L2 overlay settles
             if camera_resume_pending and camera_resume_at > 0.0:
                 if camera_exit_cls and top_stock_cls and (top_stock_cls != camera_exit_cls):
@@ -4496,34 +4550,32 @@ def main():
                     host_mapped = True
 
             # Detect stock UI switch while user_active
-            poll_bt_state()
             if user_active and (not just_activated):
                 mono_bt = _mono_time()
-                # SAFETY-CRITICAL: If a real phone call arrives while absorbing a BT Siri AppBtPhone popup,
-                # yield IMMEDIATELY so the driver never misses an incoming/active call!
-                if bt_vr_intercept_active and bt_st['call'] == 1:
-                    bt_vr_intercept_active = False
-                    user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
-                        'real BT call active during Siri')
-                    vid_lost_since = 0.0
-                    vr_intercept_active = False
-                    nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
-                    nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
-                    nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
-                    last_stock_switch_ts = last_deactivate_ts
-                    continue
                 if bt_vr_intercept_active:
-                    if top_stock_cls == 'AppBtPhone' and bt_st['call'] == 0:
-                        bt_vr_intercept_ts = time.time()
+                    expired_bt_vr = (not bt_st['valid']) or (mono_bt >= bt_vr_intercept_deadline) or (
+                        bt_st['vr'] == 0 and (bt_st['vr_end'] <= 0.0 or (mono_bt - bt_st['vr_end']) > 4.0))
+                    if expired_bt_vr:
+                        bt_vr_intercept_active = False
+                        bt_vr_intercept_deadline = 0.0
+                        if top_stock_cls == 'AppBtPhone':
+                            user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
+                                'BT Siri intercept expired (AppBtPhone visible)')
+                            vid_lost_since = 0.0
+                            vr_intercept_active = False
+                            nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
+                            nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
+                            nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
+                            last_stock_switch_ts = last_deactivate_ts
+                            continue
+                    elif top_stock_cls == 'AppBtPhone' and bt_st['call'] == 0:
                         if (not camera_up) and state['ui_shown'] and real_video and real_video_viewable and (not real_video_top):
                             libx.XMapRaised(dpy, real_video)
                             real_video_top = True
-                    elif (bt_st['vr'] == 0 and (bt_st['vr_end'] <= 0.0 or (mono_bt - bt_st['vr_end']) > 4.0)) or (time.time() - bt_vr_intercept_ts > 60.0):
-                        bt_vr_intercept_active = False
                 cur_set = set(cur_stock_full)
                 stock_changed = (cur_set != bg_stock_wins) or stock_above_marker
-                if stock_changed and (time.time() < activate_grace_until) and (top_stock_cls != 'AppHomeMenu'):
-                    # Stock window finishing settle during first 350ms after activation (never absorb explicit HOME!)
+                if stock_changed and (time.time() < activate_grace_until) and (top_stock_cls not in ('AppHomeMenu', 'AppBtPhone', 'AppPhone', 'AppCamera')):
+                    # Stock window finishing settle during first 350ms after activation (never absorb HOME or Phone!)
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
                     with _navi_lock:
@@ -4535,11 +4587,29 @@ def main():
                 cur_vr_set = set(cur_vr_wins)
                 vr_edge = (bool(cur_vr_set - bg_vr_wins) or vr_above_marker)
                 now_vr = time.time()
-                bt_siri_window = (bt_st['call'] == 0) and (
-                    (bt_st['vr'] == 1 and (bt_st['vr_ts'] <= 0.0 or 0.0 <= (mono_bt - bt_st['vr_ts']) <= 60.0)) or
-                    (bt_st['vr_ts'] > 0.0 and 0.0 <= (mono_bt - bt_st['vr_ts']) <= 4.0))
-                bt_siri_post = (bt_st['call'] == 0) and (
-                    bt_siri_window or (bt_st['vr_end'] > 0.0 and 0.0 <= (mono_bt - bt_st['vr_end']) <= 4.0))
+                def _eval_bt_siri(mb):
+                    if (not bt_st['valid']) or bt_st['call'] != 0:
+                        return False, False
+                    vr_cap = 60.0 if bt_st['vr_conf'] else 5.0
+                    win = (
+                        (bt_st['vr'] == 1 and bt_st['vr_ts'] > 0.0 and 0.0 <= (mb - bt_st['vr_ts']) <= vr_cap) or
+                        (bt_st['vr_conf'] == 1 and bt_st['vr_ts'] > 0.0 and 0.0 <= (mb - bt_st['vr_ts']) <= 4.0))
+                    post = win or (bt_st['vr_end'] > 0.0 and 0.0 <= (mb - bt_st['vr_end']) <= 4.0)
+                    return win, post
+                bt_siri_window, bt_siri_post = _eval_bt_siri(mono_bt)
+                with _vr_lock:
+                    vr_kts = state['vr_key_ts']
+                    vr_pend = state['vr_pending_absorb']
+                # Window-before-state race guard (Opus P1 #8): if AppBtPhone arrives right after steering VR key 59
+                # before vol-watch flushes bt_state, wait up to 200ms (4x50ms) for D-Bus state to settle!
+                if stock_changed and top_stock_cls == 'AppBtPhone' and (not bt_siri_window) and (not (bt_st['valid'] and bt_st['call'] == 1)) and (0.0 <= now_vr - vr_kts <= 3.5):
+                    for _bw in range(4):
+                        time.sleep(0.05)
+                        poll_bt_state()
+                        mono_bt = _mono_time()
+                        bt_siri_window, bt_siri_post = _eval_bt_siri(mono_bt)
+                        if bt_siri_window or (bt_st['valid'] and bt_st['call'] == 1):
+                            break
                 if vr_intercept_active:
                     if cur_vr_wins:
                         vr_intercept_ts = now_vr
@@ -4549,10 +4619,8 @@ def main():
                             real_video_top = True
                     elif not (0.0 <= now_vr - vr_intercept_ts <= 12.0):
                         vr_intercept_active = False
-                with _vr_lock:
-                    vr_kts = state['vr_key_ts']
-                    vr_pend = state['vr_pending_absorb']
                 vr_recent = vr_pend and (0.0 <= now_vr - vr_kts <= 10.0)
+                recent_unhandled_key = (0.0 <= now_vr - state['last_unhandled_key_ts'] <= 2.0)
                 non_vr_switch = (stock_changed and top_stock_cls not in ('', 'AppVR', 'AppVoice'))
                 if (not non_vr_switch) and MODE in ('aa', 'cp', 'wc') and state['ui_shown'] and (vr_edge or (stock_changed and top_stock_cls in ('AppVR', 'AppVoice'))):
                     # Steering-wheel Voice button opened stock AppVR/AppVoice while AA/CarPlay active:
@@ -4587,15 +4655,14 @@ def main():
                     stock_changed = False
                 elif stock_changed and MODE in ('aa', 'cp', 'wc') and state['ui_shown'] and (not camera_up) and (not state['trigger_deactivate']) and (
                         top_stock_cls == 'AppBtPhone') and bt_siri_window:
-                    # iPhone BT HFP Siri opened stock AppBtPhone listening window (afw id=2000 src=8, id=9137 p0=0):
-                    # keep CarPlay/AA on top so Siri listens in background without hijacking the screen!
-                    # Real phone calls ALWAYS set bt_st['call']==1 and bypass this branch immediately.
+                    # iPhone BT HFP Siri opened stock AppBtPhone listening window (afw id=2000 src=8, bt_call=0):
+                    # keep CarPlay/AA on top with a fixed non-renewing 60s deadline!
                     if not bt_vr_intercept_active:
                         pre_bt_vr_stock_wins = set(bg_stock_wins)
                         bt_vr_intercept_active = True
-                    bt_vr_intercept_ts = now_vr
-                    log('absorbed BT Siri AppBtPhone popup (bt_vr=%d bt_call=%d); keeping %s on top' % (
-                        bt_st['vr'], bt_st['call'], MODE))
+                        bt_vr_intercept_deadline = mono_bt + (60.0 if bt_st['vr_conf'] else 5.0)
+                    log('absorbed BT Siri AppBtPhone popup (bt_vr=%d conf=%d bt_call=%d); keeping %s on top' % (
+                        bt_st['vr'], bt_st['vr_conf'], bt_st['call'], MODE))
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
                         real_video_top = True
@@ -4605,16 +4672,18 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
-                elif stock_changed and (not camera_up) and (not state['trigger_deactivate']) and (
-                        bt_vr_intercept_active or bt_siri_post) and (bt_st['call'] == 0) and (
+                elif stock_changed and (not camera_up) and (not state['trigger_deactivate']) and (not recent_unhandled_key) and (
+                        bt_vr_intercept_active or bt_siri_post) and bt_st['valid'] and (bt_st['call'] == 0) and (
                         top_stock_cls not in ('AppCamera', 'AppBtPhone', 'AppPhone', 'AppStandBy')) and (
                         (bt_vr_intercept_active and bool(pre_bt_vr_stock_wins) and (cur_set == pre_bt_vr_stock_wins)) or
-                        ((not home_up) and top_stock_cls in ('AppNavi', 'AppMediaPlayer') and bt_siri_post)):
-                    # UISM closed BT Siri AppBtPhone (or transitioned between AppVR/AppNavi/AppBtPhone during Siri)
-                    # and restored the background stock app: keep CarPlay/AA on top!
+                        (top_stock_cls in ('AppNavi', 'AppMediaPlayer', 'AppRadio', 'AppHomeMenu') and bt_siri_window) or
+                        ((not home_up) and top_stock_cls in ('AppNavi', 'AppMediaPlayer', 'AppRadio') and bt_siri_post)):
+                    # UISM closed BT Siri AppBtPhone (or transitioned between AppVR/AppHomeMenu/AppNavi/AppBtPhone during Siri)
+                    # and restored the background stock app: keep CarPlay/AA on top! (Blocked if any unhandled hard key pressed!)
                     log('absorbed post-BT-Siri stock return (cls=%s bt_vr=%d)' % (top_stock_cls or 'pre-siri', bt_st['vr']))
                     if bt_st['vr'] == 0 and (cur_set == pre_bt_vr_stock_wins):
                         bt_vr_intercept_active = False
+                        bt_vr_intercept_deadline = 0.0
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
                         real_video_top = True

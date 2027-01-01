@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 
 #define IAP2_CTRL_SYN 0x80
 #define IAP2_CTRL_ACK 0x40
@@ -89,6 +90,8 @@ void wc_iap2_init(wc_iap2_t *st, wc_mfi_t *mfi, wc_iap2_tx_fn tx_fn, void *tx_ct
     memset(st, 0, sizeof *st);
     st->tx_seq = 1;
     st->ctrl_sess_id = 1;
+    st->airplay_port = 7000;
+    st->usb_mux_if = 1;
     st->mfi = mfi;
     st->tx_fn = tx_fn;
     st->tx_ctx = tx_ctx;
@@ -97,6 +100,18 @@ void wc_iap2_init(wc_iap2_t *st, wc_mfi_t *mfi, wc_iap2_tx_fn tx_fn, void *tx_ct
     snprintf(st->playlist_path, sizeof st->playlist_path, "/tmp/dhwc-playlist.txt");
     hud_state_reset(st);
     media_state_reset(st);
+}
+
+void wc_iap2_set_wired_endpoint(wc_iap2_t *st, const uint8_t local_ip6[16], uint16_t airplay_port, uint8_t mux_if)
+{
+    if (!st) return;
+    if (local_ip6) {
+        if (!inet_ntop(AF_INET6, local_ip6, st->wired_ip6, sizeof st->wired_ip6)) {
+            st->wired_ip6[0] = 0;
+        }
+    }
+    if (airplay_port > 0) st->airplay_port = airplay_port;
+    st->usb_mux_if = mux_if;
 }
 
 static size_t put_tlv(uint8_t *dst, size_t cap, uint16_t pid, const void *val, size_t vlen)
@@ -207,17 +222,17 @@ static int send_ident_info(wc_iap2_t *st, int level)
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x000C, lang, strlen(lang) + 1);
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x000D, lang, strlen(lang) + 1);
 
-    /* USBHostTransportComponent (0x0010): ID=1, Name, SupportsiAP2(0x0002), InterfaceNum(0x0003=1), SupportsCarPlay(0x0004) */
+    /* USBHostTransportComponent (0x0010): ID=1, Name, SupportsiAP2(0x0002), InterfaceNum(0x0003=mux_if), SupportsCarPlay(0x0004) */
     uint8_t comp[64];
     size_t co = 0;
     uint8_t cid[2] = { 0x00, 0x01 };
-    uint8_t if1 = 1;
+    uint8_t ifn = st->usb_mux_if;
     const char *cname = "USB CarPlay";
     co += put_tlv(comp + co, sizeof(comp) - co, 0x0000, cid, 2);
     co += put_tlv(comp + co, sizeof(comp) - co, 0x0001, cname, strlen(cname) + 1);
     co += put_tlv(comp + co, sizeof(comp) - co, 0x0002, NULL, 0);
     if (level < 2) {
-        co += put_tlv(comp + co, sizeof(comp) - co, 0x0003, &if1, 1);
+        co += put_tlv(comp + co, sizeof(comp) - co, 0x0003, &ifn, 1);
         co += put_tlv(comp + co, sizeof(comp) - co, 0x0004, NULL, 0);
     }
     o += put_tlv(tlvs + o, sizeof(tlvs) - o, 0x0010, comp, co);
@@ -566,10 +581,53 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
         return -1;
     }
 
-    /* --- 2b. CarPlay Availability (0x4300 -> respond 0x4301 StartCarPlay) --- */
+    /* --- 2b. CarPlay Availability (0x4300 -> respond 0x4301 CarPlayStartSession with wired IPv6 + AirPlay port!) --- */
     if (mid == 0x4300) {
-        wc_log("iAP2 CarPlayAvailability (0x4300) received -> sending 0x4301");
-        return send_ctrl_msg(st, 0x4301, NULL, 0);
+        int wired_avail = -1;
+        char xport_id[96] = "";
+        size_t o = 6;
+        while (o + 4 <= mlen) {
+            uint16_t plen = rd_be16(msg + o);
+            uint16_t pid  = rd_be16(msg + o + 2);
+            if (plen < 4 || o + plen > mlen) break;
+            if (pid == 0x0000) {
+                const uint8_t *sub = msg + o + 4;
+                size_t slen = plen - 4, so = 0;
+                while (so + 4 <= slen) {
+                    uint16_t alen = rd_be16(sub + so);
+                    uint16_t aid  = rd_be16(sub + so + 2);
+                    if (alen < 4 || so + alen > slen) break;
+                    if (aid == 0x0000 && alen >= 5) wired_avail = sub[so + 4];
+                    else if (aid == 0x0001 && alen > 4) copy_utf8_str(sub + so + 4, alen - 4, xport_id, sizeof xport_id);
+                    so += alen;
+                }
+            }
+            o += plen;
+        }
+        wc_log("iAP2 CarPlayAvailability (0x4300): wired_avail=%d xport_len=%u", wired_avail, (unsigned)strlen(xport_id));
+        if (wired_avail == 0) {
+            wc_log("iAP2 CarPlayAvailability: wired_avail=0 -> skipping 0x4301");
+            return 0;
+        }
+        if (!st->wired_ip6[0] || st->airplay_port == 0) {
+            wc_log("iAP2 CarPlayStartSession (0x4301) skipped: wired_ip6/port not configured");
+            return 0;
+        }
+        /* Serialize CarPlayStartSession (0x4301):
+         *   Group 0x0000 (WiredIPAddresses): child 0x0000 = NUL-terminated local IPv6 link-local (no %scope)
+         *   Param 0x0002 (AirPlayPort):      big-endian uint32 (e.g. 7000)
+         */
+        uint8_t addr_grp[96];
+        size_t ago = put_tlv(addr_grp, sizeof addr_grp, 0x0000, st->wired_ip6, strlen(st->wired_ip6) + 1);
+        uint8_t tlvs[160];
+        size_t to = 0;
+        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0000, addr_grp, ago);
+        uint8_t port4[4];
+        wr_be32(port4, (uint32_t)st->airplay_port);
+        to += put_tlv(tlvs + to, sizeof(tlvs) - to, 0x0002, port4, 4);
+        wc_log("iAP2 -> sending CarPlayStartSession (0x4301, ip=%s port=%u tlvs=%uB)",
+               st->wired_ip6, (unsigned)st->airplay_port, (unsigned)to);
+        return send_ctrl_msg(st, 0x4301, tlvs, to);
     }
 
     /* --- 3. RouteGuidance HUD/TBT (0x5201 & 0x5202 -> aa-hud.py contract) --- */
@@ -821,7 +879,9 @@ int wc_iap2_selftest_hud(wc_hud_emit_fn emit, void *ctx)
 }
 
 typedef struct {
-    int syn_seen, cert_seen, sig_seen, ident_seen, rgi_seen, np_seen, ml_seen, ml_sub_seen;
+    int syn_seen, cert_seen, sig_seen, ident_seen, rgi_seen, np_seen, ml_seen, ml_sub_seen, cp_start_seen;
+    uint8_t cp_start_msg[256];
+    size_t cp_start_len;
 } mock_tx_t;
 
 static int mock_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
@@ -838,6 +898,14 @@ static int mock_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
         else if (mid == 0x5000) t->np_seen++;
         else if (mid == 0x4C00) t->ml_seen++;
         else if (mid == 0x4C03) t->ml_sub_seen++;
+        else if (mid == 0x4301) {
+            t->cp_start_seen++;
+            size_t mlen = len - 10;
+            if (mlen <= sizeof t->cp_start_msg) {
+                memcpy(t->cp_start_msg, pkt + 9, mlen);
+                t->cp_start_len = mlen;
+            }
+        }
     }
     return 0;
 }
@@ -861,6 +929,8 @@ int wc_iap2_selftest_full_session(void)
     memset(&mt, 0, sizeof mt);
     wc_iap2_t st;
     wc_iap2_init(&st, &m, mock_iap2_tx, &mt, NULL, NULL);
+    static const uint8_t hu_ip6[16] = { 0xFE, 0x80, 0,0,0,0,0,0, 0x00, 0x44, 0x48, 0xFF, 0xFE, 0x20, 0x15, 0x01 };
+    wc_iap2_set_wired_endpoint(&st, hu_ip6, 7000, 1);
 
     /* Step 1: SYN -> mock SYN+ACK */
     wc_iap2_send_syn(&st);
@@ -897,9 +967,41 @@ int wc_iap2_selftest_full_session(void)
     ml_info[0] = 0x40; ml_info[1] = 0x40; wr_be16(ml_info + 2, (uint16_t)o); wr_be16(ml_info + 4, 0x4C01);
     if (wc_iap2_on_ctrl_msg(&st, ml_info, o) != 0) { wc_mfi_free(&m); return -8; }
 
+    /* Step 5: 0x4300 CarPlayAvailability -> verify serialized 0x4301 TLVs independently! */
+    uint8_t cp_av[96], av_sub[64];
+    uint8_t av1 = 1;
+    size_t aso = 0;
+    aso += put_tlv(av_sub + aso, sizeof(av_sub) - aso, 0x0000, &av1, 1);
+    aso += put_tlv(av_sub + aso, sizeof(av_sub) - aso, 0x0001, "00008140001A713C", 17);
+    o = 6 + put_tlv(cp_av + 6, sizeof(cp_av) - 6, 0x0000, av_sub, aso);
+    cp_av[0] = 0x40; cp_av[1] = 0x40; wr_be16(cp_av + 2, (uint16_t)o); wr_be16(cp_av + 4, 0x4300);
+    if (wc_iap2_on_ctrl_msg(&st, cp_av, o) != 0 || mt.cp_start_seen != 1) { wc_mfi_free(&m); return -10; }
+    /* Independently parse captured 0x4301 message: must have group 0x0000->child 0x0000 IPv6 + pid 0x0002 u32 port=7000 */
+    char got_ip[64] = "";
+    uint32_t got_port = 0;
+    size_t po = 6;
+    while (po + 4 <= mt.cp_start_len) {
+        uint16_t plen = rd_be16(mt.cp_start_msg + po);
+        uint16_t pid  = rd_be16(mt.cp_start_msg + po + 2);
+        if (plen < 4 || po + plen > mt.cp_start_len) break;
+        if (pid == 0x0000 && plen >= 8) {
+            uint16_t clen = rd_be16(mt.cp_start_msg + po + 4);
+            uint16_t cid2 = rd_be16(mt.cp_start_msg + po + 6);
+            if (cid2 == 0x0000 && clen > 4 && clen <= plen - 4) {
+                copy_utf8_str(mt.cp_start_msg + po + 8, clen - 4, got_ip, sizeof got_ip);
+            }
+        } else if (pid == 0x0002 && plen == 8) {
+            got_port = rd_be32(mt.cp_start_msg + po + 4);
+        }
+        po += plen;
+    }
+    if (strcmp(got_ip, "fe80::44:48ff:fe20:1501") != 0 || got_port != 7000U) {
+        wc_mfi_free(&m); return -11;
+    }
+
     wc_mfi_free(&m);
     if (!(mt.syn_seen == 1 && mt.cert_seen == 1 && mt.sig_seen == 1 && mt.ident_seen == 1 &&
-          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_sub_seen == 1))
+          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_sub_seen == 1 && mt.cp_start_seen == 1))
         return -9;
     return 0;
 }

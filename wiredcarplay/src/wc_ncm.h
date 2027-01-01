@@ -39,7 +39,11 @@ typedef struct {
     uint16_t ndp_out_div;   /* wNdpOutDivisor from GET_NTB_PARAMETERS */
     uint16_t ndp_out_rem;   /* wNdpOutPayloadRemainder */
     uint16_t ndp_out_align; /* wNdpOutAlignment */
-    uint32_t rx_ntb_cnt;
+    uint32_t rx_usb_cnt;    /* Raw USB transfers fed into wc_ncm_on_ntb */
+    uint32_t rx_ntb_cnt;    /* Valid NTH16 blocks accepted */
+    uint32_t rx_bad_cnt;    /* Rejected/malformed non-NTH16 transfers */
+    uint32_t rx_eth_cnt;    /* Unpacked Ethernet frames */
+    uint32_t tx_ok_cnt;
     uint32_t tx_err_cnt;
     uint32_t ooo_tcp_cnt;
     uint32_t mdns_rx_logs;

@@ -26,11 +26,16 @@ typedef struct {
     uint8_t ctrl_sess_id;
     int link_up;
     int auth_ok;
-    int ident_ok;
+    volatile int ident_ok;
     int ident_level;        /* 0=full, 1=HUD+CarPlay only, 2=bare minimal */
     int rgi_started;
     int np_started;
     int ml_started;
+
+    /* Wired CarPlay network endpoint advertised in 0x4301 (CarPlayStartSession) */
+    char wired_ip6[64];
+    uint16_t airplay_port;
+    uint8_t usb_mux_if;
 
     /* HUD RouteGuidance join state (0x5200..0x5203) */
     int rg_state;
@@ -66,6 +71,7 @@ typedef struct {
 
 void wc_iap2_init(wc_iap2_t *st, wc_mfi_t *mfi, wc_iap2_tx_fn tx_fn, void *tx_ctx,
                   wc_hud_emit_fn hud_fn, void *hud_ctx);
+void wc_iap2_set_wired_endpoint(wc_iap2_t *st, const uint8_t local_ip6[16], uint16_t airplay_port, uint8_t mux_if);
 uint8_t wc_iap2_cksum(const uint8_t *buf, size_t len);
 
 /* Initiate iAP2 Link SYN (0xFF 0x5A) */
