@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <unistd.h>
 #include <errno.h>
@@ -795,9 +796,10 @@ static void *vid_writer_thread(void *arg)
 static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
 {
     if (!audio_cmd || !audio_cmd[0] || !pcm || !len) return;
-    int sr = ctx ? *(const int *)ctx : 44100;
+    const wc_airplay_t *ap = (const wc_airplay_t *)ctx;
+    int sr = ap ? ap->aud_sr : 44100;
     if (sr < 8000 || sr > 48000) sr = 44100;
-    int ch = (sr <= 24000) ? 1 : 2;
+    int ch = (ap && (ap->aud_ch == 1 || ap->aud_ch == 2)) ? ap->aud_ch : ((sr <= 24000) ? 1 : 2);
     int fmt_changed = 0;
     uint64_t now = wc_mono_ms();
     pthread_mutex_lock(&g_aud.lock);
@@ -896,6 +898,11 @@ static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
         }
         if ((rc && (strcmp(rc, "AppBtPhone") == 0 || strcmp(rc, "AppPhone") == 0 || strcmp(rc, "AppStandBy") == 0)) ||
             (rn && (strcmp(rn, "AppBtPhone") == 0 || strcmp(rn, "AppPhone") == 0 || strcmp(rn, "AppStandBy") == 0))) {
+            holds = 1;
+        }
+        /* SOS / BlueLink call screen: never cover it (small helper windows of that app do not count) */
+        if (wa.width >= 400 && wa.height >= 200 &&
+            ((rc && strcasecmp(rc, "AppIBox") == 0) || (rn && strcasecmp(rn, "AppIBox") == 0))) {
             holds = 1;
         }
         if (wa.width >= disp_w && wa.height >= disp_h) {
@@ -2821,7 +2828,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->ncm.ctrl_srv_cb = live_ncm_ctrl_srv_cb;
             sess->ncm.ctrl_srv_ctx = sess;
             wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
-                            live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, &sess->ap.aud_sr);
+                            live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, &sess->ap);
             char link_id[18];
             snprintf(link_id, sizeof link_id, "%02x:%02x:%02x:%02x:%02x:%02x", link_mac[0], link_mac[1], link_mac[2],
                      link_mac[3], link_mac[4], link_mac[5]);
@@ -3386,7 +3393,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.14 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.15 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

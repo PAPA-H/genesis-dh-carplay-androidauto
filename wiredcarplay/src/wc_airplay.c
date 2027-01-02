@@ -22,58 +22,64 @@ static const uint8_t H264_AUD[6]  = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 
 #define MAX_VIDEO_FRAME (4 * 1024 * 1024)
 
-/* Stable UUIDs for CarPlay display & HID devices */
+/* Stable ids for the CarPlay display & HID devices. iOS identifies HID devices by a short hex id. */
 static const char *UUID_DISPLAY = "e5f7a68d-7b0f-4305-984b-974f677a150b";
-static const char *UUID_TOUCH   = "e5f7a68d-7b0f-4305-984b-974f677a1501";
-static const char *UUID_KNOB    = "e5f7a68d-7b0f-4305-984b-974f677a1502";
+static const char *UUID_TOUCH   = "2a2a2a2a";
+static const char *UUID_KNOB    = "2a2a2a2b";
+static const char *UUID_MEDIA   = "2a2a2a2c";
+static const char *UUID_PHONE   = "2a2a2a2d";
 
-/* Valid USB HID 1.11 Single-Touch Digitizer Descriptor (5-byte report: [tip, x_lo, x_hi, y_lo, y_hi]) */
-static const uint8_t HID_TOUCH_DESC[] = {
-    0x05, 0x0D,                   /* Usage Page (Digitizers) */
-    0x09, 0x04,                   /* Usage (Touch Screen) */
-    0xA1, 0x01,                   /* Collection (Application) */
-    0x09, 0x22,                   /*   Usage (Finger) */
-    0xA1, 0x02,                   /*   Collection (Logical) */
-    0x09, 0x42,                   /*     Usage (Tip Switch) */
-    0x15, 0x00, 0x25, 0x01,       /*     Logical Min(0), Max(1) */
-    0x75, 0x01, 0x95, 0x01,       /*     Report Size(1), Count(1) */
-    0x81, 0x02,                   /*     Input (Data,Var,Abs) */
-    0x75, 0x07, 0x95, 0x01,       /*     Report Size(7), Count(1) pad */
-    0x81, 0x03,                   /*     Input (Const,Var,Abs) */
-    0x05, 0x01,                   /*     Usage Page (Generic Desktop) */
-    0x09, 0x30,                   /*     Usage (X) */
-    0x15, 0x00, 0x26, 0x00, 0x05, /*     Logical Min(0), Max(1280) */
-    0x75, 0x10, 0x95, 0x01,       /*     Report Size(16), Count(1) */
-    0x81, 0x02,                   /*     Input (Data,Var,Abs) */
-    0x09, 0x31,                   /*     Usage (Y) */
-    0x15, 0x00, 0x26, 0xD0, 0x02, /*     Logical Min(0), Max(720) */
-    0x75, 0x10, 0x95, 0x01,       /*     Report Size(16), Count(1) */
-    0x81, 0x02,                   /*     Input (Data,Var,Abs) */
-    0xC0,                         /*   End Collection (Logical) */
-    0xC0                          /* End Collection (Application) */
+/* Two-finger touch screen, 12-byte report: 2 x [contact id, tip, x16 LE, y16 LE] (x/y maximum filled in at run time) */
+#define HID_FINGER(xl, xh, yl, yh) \
+    0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, \
+    0x09, 0x38, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, \
+    0x15, 0x00, 0x25, 0x01, 0x09, 0x33, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, \
+    0x95, 0x07, 0x81, 0x03, \
+    0x05, 0x01, 0x26, (xl), (xh), 0x09, 0x30, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, \
+    0x26, (yl), (yh), 0x09, 0x31, 0x81, 0x02, 0xC0
+#define HID_TOUCH_DESC_LEN (6 + 2 * 51 + 1)
+static size_t build_touch_desc(uint8_t out[HID_TOUCH_DESC_LEN], int w, int h)
+{
+    uint8_t xl = (uint8_t)(w & 0xFF), xh = (uint8_t)((w >> 8) & 0xFF);
+    uint8_t yl = (uint8_t)(h & 0xFF), yh = (uint8_t)((h >> 8) & 0xFF);
+    const uint8_t d[] = {
+        0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01,
+        HID_FINGER(xl, xh, yl, yh),
+        HID_FINGER(xl, xh, yl, yh),
+        0xC0
+    };
+    typedef char touch_desc_len_check[(sizeof d == HID_TOUCH_DESC_LEN) ? 1 : -1];
+    (void)sizeof(touch_desc_len_check);
+    memcpy(out, d, sizeof d);
+    return sizeof d;
+}
+
+/* Knob, 4-byte report: [select 0x01 | home 0x02 | back 0x04, x, y, wheel] */
+static const uint8_t HID_KNOB_DESC[] = {
+    0x05, 0x01, 0x09, 0x08, 0xA1, 0x01,
+    0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x0C, 0x0A, 0x23, 0x02, 0x0A, 0x24, 0x02, 0x95, 0x02, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F,
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0xC0,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+    0xC0
 };
 
-/* Valid USB HID 1.11 CarPlay Knob + Consumer Control Descriptor (2-byte report: [btn_bits, dial_rel_i8]) */
-static const uint8_t HID_KNOB_DESC[] = {
-    0x05, 0x0C,                   /* Usage Page (Consumer) */
-    0x09, 0x01,                   /* Usage (Consumer Control) */
-    0xA1, 0x01,                   /* Collection (Application) */
-    0x15, 0x00, 0x25, 0x01,       /*   Logical Min(0), Max(1) */
-    0x75, 0x01, 0x95, 0x05,       /*   Report Size(1), Count(5) */
-    0x09, 0x41,                   /*   Usage (Menu Pick / Select) */
-    0x0A, 0x24, 0x02,             /*   Usage (AC Back) */
-    0x0A, 0x23, 0x02,             /*   Usage (AC Home) */
-    0x09, 0xB5,                   /*   Usage (Scan Next Track) */
-    0x09, 0xB6,                   /*   Usage (Scan Previous Track) */
-    0x81, 0x02,                   /*   Input (Data,Var,Abs) */
-    0x75, 0x03, 0x95, 0x01,       /*   Report Size(3), Count(1) pad */
-    0x81, 0x03,                   /*   Input (Const,Var,Abs) */
-    0x05, 0x01,                   /*   Usage Page (Generic Desktop) */
-    0x09, 0x37,                   /*   Usage (Dial) */
-    0x15, 0x81, 0x25, 0x7F,       /*   Logical Min(-127), Max(127) */
-    0x75, 0x08, 0x95, 0x01,       /*   Report Size(8), Count(1) */
-    0x81, 0x06,                   /*   Input (Data,Var,Rel) */
-    0xC0                          /* End Collection (Application) */
+/* Media keys, 1-byte report: index 1 play, 2 pause, 3 play/pause, 4 next, 5 previous; 0 = released */
+static const uint8_t HID_MEDIA_DESC[] = {
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x06,
+    0x05, 0x0C, 0x0A, 0x00, 0x00, 0x0A, 0xB0, 0x00, 0x0A, 0xB1, 0x00, 0x0A, 0xCD, 0x00,
+    0x0A, 0xB5, 0x00, 0x0A, 0xB6, 0x00, 0x0A, 0x9E, 0x02,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xC0
+};
+
+/* Telephony keys (declared like other receivers do; nothing sends them yet) */
+static const uint8_t HID_PHONE_DESC[] = {
+    0x05, 0x0B, 0x09, 0x07, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x11,
+    0x05, 0x0B, 0x09, 0x00, 0x09, 0x20, 0x09, 0x21, 0x09, 0x26, 0x09, 0x2F,
+    0x09, 0xB0, 0x09, 0xB1, 0x09, 0xB2, 0x09, 0xB3, 0x09, 0xB4, 0x09, 0xB5, 0x09, 0xB6,
+    0x09, 0xB7, 0x09, 0xB8, 0x09, 0xB9, 0x09, 0xBA, 0x09, 0xBB,
+    0x05, 0x07, 0x09, 0x2A, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xC0
 };
 
 /* ---------- Compact, Bounds-Checked Apple Binary Plist (bplist00) Parser ---------- */
@@ -363,7 +369,7 @@ static void dump_plist(const char *tag, const uint8_t *body, size_t blen)
 }
 
 /* ---------- Real Apple Binary Plist (bplist00) Writer (fixed 2B refs, 4B offsets) ---------- */
-#define BPW_MAX_OBJS 512
+#define BPW_MAX_OBJS 768
 typedef struct {
     wc_buf_t body;
     uint32_t offs[BPW_MAX_OBJS];
@@ -596,6 +602,12 @@ static void ap_session_reset(wc_airplay_t *ap)
     ap->aud_cipher = WC_CIPHER_NONE;
     ap->aud_ct = 0;
     ap->aud_sr = 0;
+    ap->aud_ch = 0;
+    ap->mic_conn_id = 0;
+    ap->mic_pend_n = 0;
+    ap->ntp_offset = 0;
+    ap->ntp_synced = 0;
+    ap->timing_t1 = 0;
     ap->alt_audio_until_ms = 0;
     ap->peer_timing_port = 0;
     memset(ap->aud_slots, 0, sizeof ap->aud_slots);
@@ -802,6 +814,46 @@ static int build_resource_dict(bpw_t *w, uint64_t res_id)
     return bpw_dict(w, rk, rv, 6);
 }
 
+/* Uncompressed 16-bit PCM only (audioFormat bits): 16k mono 0x10, 24k mono 0x40, 44.1k mono 0x400 / stereo 0x800.
+ * Every entry names its audioType: without them the iPhone opens no audio stream over the cable. One audioFormat
+ * covers both directions of a stream, so the types that open the microphone get the same mask for in and out. */
+static int build_audio_format(bpw_t *w, int type, const char *atype, uint64_t out_mask, uint64_t in_mask)
+{
+    int k[4], v[4], n = 0;
+    k[n] = bpw_str(w, "type");               v[n++] = bpw_uint(w, (uint64_t)type);
+    k[n] = bpw_str(w, "audioType");          v[n++] = bpw_str(w, atype);
+    k[n] = bpw_str(w, "audioOutputFormats"); v[n++] = bpw_uint(w, out_mask);
+    if (in_mask) {
+        k[n] = bpw_str(w, "audioInputFormats"); v[n++] = bpw_uint(w, in_mask);
+    }
+    return bpw_dict(w, k, v, n);
+}
+
+static int build_audio_latency(bpw_t *w, int type, const char *atype)
+{
+    int k[4], v[4], n = 0;
+    k[n] = bpw_str(w, "type");                v[n++] = bpw_uint(w, (uint64_t)type);
+    if (atype) {
+        k[n] = bpw_str(w, "audioType");       v[n++] = bpw_str(w, atype);
+    }
+    k[n] = bpw_str(w, "inputLatencyMicros");  v[n++] = bpw_uint(w, 0);
+    k[n] = bpw_str(w, "outputLatencyMicros"); v[n++] = bpw_uint(w, 0);
+    return bpw_dict(w, k, v, n);
+}
+
+static int build_hid_device(bpw_t *w, const char *name, const char *uuid, const uint8_t *desc, size_t dlen)
+{
+    int k[7], v[7];
+    k[0] = bpw_str(w, "name");           v[0] = bpw_str(w, name);
+    k[1] = bpw_str(w, "uuid");           v[1] = bpw_str(w, uuid);
+    k[2] = bpw_str(w, "displayUUID");    v[2] = bpw_str(w, UUID_DISPLAY);
+    k[3] = bpw_str(w, "hidProductID");   v[3] = bpw_uint(w, 1);
+    k[4] = bpw_str(w, "hidVendorID");    v[4] = bpw_uint(w, 2);
+    k[5] = bpw_str(w, "hidCountryCode"); v[5] = bpw_uint(w, 0);
+    k[6] = bpw_str(w, "hidDescriptor");  v[6] = bpw_data(w, desc, dlen);
+    return bpw_dict(w, k, v, 7);
+}
+
 static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const char *cseq)
 {
     int phys_w = (ap->width * 254) / (ap->dpi * 10);
@@ -818,99 +870,43 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     dk[3] = bpw_str(&w, "heightPhysical");     dv[3] = bpw_uint(&w, (uint64_t)phys_h);
     dk[4] = bpw_str(&w, "maxFPS");             dv[4] = bpw_uint(&w, (uint64_t)ap->fps);
     dk[5] = bpw_str(&w, "primaryInputDevice"); dv[5] = bpw_uint(&w, 1);
-    dk[6] = bpw_str(&w, "features");           dv[6] = bpw_uint(&w, 14);
+    dk[6] = bpw_str(&w, "features");           dv[6] = bpw_uint(&w, 0x0A); /* high-fidelity touch + knob */
     dk[7] = bpw_str(&w, "uuid");               dv[7] = bpw_str(&w, UUID_DISPLAY);
     int disp_dict = bpw_dict(&w, dk, dv, 8);
     int displays_arr = bpw_array(&w, &disp_dict, 1);
 
-    /* Audio formats (AIS R22 compliant: generic entries omit audioType; duplex input is strict subset of output!) */
-    int af_arr[6];
-    int af_cnt = 0;
+    int af_arr[8], af_cnt = 0;
+    int al_arr[8], al_cnt = 0;
     if (!ap->bt_audio_only) {
-        int ak0[2], av0[2];
-        ak0[0] = bpw_str(&w, "type");               av0[0] = bpw_uint(&w, 100);
-        ak0[1] = bpw_str(&w, "audioOutputFormats"); av0[1] = bpw_uint(&w, 0x00000810ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak0, av0, 2);
+        af_arr[af_cnt++] = build_audio_format(&w, 100, "compatibility",     0x050, 0x050);
+        af_arr[af_cnt++] = build_audio_format(&w, 100, "default",           0x050, 0x050);
+        af_arr[af_cnt++] = build_audio_format(&w, 100, "telephony",         0x050, 0x050);
+        af_arr[af_cnt++] = build_audio_format(&w, 100, "speechRecognition", 0x050, 0x050);
+        af_arr[af_cnt++] = build_audio_format(&w, 100, "media",             0x800, 0);
+        af_arr[af_cnt++] = build_audio_format(&w, 100, "alert",             0xC00, 0);
+        af_arr[af_cnt++] = build_audio_format(&w, 101, "default",           0xC00, 0);
+        af_arr[af_cnt++] = build_audio_format(&w, 101, "compatibility",     0xC00, 0);
 
-        int ak1[3], av1[3];
-        ak1[0] = bpw_str(&w, "type");               av1[0] = bpw_uint(&w, 100);
-        ak1[1] = bpw_str(&w, "audioType");          av1[1] = bpw_str(&w, "media");
-        ak1[2] = bpw_str(&w, "audioOutputFormats"); av1[2] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak1, av1, 3);
-
-        int ak2[4], av2[4];
-        ak2[0] = bpw_str(&w, "type");               av2[0] = bpw_uint(&w, 100);
-        ak2[1] = bpw_str(&w, "audioType");          av2[1] = bpw_str(&w, "speechRecognition");
-        ak2[2] = bpw_str(&w, "audioOutputFormats"); av2[2] = bpw_uint(&w, 0x00000810ULL);
-        ak2[3] = bpw_str(&w, "audioInputFormats");  av2[3] = bpw_uint(&w, 0x00000010ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak2, av2, 4);
-
-        int ak3[4], av3[4];
-        ak3[0] = bpw_str(&w, "type");               av3[0] = bpw_uint(&w, 100);
-        ak3[1] = bpw_str(&w, "audioType");          av3[1] = bpw_str(&w, "telephony");
-        ak3[2] = bpw_str(&w, "audioOutputFormats"); av3[2] = bpw_uint(&w, 0x00000810ULL);
-        ak3[3] = bpw_str(&w, "audioInputFormats");  av3[3] = bpw_uint(&w, 0x00000010ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak3, av3, 4);
-
-        int ak4[2], av4[2];
-        ak4[0] = bpw_str(&w, "type");               av4[0] = bpw_uint(&w, 101);
-        ak4[1] = bpw_str(&w, "audioOutputFormats"); av4[1] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak4, av4, 2);
-
-        int ak5[3], av5[3];
-        ak5[0] = bpw_str(&w, "type");               av5[0] = bpw_uint(&w, 101);
-        ak5[1] = bpw_str(&w, "audioType");          av5[1] = bpw_str(&w, "alert");
-        ak5[2] = bpw_str(&w, "audioOutputFormats"); av5[2] = bpw_uint(&w, 0x00000800ULL);
-        af_arr[af_cnt++] = bpw_dict(&w, ak5, av5, 3);
+        al_arr[al_cnt++] = build_audio_latency(&w, 100, NULL);
+        al_arr[al_cnt++] = build_audio_latency(&w, 100, "default");
+        al_arr[al_cnt++] = build_audio_latency(&w, 100, "media");
+        al_arr[al_cnt++] = build_audio_latency(&w, 100, "telephony");
+        al_arr[al_cnt++] = build_audio_latency(&w, 100, "speechRecognition");
+        al_arr[al_cnt++] = build_audio_latency(&w, 100, "alert");
+        al_arr[al_cnt++] = build_audio_latency(&w, 101, NULL);
+        al_arr[al_cnt++] = build_audio_latency(&w, 101, "default");
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
-
-    int al_arr[4];
-    int al_cnt = 0;
-    if (!ap->bt_audio_only) {
-        int al0_k[3], al0_v[3];
-        al0_k[0] = bpw_str(&w, "type");                al0_v[0] = bpw_uint(&w, 100);
-        al0_k[1] = bpw_str(&w, "audioType");           al0_v[1] = bpw_str(&w, "media");
-        al0_k[2] = bpw_str(&w, "outputLatencyMicros"); al0_v[2] = bpw_uint(&w, 50000);
-        al_arr[al_cnt++] = bpw_dict(&w, al0_k, al0_v, 3);
-
-        int al1_k[4], al1_v[4];
-        al1_k[0] = bpw_str(&w, "type");                al1_v[0] = bpw_uint(&w, 100);
-        al1_k[1] = bpw_str(&w, "audioType");           al1_v[1] = bpw_str(&w, "speechRecognition");
-        al1_k[2] = bpw_str(&w, "outputLatencyMicros"); al1_v[2] = bpw_uint(&w, 50000);
-        al1_k[3] = bpw_str(&w, "inputLatencyMicros");  al1_v[3] = bpw_uint(&w, 50000);
-        al_arr[al_cnt++] = bpw_dict(&w, al1_k, al1_v, 4);
-
-        int al2_k[4], al2_v[4];
-        al2_k[0] = bpw_str(&w, "type");                al2_v[0] = bpw_uint(&w, 100);
-        al2_k[1] = bpw_str(&w, "audioType");           al2_v[1] = bpw_str(&w, "telephony");
-        al2_k[2] = bpw_str(&w, "outputLatencyMicros"); al2_v[2] = bpw_uint(&w, 50000);
-        al2_k[3] = bpw_str(&w, "inputLatencyMicros");  al2_v[3] = bpw_uint(&w, 50000);
-        al_arr[al_cnt++] = bpw_dict(&w, al2_k, al2_v, 4);
-
-        int al3_k[3], al3_v[3];
-        al3_k[0] = bpw_str(&w, "type");                al3_v[0] = bpw_uint(&w, 101);
-        al3_k[1] = bpw_str(&w, "audioType");           al3_v[1] = bpw_str(&w, "alert");
-        al3_k[2] = bpw_str(&w, "outputLatencyMicros"); al3_v[2] = bpw_uint(&w, 50000);
-        al_arr[al_cnt++] = bpw_dict(&w, al3_k, al3_v, 3);
-    }
     int audio_latencies = bpw_array(&w, al_arr, al_cnt);
 
-    /* USB HID 1.11 Touchscreen & DIS Knob descriptors */
-    int hk0[4], hv0[4];
-    hk0[0] = bpw_str(&w, "name");          hv0[0] = bpw_str(&w, "Touchscreen");
-    hk0[1] = bpw_str(&w, "hidDescriptor"); hv0[1] = bpw_data(&w, HID_TOUCH_DESC, sizeof HID_TOUCH_DESC);
-    hk0[2] = bpw_str(&w, "uuid");          hv0[2] = bpw_str(&w, UUID_TOUCH);
-    hk0[3] = bpw_str(&w, "displayUUID");   hv0[3] = bpw_str(&w, UUID_DISPLAY);
-    int hd0 = bpw_dict(&w, hk0, hv0, 4);
-
-    int hk1[3], hv1[3];
-    hk1[0] = bpw_str(&w, "name");          hv1[0] = bpw_str(&w, "DIS Knob");
-    hk1[1] = bpw_str(&w, "hidDescriptor"); hv1[1] = bpw_data(&w, HID_KNOB_DESC, sizeof HID_KNOB_DESC);
-    hk1[2] = bpw_str(&w, "uuid");          hv1[2] = bpw_str(&w, UUID_KNOB);
-    int hd1 = bpw_dict(&w, hk1, hv1, 3);
-    int hids[2] = { hd0, hd1 };
-    int hid_devices = bpw_array(&w, hids, 2);
+    uint8_t touch_desc[HID_TOUCH_DESC_LEN];
+    size_t touch_dlen = build_touch_desc(touch_desc, ap->width, ap->height);
+    int hids[4];
+    hids[0] = build_hid_device(&w, "Touch Screen", UUID_TOUCH, touch_desc, touch_dlen);
+    hids[1] = build_hid_device(&w, "Knob",         UUID_KNOB,  HID_KNOB_DESC,  sizeof HID_KNOB_DESC);
+    hids[2] = build_hid_device(&w, "Media Keys",   UUID_MEDIA, HID_MEDIA_DESC, sizeof HID_MEDIA_DESC);
+    hids[3] = build_hid_device(&w, "Telephony",    UUID_PHONE, HID_PHONE_DESC, sizeof HID_PHONE_DESC);
+    int hid_devices = bpw_array(&w, hids, 4);
 
     /* AIS CarPlay initialModes / modes: resources[] + appStates[] */
     int res_elems[2];
@@ -945,7 +941,11 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     int modes_dict = bpw_dict(&w, mk, mv, 2);
 
     /* Top-level /info dictionary (includes real Ed25519 pk, pi, vv, initialModes & modes) */
-    int tk[24], tv[24];
+    int ext[2];
+    ext[0] = bpw_str(&w, "vocoderInfo");
+    ext[1] = bpw_str(&w, "enhancedRequestCarUI");
+    int ext_arr = bpw_array(&w, ext, 2);
+    int tk[32], tv[32];
     int tc = 0;
     tk[tc] = bpw_str(&w, "deviceID");        tv[tc++] = bpw_str(&w, ap->hap.acc_dev);
     tk[tc] = bpw_str(&w, "features");        tv[tc++] = bpw_uint(&w, ap->hap.features);
@@ -965,6 +965,9 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     tk[tc] = bpw_str(&w, "rightHandDrive");  tv[tc++] = bpw_bool(&w, 0);
     tk[tc] = bpw_str(&w, "nightMode");       tv[tc++] = bpw_bool(&w, ap->night_mode);
     tk[tc] = bpw_str(&w, "limitedUI");       tv[tc++] = bpw_bool(&w, 0);
+    tk[tc] = bpw_str(&w, "extendedFeatures"); tv[tc++] = ext_arr;
+    tk[tc] = bpw_str(&w, "keepAliveLowPower"); tv[tc++] = bpw_bool(&w, 0);
+    tk[tc] = bpw_str(&w, "keepAliveSendStatsAsBody"); tv[tc++] = bpw_bool(&w, 0);
     tk[tc] = bpw_str(&w, "initialModes");    tv[tc++] = modes_dict;
     tk[tc] = bpw_str(&w, "modes");           tv[tc++] = modes_dict;
     int top = bpw_dict(&w, tk, tv, tc);
@@ -980,6 +983,31 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     return rc;
 }
 
+static int bp_truthy(const bp_t *bp, uint64_t idx)
+{
+    size_t off = 0;
+    uint64_t v = 0;
+    if (bp_obj_off(bp, idx, &off) == 0 && off < bp->len) {
+        if (bp->buf[off] == 0x09) return 1;
+        if (bp->buf[off] == 0x08) return 0;
+    }
+    return (bp_get_uint(bp, idx, &v) == 0 && v != 0);
+}
+
+/* Samples per channel in one microphone packet: the phone's framesPerPacket, else the longest of 20/10/5 ms whose
+ * encrypted packet still fits a 1452-byte UDP payload. */
+static int lpcm_mic_frame(int sr, int ch, uint64_t fpp)
+{
+    if (ch < 1) ch = 1;
+    if (fpp > 0 && fpp * (uint64_t)ch * 2U + 36U <= 1452U) return (int)fpp;
+    static const int ms[3] = { 20, 10, 5 };
+    for (int i = 0; i < 3; i++) {
+        int n = sr * ms[i] / 1000;
+        if (n * ch * 2 + 36 <= 1452) return n;
+    }
+    return sr * 5 / 1000;
+}
+
 static wc_aud_slot_t *alloc_aud_slot(wc_airplay_t *ap, uint64_t stype, uint64_t sconn_id)
 {
     for (int i = 0; i < 4; i++) {
@@ -992,6 +1020,21 @@ static wc_aud_slot_t *alloc_aud_slot(wc_airplay_t *ap, uint64_t stype, uint64_t 
         if (!ap->aud_slots[i].active) return &ap->aud_slots[i];
     }
     return &ap->aud_slots[3];
+}
+
+/* One-bit LPCM audioFormat values: 0x4 = 8k mono, 0x8 = 8k stereo, then 16k, 24k, 32k, 44.1k, (0x1000/0x2000
+ * = 44.1k 24-bit), 48k at 0x4000/0x8000. Returns 1 for a 16-bit LPCM format we can play. */
+static int lpcm_from_bits(uint64_t bits, int *sr, int *ch)
+{
+    static const struct { uint32_t bit; int sr, ch; } t[] = {
+        { 0x0004, 8000, 1 },  { 0x0008, 8000, 2 },  { 0x0010, 16000, 1 }, { 0x0020, 16000, 2 },
+        { 0x0040, 24000, 1 }, { 0x0080, 24000, 2 }, { 0x0100, 32000, 1 }, { 0x0200, 32000, 2 },
+        { 0x0400, 44100, 1 }, { 0x0800, 44100, 2 }, { 0x4000, 48000, 1 }, { 0x8000, 48000, 2 }
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        if (bits & t[i].bit) { *sr = t[i].sr; *ch = t[i].ch; return 1; }
+    }
+    return 0;
 }
 
 /* ---------- Real RTSP SETUP (Phase-1 & Phase-2, HAP DataStream + shk + Legacy MFi-SAP) ---------- */
@@ -1059,7 +1102,7 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
         int resp_scnt = 0;
         for (uint64_t i = 0; i < scnt && resp_scnt < 16; i++) {
             uint64_t sd = bp_rd_be(bp.buf + epos + (size_t)i * bp.ref_sz, bp.ref_sz);
-            uint64_t stype = 0, sconn_id = 0, sct = 1, ssr = 44100, safmt = 0, s_dport = 0, v = 0;
+            uint64_t stype = 0, sconn_id = 0, sct = 1, ssr = 44100, safmt = 0, s_dport = 0, s_input = 0, s_fpp = 0, v = 0;
             int has_conn_id = 0, has_sr = 0;
             const uint8_t *shk = NULL; size_t shk_len = 0;
             char atype[48] = "";
@@ -1070,14 +1113,15 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
             if (bp_dict_find(&bp, sd, "sr", &v) == 0 && bp_get_uint(&bp, v, &ssr) == 0 && ssr > 0)
                 has_sr = 1;
             if (bp_dict_find(&bp, sd, "audioFormat", &v) == 0) bp_get_uint(&bp, v, &safmt);
-            if (!has_sr && safmt != 0) {
-                /* AIS R22 Table 23-28/23-40 LPCM bitmask fallback when sr is omitted */
-                if (safmt & 0x0000000CULL)      ssr = 8000;
-                else if (safmt & 0x00000030ULL) ssr = 16000;
-                else if (safmt & 0x000000C0ULL) ssr = 24000;
-                else if (safmt & 0x00000C00ULL) ssr = 44100;
-                else if (safmt & 0x00003000ULL) ssr = 48000;
+            int sch = 0;
+            {
+                int fsr = 0, fch = 0;
+                if (lpcm_from_bits(safmt, &fsr, &fch)) { ssr = (uint64_t)fsr; sch = fch; sct = 1; has_sr = 1; }
             }
+            if (!has_sr) ssr = 44100;
+            if (sch == 0) sch = (ssr <= 24000) ? 1 : 2;
+            if (bp_dict_find(&bp, sd, "framesPerPacket", &v) == 0) bp_get_uint(&bp, v, &s_fpp);
+            if (bp_dict_find(&bp, sd, "input", &v) == 0) s_input = (uint64_t)bp_truthy(&bp, v);
             if (bp_dict_find(&bp, sd, "dataPort", &v) == 0) bp_get_uint(&bp, v, &s_dport);
             if (bp_dict_find(&bp, sd, "shk", &v) == 0) bp_get_data(&bp, v, &shk, &shk_len);
             if (bp_dict_find(&bp, sd, "audioType", &v) == 0) bp_get_str(&bp, v, atype, sizeof atype);
@@ -1086,8 +1130,8 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
             int has_ds = (ap->hap.verified &&
                           wc_hap_derive_datastream_keys(&ap->hap, sconn_id, ds_dl, ds_ul) == 0);
 
-            wc_log("AirPlay SETUP stream[%" PRIu64 "]: type=%" PRIu64 " connID=%" PRIu64 " ct=%" PRIu64 " sr=%" PRIu64 " afmt=0x%" PRIx64 " audioType='%s' peerPort=%" PRIu64 " shk=%u et=%" PRIu64 " hap_ds=%d",
-                   i, stype, sconn_id, sct, ssr, safmt, atype, s_dport, (unsigned)shk_len, ap->session_et, has_ds);
+            wc_log("AirPlay SETUP stream[%" PRIu64 "]: type=%" PRIu64 " connID=%" PRIu64 " ct=%" PRIu64 " sr=%" PRIu64 " afmt=0x%" PRIx64 " audioType='%s' ch=%d input=%" PRIu64 " fpp=%" PRIu64 " peerPort=%" PRIu64 " shk=%u et=%" PRIu64 " hap_ds=%d",
+                   i, stype, sconn_id, sct, ssr, safmt, atype, sch, s_input, s_fpp, s_dport, (unsigned)shk_len, ap->session_et, has_ds);
 
             if (stype == 110) { /* Screen Video */
                 ap->has_vid_alt_key = 0;
@@ -1144,6 +1188,7 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
                 slot->conn_id = sconn_id;
                 slot->ct = (int)sct;
                 slot->sr = (int)ssr;
+                slot->ch = sch;
                 if (ap->session_et == 1 && !ap->hap.verified && !shk) {
                     slot->cipher = WC_CIPHER_NONE;
                 } else if (has_ds && shk && shk_len >= 32) {
@@ -1169,15 +1214,29 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
                 if (stype == 100 || ap->aud_sr == 0) {
                     ap->aud_ct = slot->ct;
                     ap->aud_sr = slot->sr;
+                    ap->aud_ch = slot->ch;
                     ap->aud_cipher = slot->cipher;
                     memcpy(ap->aud_chacha_key, slot->dl_key, 32);
                 }
 
-                if (stype == 100 && (strcmp(atype, "speechRecognition") == 0 || strcmp(atype, "telephony") == 0)) {
+                int talk = (strcasecmp(atype, "speechRecognition") == 0 || strcasecmp(atype, "telephony") == 0);
+                int generic = (!atype[0] || strcasecmp(atype, "default") == 0 || strcasecmp(atype, "compatibility") == 0);
+                if (stype == 100 && (talk || (generic && (s_input || (s_dport > 0 && s_dport <= 65535))))) {
                     if (s_dport > 0 && s_dport <= 65535) ap->mic_peer_port = (uint16_t)s_dport;
                     else if (ap->mic_peer_port == 0) ap->mic_peer_port = ap->audio_port;
                     ap->mic_cipher = slot->cipher;
+                    ap->mic_conn_id = sconn_id;
+                    ap->mic_sr = slot->sr;
+                    ap->mic_ch = slot->ch;
+                    ap->mic_pt = (uint8_t)(stype & 0x7F);
+                    ap->mic_rtp_seq = 0;
+                    ap->mic_rtp_ts = 0;
                     ap->mic_nonce_cnt = 0;
+                    ap->mic_pkt_cnt = 0;
+                    ap->mic_rs_pos = 0;
+                    ap->mic_rs_last = 0;
+                    ap->mic_frame = lpcm_mic_frame(slot->sr, slot->ch, s_fpp);
+                    ap->mic_pend_n = 0;
                     if (has_ds) {
                         /* Dedicated DataStream-Input-Encryption-Key for accessory->iOS mic RTP! */
                         memcpy(ap->mic_chacha_key, ds_ul, 32);
@@ -1185,8 +1244,8 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
                         memcpy(ap->mic_chacha_key, shk, 32);
                     }
                     ap->mic_active = 1;
-                    wc_log("AirPlay wired MIC UPLINK armed (audioType='%s' peer_port=%u sr=%d hap_ds=%d)",
-                           atype, ap->mic_peer_port, ap->aud_sr, has_ds);
+                    wc_log("AirPlay wired MIC UPLINK armed (audioType='%s' peer_port=%u sr=%d ch=%d frame=%d hap_ds=%d)",
+                           atype, ap->mic_peer_port, ap->mic_sr, ap->mic_ch, ap->mic_frame, has_ds);
                     if (ap->mic_ctl_fn) ap->mic_ctl_fn(ap->mic_ctl_ctx, 1, 16000);
                 }
                 int sk[4], sv[4], sc = 0;
@@ -1238,7 +1297,7 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_event, int is_http, cons
                 int has_cid = (bp_dict_find(&bp, sd, "streamConnectionID", &v) == 0 && bp_get_uint(&bp, v, &sconn_id) == 0);
                 if (bp_dict_find(&bp, sd, "type", &v) == 0) bp_get_uint(&bp, v, &stype);
                 if (stype == 110) video_down = 1;
-                if (stype == 100) main_audio_down = 1;
+                if (stype == 100 && (!has_cid || sconn_id == ap->mic_conn_id)) main_audio_down = 1;
                 for (int k = 0; k < 4; k++) {
                     if (!ap->aud_slots[k].active) continue;
                     if ((has_cid && ap->aud_slots[k].conn_id == sconn_id) ||
@@ -1275,13 +1334,35 @@ static int handle_teardown_req(wc_airplay_t *ap, int is_event, int is_http, cons
     return rtsp_send_resp(ap, is_event, is_http, cseq, NULL, NULL, 0);
 }
 
+static uint64_t ntp_now64(const wc_airplay_t *ap);
+
+/* Where each playing stream is: the phone keeps its audio clock on this. sampleTime counts on the stream's RTP clock. */
 static int handle_feedback_req(wc_airplay_t *ap, int is_event, int is_http, const char *cseq)
 {
     bpw_t w;
     bpw_init(&w);
-    int empty_arr = bpw_array(&w, NULL, 0);
+    int elems[4], cnt = 0;
+    uint64_t now = wc_mono_ms(), ntp = ntp_now64(ap);
+    for (int i = 0; i < 4; i++) {
+        const wc_aud_slot_t *sl = &ap->aud_slots[i];
+        if (!sl->active) continue;
+        int k[6], v[6], n = 0;
+        k[n] = bpw_str(&w, "type");       v[n++] = bpw_uint(&w, sl->type);
+        k[n] = bpw_str(&w, "sampleRate"); v[n++] = bpw_uint(&w, (uint64_t)sl->sr);
+        if (sl->started) {
+            uint64_t el = now - sl->origin_ms;
+            el = (el > WC_AUD_PLAYOUT_MS) ? el - WC_AUD_PLAYOUT_MS : 0;
+            uint32_t st = sl->first_ts + (uint32_t)(el * (uint64_t)sl->sr / 1000U);
+            k[n] = bpw_str(&w, "streamConnectionID"); v[n++] = bpw_uint(&w, sl->conn_id);
+            k[n] = bpw_str(&w, "timestamp");          v[n++] = bpw_uint(&w, ntp);
+            k[n] = bpw_str(&w, "timestampRawNs");     v[n++] = bpw_uint(&w, now * 1000000ULL);
+            k[n] = bpw_str(&w, "sampleTime");         v[n++] = bpw_uint(&w, st);
+        }
+        elems[cnt++] = bpw_dict(&w, k, v, n);
+    }
+    int arr = bpw_array(&w, elems, cnt);
     int tk = bpw_str(&w, "streams");
-    int top = bpw_dict(&w, &tk, &empty_arr, 1);
+    int top = bpw_dict(&w, &tk, &arr, 1);
     int rc = -1;
     if (bpw_finish(&w, top) == 0) {
         rc = rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
@@ -1813,6 +1894,29 @@ int wc_airplay_on_video_data(wc_airplay_t *ap, const uint8_t *data, size_t len)
 }
 
 /* ---------- UDP Audio (:7012) Multi-Slot Decrypt, Wired Mic RTP Uplink, & Wall-Clock NTP (:7013) ---------- */
+/* LPCM is big-endian on the wire, ALSA gets little-endian. Mono at 32k and up (alerts) becomes stereo, so that the
+ * sink keeps running between music and alerts. Takes over nothing: pcm stays the caller's. */
+static void deliver_lpcm(wc_airplay_t *ap, const uint8_t *pcm, size_t len, int sr, int ch)
+{
+    int up = (ch == 1 && sr >= 32000);
+    size_t n = len / 2;
+    if (n == 0) return;
+    uint8_t *out = malloc(n * (up ? 4U : 2U));
+    if (!out) return;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t lo = pcm[2 * i + 1], hi = pcm[2 * i];
+        if (up) {
+            out[4 * i] = lo; out[4 * i + 1] = hi; out[4 * i + 2] = lo; out[4 * i + 3] = hi;
+        } else {
+            out[2 * i] = lo; out[2 * i + 1] = hi;
+        }
+    }
+    ap->aud_sr = sr;
+    ap->aud_ch = up ? 2 : ch;
+    ap->audio_fn(ap->audio_ctx, out, n * (up ? 4U : 2U));
+    free(out);
+}
+
 void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *data, size_t len)
 {
     if (!ap || !data || len <= 12) return;
@@ -1851,6 +1955,12 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
             mbedtls_chachapoly_free(&cc);
             if (rc == 0) {
                 uint64_t now = wc_mono_ms();
+                if (!sl->started) {
+                    sl->started = 1;
+                    sl->first_ts = ((uint32_t)rtp_hdr[4] << 24) | ((uint32_t)rtp_hdr[5] << 16) |
+                                   ((uint32_t)rtp_hdr[6] << 8) | rtp_hdr[7];
+                    sl->origin_ms = now;
+                }
                 if (sl->type == 101) {
                     /* Navigation/alert prompt stream preempts media slot cleanly (zero rate-thrashing / 2x concat) */
                     ap->alt_audio_until_ms = now + 300ULL;
@@ -1858,11 +1968,10 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
                     free(dec);
                     return;
                 }
-                ap->aud_sr = sl->sr;
                 if (++ap->aud_pkt_cnt == 1)
-                    wc_log("AirPlay audio FIRST decrypted ChaCha20 PCM packet (%uB sr=%d type=%" PRIu64 ")",
-                           (unsigned)clen, sl->sr, sl->type);
-                ap->audio_fn(ap->audio_ctx, dec, clen);
+                    wc_log("AirPlay audio FIRST decrypted ChaCha20 PCM packet (%uB sr=%d ch=%d type=%" PRIu64 ")",
+                           (unsigned)clen, sl->sr, sl->ch, sl->type);
+                deliver_lpcm(ap, dec, clen, sl->sr, sl->ch);
                 free(dec);
                 return;
             }
@@ -1872,7 +1981,7 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
 
     if (ap->aud_ct != 1) return;
     if (ap->aud_cipher == WC_CIPHER_NONE) {
-        ap->audio_fn(ap->audio_ctx, pay, plen);
+        deliver_lpcm(ap, pay, plen, ap->aud_sr, ap->aud_ch);
         return;
     }
     if (ap->aud_cipher == WC_CIPHER_AES_CTR && ap->has_base_aes) {
@@ -1890,22 +1999,22 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
             mbedtls_aes_free(&ac);
         }
         if (++ap->aud_pkt_cnt == 1) wc_log("AirPlay audio FIRST decrypted AES PCM packet (%uB)", (unsigned)plen);
-        ap->audio_fn(ap->audio_ctx, dec, plen);
+        deliver_lpcm(ap, dec, plen, ap->aud_sr, ap->aud_ch);
         free(dec);
     }
 }
 
-int wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len)
+/* Seals one frame that already has its wire format (big-endian, negotiated rate). */
+static int send_mic_frame(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len, uint32_t frames)
 {
-    if (!ap || !ap->udp_tx_fn || !ap->mic_active || ap->mic_peer_port == 0 || !pcm || pcm_len == 0 || pcm_len > 1280)
-        return -1;
-    uint8_t pkt[1360];
+    uint8_t pkt[1500];
+    if (pcm_len == 0 || 12 + pcm_len + 24 > sizeof pkt) return -1;
     pkt[0] = 0x80;
-    pkt[1] = 0x60;
+    pkt[1] = ap->mic_pt;
     wr_be16(pkt + 2, ap->mic_rtp_seq++);
     wr_be32(pkt + 4, ap->mic_rtp_ts);
-    wr_be32(pkt + 8, 0x44484D43U);
-    ap->mic_rtp_ts += (uint32_t)(pcm_len / 2);
+    wr_be32(pkt + 8, 0);   /* SSRC */
+    ap->mic_rtp_ts += frames;
 
     size_t out_len = 12 + pcm_len;
     if (ap->mic_cipher == WC_CIPHER_NONE) {
@@ -1944,6 +2053,38 @@ int wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len
     return ap->udp_tx_fn(ap->udp_tx_ctx, ap->audio_port, ap->mic_peer_port, pkt, out_len);
 }
 
+/* 16 kHz S16_LE mono from the car microphone -> negotiated rate/channels, whole packets only. */
+int wc_airplay_send_mic_pcm(wc_airplay_t *ap, const uint8_t *pcm, size_t pcm_len)
+{
+    if (!ap || !ap->udp_tx_fn || !ap->mic_active || ap->mic_peer_port == 0 || !pcm || pcm_len < 2 || pcm_len > 1280)
+        return -1;
+    int sr = ap->mic_sr > 0 ? ap->mic_sr : 16000;
+    int ch = ap->mic_ch == 2 ? 2 : 1;
+    size_t need = (size_t)ap->mic_frame * (size_t)ch * 2U;
+    if (need == 0 || need > sizeof ap->mic_pend) return -1;
+    size_t n = pcm_len / 2;
+    /* mic_rs_pos: position of the next output sample after mic_rs_last, in 1/sr input samples (16000 per step) */
+    for (size_t i = 0; i < n; i++) {
+        int cur = (int16_t)(uint16_t)(pcm[2 * i] | (pcm[2 * i + 1] << 8));
+        while (ap->mic_rs_pos < (uint32_t)sr) {
+            int smp = (sr == 16000) ? cur
+                    : ap->mic_rs_last + (int)((int64_t)(cur - ap->mic_rs_last) * (int64_t)ap->mic_rs_pos / sr);
+            for (int c = 0; c < ch; c++) {
+                ap->mic_pend[ap->mic_pend_n++] = (uint8_t)(((uint16_t)smp) >> 8);
+                ap->mic_pend[ap->mic_pend_n++] = (uint8_t)(smp & 0xFF);
+            }
+            if (ap->mic_pend_n >= need) {
+                ap->mic_pend_n = 0;
+                if (send_mic_frame(ap, ap->mic_pend, need, (uint32_t)ap->mic_frame) != 0) return -1;
+            }
+            ap->mic_rs_pos += 16000U;
+        }
+        ap->mic_rs_pos -= (uint32_t)sr;
+        ap->mic_rs_last = cur;
+    }
+    return 0;
+}
+
 static void get_ntp_now(uint32_t *sec_out, uint32_t *frac_out)
 {
     struct timespec ts;
@@ -1957,10 +2098,48 @@ static void get_ntp_now(uint32_t *sec_out, uint32_t *frac_out)
     *frac_out = (uint32_t)(((ms % 1000ULL) << 32) / 1000ULL);
 }
 
+/* Our clock in the phone's time (offset measured from its timing responses) */
+static uint64_t ntp_now64(const wc_airplay_t *ap)
+{
+    uint32_t sec = 0, frac = 0;
+    get_ntp_now(&sec, &frac);
+    return (((uint64_t)sec << 32) | frac) + (uint64_t)ap->ntp_offset;
+}
+
+static uint64_t rd_be64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static void wr_be64(uint8_t *p, uint64_t v)
+{
+    wr_be32(p, (uint32_t)(v >> 32));
+    wr_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFULL));
+}
+
 void wc_airplay_on_timing_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *data, size_t len)
 {
     if (!ap || !ap->udp_tx_fn || !data || len < 32) return;
     if (ap->peer_timing_port == 0 && sport > 0) ap->peer_timing_port = sport;
+    if ((data[1] & 0x7F) == 0x53) {
+        uint64_t t4 = ntp_now64(ap);
+        uint64_t t1 = rd_be64(data + 8), t2 = rd_be64(data + 16), t3 = rd_be64(data + 24);
+        if (t1 == 0 || t1 != ap->timing_t1) return;
+        ap->timing_t1 = 0;
+        int64_t rtt = (int64_t)(t4 - t1) - (int64_t)(t3 - t2);
+        if (rtt < 0 || rtt > (int64_t)1 << 31) return;   /* more than 0.5 s: useless */
+        int64_t off = (int64_t)(t2 - t1) / 2 + (int64_t)(t3 - t4) / 2;
+        int64_t lim = (int64_t)1 << 29;                   /* 0.125 s: step, below: follow slowly */
+        int step = (!ap->ntp_synced || off > lim || off < -lim);
+        ap->ntp_offset += step ? off : off / 8;
+        if (!ap->ntp_synced) {
+            ap->ntp_synced = 1;
+            wc_log("AirPlay clock synced to the phone (rtt=%dms)", (int)((rtt * 1000) >> 32));
+        }
+        return;
+    }
     if ((data[1] & 0x7F) != 0x52) return;
     uint8_t rep[32];
     memset(rep, 0, sizeof rep);
@@ -1968,10 +2147,9 @@ void wc_airplay_on_timing_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *d
     rep[1] = 0xD3;
     rep[2] = data[2]; rep[3] = data[3];
     memcpy(rep + 8, data + 24, 8);
-    uint32_t sec = 0, frac = 0;
-    get_ntp_now(&sec, &frac);
-    wr_be32(rep + 16, sec); wr_be32(rep + 20, frac);
-    wr_be32(rep + 24, sec); wr_be32(rep + 28, frac);
+    uint64_t t = ntp_now64(ap);
+    wr_be64(rep + 16, t);
+    wr_be64(rep + 24, t);
     ap->udp_tx_fn(ap->udp_tx_ctx, ap->timing_port, sport, rep, sizeof rep);
 }
 
@@ -1983,9 +2161,8 @@ void wc_airplay_send_timing_req(wc_airplay_t *ap)
     req[0] = 0x80;
     req[1] = 0xD2;
     wr_be16(req + 2, ap->timing_seq++);
-    uint32_t sec = 0, frac = 0;
-    get_ntp_now(&sec, &frac);
-    wr_be32(req + 24, sec); wr_be32(req + 28, frac);
+    ap->timing_t1 = ntp_now64(ap);
+    wr_be64(req + 24, ap->timing_t1);
     ap->udp_tx_fn(ap->udp_tx_ctx, ap->timing_port, ap->peer_timing_port, req, sizeof req);
 }
 
@@ -2012,16 +2189,14 @@ static int send_bplist_command(wc_airplay_t *ap, const uint8_t *bp_body, size_t 
 
 static int send_hid_report(wc_airplay_t *ap, const char *dev_uuid, const uint8_t *rep, size_t rlen)
 {
+    /* uuid and hidReport sit next to type: inside "params" the iPhone answers 400 Bad Request */
     bpw_t w;
     bpw_init(&w);
-    int pk[2], pv[2];
-    pk[0] = bpw_str(&w, "uuid");      pv[0] = bpw_str(&w, dev_uuid);
-    pk[1] = bpw_str(&w, "hidReport"); pv[1] = bpw_data(&w, rep, rlen);
-    int params = bpw_dict(&w, pk, pv, 2);
-    int tk[2], tv[2];
-    tk[0] = bpw_str(&w, "type");   tv[0] = bpw_str(&w, "hidSendReport");
-    tk[1] = bpw_str(&w, "params"); tv[1] = params;
-    int top = bpw_dict(&w, tk, tv, 2);
+    int tk[3], tv[3];
+    tk[0] = bpw_str(&w, "type");      tv[0] = bpw_str(&w, "hidSendReport");
+    tk[1] = bpw_str(&w, "uuid");      tv[1] = bpw_str(&w, dev_uuid);
+    tk[2] = bpw_str(&w, "hidReport"); tv[2] = bpw_data(&w, rep, rlen);
+    int top = bpw_dict(&w, tk, tv, 3);
     int rc = (bpw_finish(&w, top) == 0) ? send_bplist_command(ap, w.body.p, w.body.n) : -1;
     bpw_free(&w);
     return rc;
@@ -2029,43 +2204,54 @@ static int send_hid_report(wc_airplay_t *ap, const char *dev_uuid, const uint8_t
 
 int wc_airplay_send_touch(wc_airplay_t *ap, int act, float xn, float yn)
 {
-    if (xn < 0.0f) xn = 0.0f; if (xn > 1.0f) xn = 1.0f;
-    if (yn < 0.0f) yn = 0.0f; if (yn > 1.0f) yn = 1.0f;
-    uint16_t px = (uint16_t)(xn * (float)ap->width);
-    uint16_t py = (uint16_t)(yn * (float)ap->height);
-    uint8_t rep[5];
-    rep[0] = (act == 0 || act == 2 || act == 14 || act == 15) ? 1 : 0;
-    wr_le16(rep + 1, px);
-    wr_le16(rep + 3, py);
+    if (!ap) return -1;
+    if (!(xn >= 0.0f)) xn = 0.0f;
+    if (xn > 1.0f) xn = 1.0f;
+    if (!(yn >= 0.0f)) yn = 0.0f;
+    if (yn > 1.0f) yn = 1.0f;
+    uint8_t rep[12];
+    memset(rep, 0, sizeof rep);
+    rep[1] = (act == 0 || act == 2 || act == 14 || act == 15) ? 1 : 0;
+    wr_le16(rep + 2, (uint16_t)(xn * (float)ap->width));
+    wr_le16(rep + 4, (uint16_t)(yn * (float)ap->height));
+    rep[6] = 1;     /* second contact, never down */
     return send_hid_report(ap, UUID_TOUCH, rep, sizeof rep);
 }
 
 int wc_airplay_send_knob(wc_airplay_t *ap, int cmd)
 {
-    uint8_t rep[2] = { 0, 0 };
-    int auto_rel = 0;
-    if (cmd == 100 || cmd == 113)      rep[1] = (uint8_t)(int8_t)(-1);
-    else if (cmd == 101 || cmd == 114) rep[1] = (uint8_t)(int8_t)(1);
-    else if (cmd == 104) rep[0] = 0x01;
-    else if (cmd == 105) rep[0] = 0x00;
-    else if (cmd == 106) { rep[0] = 0x02; auto_rel = 1; }
-    else if (cmd == 200) { rep[0] = 0x04; auto_rel = 1; }
-    else if (cmd == 204) { rep[0] = 0x08; auto_rel = 1; }
-    else if (cmd == 205) { rep[0] = 0x10; auto_rel = 1; }
-    else return 0;
-    int rc = send_hid_report(ap, UUID_KNOB, rep, sizeof rep);
-    if (auto_rel && rc == 0) {
-        uint8_t rel[2] = { 0, 0 };
-        send_hid_report(ap, UUID_KNOB, rel, sizeof rel);
+    if (!ap) return -1;
+    uint8_t zero[4] = { 0, 0, 0, 0 };
+    if (cmd >= 201 && cmd <= 205) {     /* play, pause, play/pause, next, previous */
+        uint8_t idx = (uint8_t)(cmd - 200);
+        int mrc = send_hid_report(ap, UUID_MEDIA, &idx, 1);
+        if (mrc == 0) mrc = send_hid_report(ap, UUID_MEDIA, zero, 1);
+        return mrc;
     }
+    uint8_t rep[4] = { 0, 0, 0, 0 };
+    switch (cmd) {
+    case 100: rep[3] = 0xFF; break;     /* turn left */
+    case 101: rep[3] = 0x01; break;     /* turn right */
+    case 110: rep[1] = 0x81; break;     /* tilt left */
+    case 111: rep[1] = 0x7F; break;     /* tilt right */
+    case 113: rep[2] = 0x81; break;     /* tilt up */
+    case 114: rep[2] = 0x7F; break;     /* tilt down */
+    case 104: rep[0] = 0x01; break;     /* push */
+    case 105: break;                    /* release */
+    case 106: rep[0] = 0x04; break;     /* back */
+    case 200: rep[0] = 0x02; break;     /* home */
+    default: return 0;
+    }
+    int rc = send_hid_report(ap, UUID_KNOB, rep, sizeof rep);
+    if (rc == 0 && cmd != 104 && cmd != 105) rc = send_hid_report(ap, UUID_KNOB, zero, sizeof zero);
     return rc;
 }
 
-int wc_airplay_send_siri(wc_airplay_t *ap)
+static int send_siri_action(wc_airplay_t *ap, int action)
 {
     bpw_t w;
     bpw_init(&w);
-    int pk = bpw_str(&w, "siriAction"), pv = bpw_uint(&w, 2);
+    int pk = bpw_str(&w, "siriAction"), pv = bpw_uint(&w, (uint64_t)action);
     int params = bpw_dict(&w, &pk, &pv, 1);
     int tk[2], tv[2];
     tk[0] = bpw_str(&w, "type");   tv[0] = bpw_str(&w, "requestSiri");
@@ -2074,6 +2260,13 @@ int wc_airplay_send_siri(wc_airplay_t *ap)
     int rc = (bpw_finish(&w, top) == 0) ? send_bplist_command(ap, w.body.p, w.body.n) : -1;
     bpw_free(&w);
     return rc;
+}
+
+/* Button down (2) then up (3). With the down alone Siri thinks the button is still held and never closes. */
+int wc_airplay_send_siri(wc_airplay_t *ap)
+{
+    int rc = send_siri_action(ap, 2);
+    return rc == 0 ? send_siri_action(ap, 3) : rc;
 }
 
 int wc_airplay_send_night_mode(wc_airplay_t *ap, int is_night)
@@ -2254,6 +2447,10 @@ int wc_airplay_selftest(void)
         for (uint64_t i = 0; i < afcnt; i++) {
             uint64_t d = bp_rd_be(ibp.buf + afpos + (size_t)i * ibp.ref_sz, ibp.ref_sz);
             uint64_t iv = 0, ov = 0, inf = 0, outf = 0;
+            uint64_t ftv = 0; char fts[32] = "";
+            if (bp_dict_find(&ibp, d, "audioType", &ftv) != 0 || bp_get_str(&ibp, ftv, fts, sizeof fts) != 0 || !fts[0]) {
+                wc_airplay_free(&ap); wc_mfi_free(&mfi); return -138;
+            }
             if (bp_dict_find(&ibp, d, "audioInputFormats", &iv) == 0 && bp_get_uint(&ibp, iv, &inf) == 0) {
                 if (bp_dict_find(&ibp, d, "audioOutputFormats", &ov) != 0 ||
                     bp_get_uint(&ibp, ov, &outf) != 0 || (inf & ~outf) != 0) {
@@ -2268,10 +2465,20 @@ int wc_airplay_selftest(void)
         }
         for (uint64_t i = 0; i < alcnt; i++) {
             uint64_t d = bp_rd_be(ibp.buf + alpos + (size_t)i * ibp.ref_sz, ibp.ref_sz);
-            uint64_t atv = 0; char ats[32] = "";
-            if (bp_dict_find(&ibp, d, "audioType", &atv) != 0 || bp_get_str(&ibp, atv, ats, sizeof ats) != 0 || !ats[0]) {
+            uint64_t olv = 0, ol = 99;
+            if (bp_dict_find(&ibp, d, "outputLatencyMicros", &olv) != 0 || bp_get_uint(&ibp, olv, &ol) != 0 || ol != 0) {
                 wc_airplay_free(&ap); wc_mfi_free(&mfi); return -135;
             }
+        }
+        /* Four HID devices, and the touch descriptor carries this screen's size */
+        uint64_t hv = 0, hcnt = 0, hdv = 0; size_t hpos = 0;
+        const uint8_t *hd = NULL; size_t hdl = 0;
+        if (bp_dict_find(&ibp, ibp.top_obj, "hidDevices", &hv) != 0 ||
+            bp_array_info(&ibp, hv, &hpos, &hcnt) != 0 || hcnt != 4 ||
+            bp_dict_find(&ibp, bp_rd_be(ibp.buf + hpos, ibp.ref_sz), "hidDescriptor", &hdv) != 0 ||
+            bp_get_data(&ibp, hdv, &hd, &hdl) != 0 || hdl != HID_TOUCH_DESC_LEN ||
+            memmem(hd, hdl, "\x26\x00\x05\x09\x30", 5) == NULL || memmem(hd, hdl, "\x26\xD0\x02\x09\x31", 5) == NULL) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -139;
         }
         /* Verify bt_audio_only=1 returns empty audioFormats AND empty audioLatencies */
         ap.bt_audio_only = 1;
@@ -2383,7 +2590,7 @@ int wc_airplay_selftest(void)
     ak[1] = bpw_str(&s2w, "streamConnectionID"); av[1] = bpw_uint(&s2w, 88888);
     ak[2] = bpw_str(&s2w, "audioType");          av[2] = bpw_str(&s2w, "speechRecognition");
     ak[3] = bpw_str(&s2w, "ct");                 av[3] = bpw_uint(&s2w, 1);
-    ak[4] = bpw_str(&s2w, "audioFormat");        av[4] = bpw_uint(&s2w, 0x10);
+    ak[4] = bpw_str(&s2w, "audioFormat");        av[4] = bpw_uint(&s2w, 0x40);
     ak[5] = bpw_str(&s2w, "dataPort");           av[5] = bpw_uint(&s2w, 55000);
     int ad = bpw_dict(&s2w, ak, av, 6);
     int sarr[2] = { vd, ad };
@@ -2409,7 +2616,7 @@ int wc_airplay_selftest(void)
         size_t ch = (enc_req.n - o > 19) ? 19 : (enc_req.n - o);
         if (wc_airplay_on_rtsp_data(&ap, enc_req.p + o, ch) != 0) return -120;
     }
-    if (!ap.streaming || !ap.video_configured || ap.aud_sr != 16000 ||
+    if (!ap.streaming || !ap.video_configured || ap.aud_sr != 24000 || ap.aud_ch != 1 ||
         ap.vid_cipher != WC_CIPHER_CHACHA20 ||
         ap.mic_cipher != WC_CIPHER_CHACHA20 || !ap.mic_active ||
         memcmp(ap.aud_chacha_key, ap.mic_chacha_key, 32) == 0) {
@@ -2445,17 +2652,71 @@ int wc_airplay_selftest(void)
         return -124;
 
     /* Test HAP DataStream-Input Mic RTP uplink decrypts cleanly on iPhone side with ds_mic_ul! */
-    uint8_t mic_pcm[320]; memset(mic_pcm, 0x37, sizeof mic_pcm);
-    if (wc_airplay_send_mic_pcm(&ap, mic_pcm, sizeof mic_pcm) != 0 || mk.last_udp_len != 12 + 320 + 24)
+    /* 20 ms at 16 kHz of a constant 0x1234 -> one 20 ms packet at the negotiated 24 kHz, big-endian, payload type 100 */
+    uint8_t mic_pcm[640];
+    for (int i = 0; i < 320; i++) { mic_pcm[2 * i] = 0x34; mic_pcm[2 * i + 1] = 0x12; }
+    if (wc_airplay_send_mic_pcm(&ap, mic_pcm, sizeof mic_pcm) != 0 || mk.last_udp_len != 12 + 960 + 24 || mk.udp_tx_cnt != 1)
         return -125;
-    uint8_t mnonce[12] = { 0 }, dec_mic[320];
-    memcpy(mnonce + 4, mk.last_udp + 12 + 320 + 16, 8);
+    if (mk.last_udp[1] != 100 || memcmp(mk.last_udp + 2, "\0\0\0\0\0\0\0\0\0\0", 10) != 0) return -140;
+    if (wc_airplay_send_mic_pcm(&ap, mic_pcm, sizeof mic_pcm) != 0 || mk.udp_tx_cnt != 2 ||
+        memcmp(mk.last_udp + 2, "\0\1\0\0\1\xE0\0\0\0\0", 10) != 0) return -141;
+    uint8_t mnonce[12] = { 0 }, dec_mic[960];
+    memcpy(mnonce + 4, mk.last_udp + 12 + 960 + 16, 8);
     mbedtls_chachapoly_init(&cc);
     mbedtls_chachapoly_setkey(&cc, ds_mic_ul);
-    int mrc = mbedtls_chachapoly_auth_decrypt(&cc, 320, mnonce, mk.last_udp + 4, 8,
-                                              mk.last_udp + 12 + 320, mk.last_udp + 12, dec_mic);
+    int mrc = mbedtls_chachapoly_auth_decrypt(&cc, 960, mnonce, mk.last_udp + 4, 8,
+                                              mk.last_udp + 12 + 960, mk.last_udp + 12, dec_mic);
     mbedtls_chachapoly_free(&cc);
-    if (mrc != 0 || memcmp(dec_mic, mic_pcm, 320) != 0) return -126;
+    if (mrc != 0) return -126;
+    for (int i = 0; i < 480; i++)
+        if (dec_mic[2 * i] != 0x12 || dec_mic[2 * i + 1] != 0x34) return -126;
+
+    /* Downlink: big-endian packet arrives little-endian; /feedback then reports the stream's position */
+    {
+        uint8_t apk[12 + 4 + 24]; memset(apk, 0, sizeof apk);
+        const uint8_t be_pcm[4] = { 0x12, 0x34, 0xAB, 0xCD };
+        apk[0] = 0x80; apk[1] = 100; apk[6] = 0x10;    /* RTP time 0x1000 */
+        uint8_t an[12] = { 0 };
+        mbedtls_chachapoly_init(&cc);
+        mbedtls_chachapoly_setkey(&cc, ds_aud_dl);
+        mbedtls_chachapoly_encrypt_and_tag(&cc, 4, an, apk + 4, 8, be_pcm, apk + 12, apk + 16);
+        mbedtls_chachapoly_free(&cc);
+        wc_airplay_on_audio_udp(&ap, 50000, apk, sizeof apk);
+        if (mk.aud_cnt != 1 || mk.last_aud_len != 4 || memcmp(mk.last_aud, "\x34\x12\xCD\xAB", 4) != 0) return -142;
+        const uint8_t mono[2] = { 0x12, 0x34 };
+        deliver_lpcm(&ap, mono, 2, 44100, 1);
+        if (mk.last_aud_len != 4 || memcmp(mk.last_aud, "\x34\x12\x34\x12", 4) != 0 || ap.aud_ch != 2) return -143;
+
+        const char *fbq = "POST /feedback RTSP/1.0\r\nCSeq: 12\r\n\r\n";
+        wc_buf_t fe = { NULL, 0, 0 }, fr = { NULL, 0, 0 };
+        mk.tx_stream.n = 0;
+        wc_hap_chan_encrypt_pack(&cli_ctrl, (const uint8_t *)fbq, strlen(fbq), &fe);
+        if (wc_airplay_on_rtsp_data(&ap, fe.p, fe.n) != 0 ||
+            wc_hap_chan_decrypt_feed(&cli_ctrl, "cli_fb", mk.tx_stream.p, mk.tx_stream.n, &fr) != 0) return -144;
+        size_t fbl = 0, fpos = 0;
+        const uint8_t *fb = strip_rtsp_hdr(fr.p, fr.n, &fbl);
+        bp_t fbp; uint64_t fsv = 0, fcnt = 0, fx = 0, fst = 0;
+        if (!fb || bp_init(&fbp, fb, fbl) != 0 || bp_dict_find(&fbp, fbp.top_obj, "streams", &fsv) != 0 ||
+            bp_array_info(&fbp, fsv, &fpos, &fcnt) != 0 || fcnt != 1 ||
+            bp_dict_find(&fbp, bp_rd_be(fbp.buf + fpos, fbp.ref_sz), "sampleTime", &fx) != 0 ||
+            bp_get_uint(&fbp, fx, &fst) != 0 || fst < 0x1000 || fst > 0x1000 + 24000) return -145;
+        wc_buf_free(&fe); wc_buf_free(&fr);
+    }
+
+    /* Clock: a phone 100 s ahead is followed, an answer to another request is ignored */
+    {
+        ap.peer_timing_port = 50001;
+        wc_airplay_send_timing_req(&ap);
+        uint64_t t1 = rd_be64(mk.last_udp + 24), ahead = (uint64_t)100 << 32;
+        uint8_t tr[32]; memset(tr, 0, sizeof tr);
+        tr[0] = 0x80; tr[1] = 0xD3;
+        wr_be64(tr + 8, t1 + 1); wr_be64(tr + 16, t1 + ahead); wr_be64(tr + 24, t1 + ahead);
+        wc_airplay_on_timing_udp(&ap, 50001, tr, sizeof tr);
+        if (ap.ntp_synced) return -146;
+        wr_be64(tr + 8, t1);
+        wc_airplay_on_timing_udp(&ap, 50001, tr, sizeof tr);
+        if (!ap.ntp_synced || (ap.ntp_offset >> 32) < 98 || (ap.ntp_offset >> 32) > 101) return -147;
+    }
 
     /* Test Encrypted Event Channel (:7001) outbound commands decrypt cleanly with Events-Write-Encryption-Key! */
     mk.evt_stream.n = 0;
@@ -2468,6 +2729,39 @@ int wc_airplay_selftest(void)
     if (wc_hap_chan_decrypt_feed(&cli_evt, "cli_evt", mk.evt_stream.p, mk.evt_stream.n, &dec_evt) != 0 ||
         memmem(dec_evt.p, dec_evt.n, "POST /command RTSP/1.0", 22) == NULL) {
         wc_buf_free(&dec_evt); return -128;
+    }
+    /* touch down/up, knob turn + release, Siri 2 + 3, key frame: 7 commands, each plist as the iPhone wants it */
+    {
+        size_t o = 0;
+        int ncmd = 0;
+        while (o < dec_evt.n) {
+            size_t rest = 0;
+            const uint8_t *cb = strip_rtsp_hdr(dec_evt.p + o, dec_evt.n - o, &rest);
+            const char *cl = cb ? memmem(dec_evt.p + o, dec_evt.n - o, "Content-Length: ", 16) : NULL;
+            size_t cbl = cl ? (size_t)atoi(cl + 16) : 0;
+            bp_t cp; uint64_t tv2 = 0, x = 0, y = 0; char ct[32] = "", cu[32] = "";
+            if (!cb || cbl == 0 || cbl > rest || bp_init(&cp, cb, cbl) != 0 ||
+                bp_dict_find(&cp, cp.top_obj, "type", &tv2) != 0 || bp_get_str(&cp, tv2, ct, sizeof ct) != 0) return -148;
+            if (ncmd < 4) {
+                const uint8_t *hr = NULL; size_t hrl = 0;
+                if (strcmp(ct, "hidSendReport") != 0 || bp_dict_find(&cp, cp.top_obj, "params", &x) == 0 ||
+                    bp_dict_find(&cp, cp.top_obj, "uuid", &x) != 0 || bp_get_str(&cp, x, cu, sizeof cu) != 0 ||
+                    bp_dict_find(&cp, cp.top_obj, "hidReport", &x) != 0 || bp_get_data(&cp, x, &hr, &hrl) != 0) return -149;
+                static const uint8_t want_t[12] = { 0, 1, 0x80, 0x02, 0x68, 0x01, 1, 0, 0, 0, 0, 0 };
+                if (ncmd == 0 && (strcmp(cu, "2a2a2a2a") != 0 || hrl != 12 || memcmp(hr, want_t, 12) != 0)) return -150;
+                if (ncmd == 1 && (hrl != 12 || hr[1] != 0)) return -151;
+                if (ncmd == 2 && (strcmp(cu, "2a2a2a2b") != 0 || hrl != 4 || hr[3] != 1)) return -152;
+                if (ncmd == 3 && (hrl != 4 || hr[3] != 0)) return -153;
+            } else if (ncmd < 6) {
+                uint64_t act = 0;
+                if (strcmp(ct, "requestSiri") != 0 || bp_dict_find(&cp, cp.top_obj, "params", &x) != 0 ||
+                    bp_dict_find(&cp, x, "siriAction", &y) != 0 || bp_get_uint(&cp, y, &act) != 0 ||
+                    act != (uint64_t)(ncmd - 2)) return -154;
+            } else if (strcmp(ct, "forceKeyFrame") != 0) return -155;
+            ncmd++;
+            o = (size_t)(cb - dec_evt.p) + cbl;
+        }
+        if (ncmd != 7) return -156;
     }
     wc_buf_free(&dec_evt);
 

@@ -16,6 +16,9 @@
  * bit32 IsCarPlay + bit33 VideoPlayQueue/CarPlay + bit37 CarPlayControl +
  * bit38 SupportsCoreUtilsPairingAndEncryption (bit14 FairPlay intentionally OFF!) */
 
+/* What the audio sink holds back before a sample is heard (subtracted in /feedback) */
+#define WC_AUD_PLAYOUT_MS 100ULL
+
 typedef enum {
     WC_CIPHER_NONE = 0,
     WC_CIPHER_AES_CTR = 1,
@@ -28,6 +31,10 @@ typedef struct {
     uint64_t conn_id;
     int ct;
     int sr;
+    int ch;
+    int started;           /* first packet seen: first_ts / origin_ms are valid (for /feedback) */
+    uint32_t first_ts;
+    uint64_t origin_ms;
     wc_cipher_t cipher;
     uint8_t dl_key[32];
     uint8_t alt_dl_key[32];
@@ -88,6 +95,7 @@ typedef struct {
     wc_cipher_t aud_cipher;
     int aud_ct;       /* 1 = LPCM */
     int aud_sr;
+    int aud_ch;       /* channels of the PCM handed to audio_fn */
     uint8_t aud_chacha_key[32];
     uint32_t aud_pkt_cnt;
     uint64_t alt_audio_until_ms; /* Priority window while type=101 nav/alert audio is active */
@@ -101,10 +109,21 @@ typedef struct {
     uint32_t mic_rtp_ts;
     uint64_t mic_nonce_cnt;
     uint32_t mic_pkt_cnt;
+    uint64_t mic_conn_id;
+    int mic_sr, mic_ch;
+    int mic_frame;          /* samples per channel in one packet */
+    uint8_t mic_pt;
+    uint32_t mic_rs_pos;    /* 16 kHz -> mic_sr resampler */
+    int mic_rs_last;
+    uint8_t mic_pend[1440];
+    size_t mic_pend_n;
 
     /* Peer timing port negotiated in Phase-1 SETUP */
     uint16_t peer_timing_port;
     uint16_t timing_seq;
+    uint64_t timing_t1;     /* transmit time of our open timing request */
+    int64_t ntp_offset;     /* phone clock - our clock, 32.32 */
+    int ntp_synced;
 
     uint16_t video_port;
     uint16_t audio_port;

@@ -342,6 +342,28 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 want_query('after failed 0x0113 mode=0x%02x val=%d' % (mode, iv), 0.4, force=True)
                 return False
 
+        def cancel_stock_vr(why):
+            # The stock UI itself stops AppVR with event 2008 (EVT_VR_CANCEL, param 51) ~50 ms after starting it when
+            # the phone's own voice assistant takes over; AppVR then answers 2003 (end). Same message, same sender id.
+            # AppVR would otherwise hold the car microphone and push the stock screen over the phone picture.
+            # Only app 15 gets it: the SOS call (AppIBox) and phone calls never pass here.
+            if _nbus is None or _dbus_ll is None or os.environ.get('DH_KEEP_STOCK_VR') == '1':
+                return
+            now_c = _mono_time()
+            st['vrc'] = [t for t in st.get('vrc', []) if 0.0 <= now_c - t < 10.0]
+            if len(st['vrc']) >= 4:
+                return
+            st['vrc'].append(now_c)
+            try:
+                _cm = _dbus_ll.MethodCallMessage('com.lge.car.afw.app15', '/event', 'com.lge.car.afw.iface', 'ReceiveEvent')
+                _cm.append((2008, 1, 15, 51, dbus.ByteArray('')), 5, signature='(iiiiay)i')
+                _cm.set_no_reply(True)
+                _nbus.send_message(_cm)
+                _nbus.flush()
+                vlog('stock voice recognition cancelled (%s)' % why)
+            except Exception:
+                vlog('stock voice recognition cancel failed: %s' % str(sys.exc_info()[1]))
+
         def poll_navivol_cmd():
             try:
                 sc = os.stat(navivol_cmd)
@@ -471,6 +493,8 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                             st['bt_vr_end'] = _mono_time()
                             write_bt_state()
                             vlog('BT state -> SIRI/VR ended (afw id=%d src=%d dst=%d)' % (ev_id, ev_src, ev_dst))
+                if len(cur_ints) >= 3 and cur_ints[1] == 1 and cur_ints[2] == 15 and cur_ints[0] in (2011, 2009):
+                    cancel_stock_vr('afw id=%d' % cur_ints[0])
                 # struct {id, src, dst, param, data} + display: first 3 of each (id, dst), 250 lines per run
                 if len(cur_ints) >= 3 and st['afw_n'] < 250:
                     key = (cur_ints[0], cur_ints[2])
@@ -914,6 +938,7 @@ state = {
     'send_wc_req_ui': False,
     'vr_key_ts': 0.0,
     'vr_pending_absorb': False,
+    'vr_key_seen': False,       # steering VR key 59 was read from event1 at least once: AppVR windows never fire on their own
     'aa_navi_vol': _init_nvol,
     'aa_navi_prev': _init_nvol if _init_nvol > 0 else 15,
     'aa_navi_dirty': False,
@@ -2951,8 +2976,11 @@ def touch_loop():
                                         state['last_dis_input_ts'] = time.time()
                                         dis_held_keys.add(aa_kc)
                                         writer.send('k %d 1\n' % aa_kc)
+                                elif ocode == 59 and oval == 1 and (not state['ui_shown']):
+                                    state['vr_key_seen'] = True
                                 elif ocode == 59 and oval == 1 and state['ui_shown']:
                                     # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
+                                    state['vr_key_seen'] = True
                                     close_nmenu('steering VR key')
                                     now_vrk = time.time()
                                     fire_vr = False
@@ -3008,6 +3036,8 @@ def touch_loop():
                                             writer.send('c %d\n' % cp_cmd)
                             elif ev_name == 'event1' and otype == 1:
                                 _CP_DIS_KEY_MAP = {72: 113, 80: 114, 75: 100, 77: 101}
+                                if MODE == 'wc':
+                                    _CP_DIS_KEY_MAP = {72: 113, 80: 114, 75: 110, 77: 111}
                                 if ocode == 82:
                                     if VOL_MENU_ENABLED:
                                         if oval == 1 and state['ui_shown']:
@@ -3078,8 +3108,11 @@ def touch_loop():
                                             elif ocode == 77: step_nmenu_vol(1)
                                         else:
                                             writer.send('c %d\n' % _CP_DIS_KEY_MAP[ocode])
+                                elif ocode == 59 and oval == 1 and (not state['ui_shown']):
+                                    state['vr_key_seen'] = True
                                 elif ocode == 59 and oval == 1 and state['ui_shown']:
                                     # Confirmed on DH: event1 code=59 is the steering-wheel Voice Recognition button!
+                                    state['vr_key_seen'] = True
                                     close_nmenu('steering VR key')
                                     now_vrk = time.time()
                                     fire_vr = False
@@ -3479,7 +3512,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.14 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.15 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -3922,6 +3955,8 @@ def main():
     vr_intercept_active = False
     vr_intercept_ts = 0.0
     pre_vr_stock_wins = set()
+    last_vr_win_ts = 0.0
+    last_standby_ts = 0.0
     bt_vr_intercept_active = False
     bt_vr_intercept_deadline = 0.0
     pre_bt_vr_stock_wins = set()
@@ -4407,6 +4442,8 @@ def main():
                         stock_above_marker = True
 
             home_up = (top_stock_cls == 'AppHomeMenu')
+            if top_stock_cls == 'AppStandBy':
+                last_standby_ts = time.time()
             prev_real_video = real_video
             if cp_phone_plugged and MODE in ('cp', 'wc') and (not aa_manual_exit) and (not user_active) and (not stock_media_up) and (not camera_resume_pending):
                 auto_activate_pending = True
@@ -4636,6 +4673,16 @@ def main():
                         vr_intercept_active = False
                 vr_recent = vr_pend and (0.0 <= now_vr - vr_kts <= 10.0)
                 recent_unhandled_key = (0.0 <= now_vr - state['last_unhandled_key_ts'] <= 2.0)
+                if cur_vr_wins:
+                    last_vr_win_ts = now_vr
+                # The stock UI goes to its home (or last) screen when AppVR starts, is cancelled or ends. Nobody asked for
+                # that screen: the real HOME/MAP keys set trigger_deactivate and clear vr_pending_absorb.
+                vr_back = (vr_recent or (0.0 <= now_vr - last_vr_win_ts <= 4.0)) and (not recent_unhandled_key) and (
+                    top_stock_cls in ('AppHomeMenu', 'AppNavi', 'AppRadio', 'AppMediaPlayer', 'AppVR', 'AppVoice'))
+                # Boot: AppStandBy gives way to the home screen after the phone was already activated, before any picture.
+                boot_switch = (not state['ui_shown']) and (not video_was_live) and (not recent_unhandled_key) and (
+                    top_stock_cls == 'AppHomeMenu' or (top_stock_cls in ('AppNavi', 'AppRadio', 'AppMediaPlayer') and
+                                                       0.0 <= now_vr - last_standby_ts <= 8.0))
                 non_vr_switch = (stock_changed and top_stock_cls not in ('', 'AppVR', 'AppVoice'))
                 if (not non_vr_switch) and MODE in ('aa', 'cp', 'wc') and state['ui_shown'] and (vr_edge or (stock_changed and top_stock_cls in ('AppVR', 'AppVoice'))):
                     # Steering-wheel Voice button opened stock AppVR/AppVoice while AA/CarPlay active:
@@ -4646,7 +4693,7 @@ def main():
                     vr_intercept_ts = now_vr
                     fire_x_vr = False
                     with _vr_lock:
-                        if not (0.0 <= now_vr - max(last_vr_intercept_ts, state['vr_key_ts']) < 6.0):
+                        if (not state['vr_key_seen']) and (not (0.0 <= now_vr - max(last_vr_intercept_ts, state['vr_key_ts']) < 6.0)):
                             last_vr_intercept_ts = now_vr
                             state['vr_key_ts'] = now_vr
                             state['send_vr_key'] = True
@@ -4712,6 +4759,7 @@ def main():
                         top_stock_cls not in ('AppCamera', 'AppBtPhone', 'AppPhone', 'AppStandBy')) and (
                         ((not home_up) and (top_stock_cls in ('AppNavi', 'AppVR', 'AppVoice')) and (
                             vr_recent or (vr_intercept_active and (cur_set - cur_vr_set) == pre_vr_stock_wins))) or
+                        vr_back or
                         (vr_intercept_active and bool(pre_vr_stock_wins) and ((cur_set - cur_vr_set) == pre_vr_stock_wins))):
                     # Stock AppVR opened/closed in background and UISM returned to pre-VR stock screen
                     # (covers AppHomeMenu, AppNavi, AppRadio, AppMediaPlayer, etc., including 30ms overlap
@@ -4728,6 +4776,12 @@ def main():
                         real_video_top = True
                     with _navi_lock:
                         navi_state['hold'] = 0.0
+                    bg_stock_wins = cur_set
+                    if cur_stock_full:
+                        marker_mapped = place_marker(cur_stock_full[-1])
+                    stock_changed = False
+                elif stock_changed and MODE == 'wc' and boot_switch and (not camera_up) and (not state['trigger_deactivate']):
+                    log('stock UI reached %s before the first picture: wc stays activated' % top_stock_cls)
                     bg_stock_wins = cur_set
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])

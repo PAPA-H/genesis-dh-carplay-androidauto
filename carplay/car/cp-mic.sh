@@ -558,10 +558,16 @@ def run_once(spec):
     stat_n = 0; o_stat_n = 0
     err_lines = []; err_buf = b''
     t0 = time.time(); rc = 1
+    lv_pk = 0; lv_all = 0; lv_t = t0; lv = []     # loudest sample per second over the whole capture (voice or only noise?)
 
     try:
         if is_card1(dev):
             busy = card1_other_owners(0)
+            # Stock voice recognition lets go of the mic a moment after it is cancelled: wait for it, max 4 s
+            w_end = time.time() + 4.0
+            while busy and not stop_req[0] and 0.0 < w_end - time.time() <= 4.0:
+                time.sleep(0.1)
+                busy = card1_other_owners(0)
             if busy:
                 lg('ABORT %s: card1 held by OEM (%s)' % (spec, ','.join(busy[:4])))
                 return 2, 0, 0.0
@@ -678,6 +684,13 @@ def run_once(spec):
                     o_stat_n += len(oa)
             else:
                 out_b = raw
+            if audioop is not None and sys.byteorder == 'little':
+                lv_pk = max(lv_pk, audioop.max(out_b, 2))
+                now_lv = time.time()
+                if now_lv - lv_t >= 1.0 or now_lv < lv_t:
+                    lv_all = max(lv_all, lv_pk)
+                    if len(lv) < 60: lv.append(lv_pk)
+                    lv_pk = 0; lv_t = now_lv
             if not write_all(1, out_b): break
             sent_bytes += len(out_b)
         rc = p.poll()
@@ -714,6 +727,7 @@ def run_once(spec):
             try: dn.close()
             except Exception: pass
         lg('closed %s: sent=%dB rc=%d%s' % (dev, sent_bytes, rc, clk_msg))
+        if sent_bytes: lg('level whole capture: max=%d per second=%s' % (max(lv_all, lv_pk), ' '.join([str(x) for x in lv + [lv_pk]])))
         if stat_n > 0:
             if chans == 2:
                 l_rms = int(math.sqrt(l_sq / float(stat_n)))
