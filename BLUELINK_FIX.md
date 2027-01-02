@@ -1,7 +1,7 @@
-# Genesis DH 순정 블루링크(Bluelink) 3G 음영 경로 변경 완화 (`bluelink-fix` 브랜치)
+# Genesis DH 순정 블루링크(Bluelink) 3G 음영 경로 변경 완화
 
-> **주의**: 이 브랜치(`bluelink-fix`, R1.4.1)는 순정 `BIN/APPNAVI` 서명 바이너리(`AppNavi.sign`)를 **단 1바이트도 수정하지 않습니다.**
-> `main` 브랜치(R1.4.0 정식 릴리스)와 완전히 분리되어 운영됩니다.
+> **주의**: 이 기능(R1.4.1에서 추가)은 순정 `BIN/APPNAVI` 서명 바이너리(`AppNavi.sign`)를 **단 1바이트도 수정하지 않습니다.**
+> R1.4.18부터 `main` 브랜치에도 포함되어 있습니다. 이 기능이 없는 이전 버전은 [R1.4.0 릴리즈](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.4.0)입니다.
 
 ---
 
@@ -19,7 +19,7 @@
 > **R1.4.18부터 기본 꺼짐**: AA·CarPlay 중에는 휴대폰 내비가 항상 우선이며, 순정 경로가 생겨도 HUD·계기판과 CPU 우선순위를 가져가지 않습니다. 아래 동작은 SD `AA_INSTALL`·`CP_INSTALL`·`WC_INSTALL` 중 한 곳에 빈 파일 `enable-stock-navi-hud`를 넣었을 때만 적용됩니다.
 
 - 기존 `dh-ui.py`는 CarPlay/AA 화면이 떠 있을 때 배경의 `AppNavi`에 `nice +10` 및 CPU 0 고정을 적용했습니다.
-- `bluelink-fix` 브랜치에서는 `dh-ui.py` 자체에 **읽기 전용 CAN `0x0115` 감시 스레드**(CAN 송신 0건, 커널 필터 `0x0115`, `/proc/uptime` 모노토닉 시계)를 내장했습니다:
+- R1.4.1부터는 `dh-ui.py` 자체에 **읽기 전용 CAN `0x0115` 감시 스레드**(CAN 송신 0건, 커널 필터 `0x0115`, `/proc/uptime` 모노토닉 시계)를 내장했습니다:
   1. `disable-hud`가 켜져 있거나 CarPlay/AA 내비가 아직 시작되지 않은 상태에서도, 순정 내비의 경로 안내 또는 탐색(`b0=0x09`)을 직접 감지해 `AppNavi` 스로틀링과 디코더 CPU 0 고정을 즉시 해제합니다.
   2. 신호 대기·정체·장시간 센터 탐색 중에도 보호가 끊기지 않도록 `0x08` 유휴 3회 연속(최소 5초 경과) 또는 600초 상한 전까지 상태를 유지합니다(`aa-hud.py` 자체 송신 에코는 `/tmp/dh-hud-tx-0115`로 정확히 제외).
   3. **FPS 트레이드오프 안내**: 순정 내비 경로 안내가 활성인 동안 `AppNavi`가 정상 우선순위로 동작하므로 CarPlay/AA 화면 프레임률(FPS)이 다소 낮아질 수 있습니다. 최대 FPS를 우선하려면 SD 카드 `AA_INSTALL`/`CP_INSTALL`/`WC_INSTALL` 또는 `/rw_data/*`에 빈 파일 **`disable-oem-navi-priority`**를 생성해 이 보호 기능을 끌 수 있습니다.
@@ -67,7 +67,7 @@
 - **`DATA\OFFROUTE.txt` 삭제** (또는 `Apply-Bluelink-Fix.cmd` `[3]`): `APPNAVI`의 이탈 타임아웃/거리 설정만 순정 기본값으로 복원됩니다(기존 백업 `.bak`이 있으면 원복).
 - **로컬 경로 옵션의 `교통정보 반영`**: 차량 순정 내비 메뉴에서 직접 다시 ON으로 되돌려야 합니다.
 - **`enable-bluelink-diag` 삭제**: `dh-arbiter.py`가 10초 내 로거를 중지합니다(다음 부팅에서도 실행되지 않음).
-- **패치 코드 자체(`R1.4.1`) 복원**: 정식 `main`(R1.4.0) 또는 `recover` 패키지로 업데이트하면 이전 버전/순정 상태로 완전히 되돌릴 수 있습니다.
+- **패치 코드 자체(`R1.4.1`) 복원**: [R1.4.0 릴리즈](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.4.0)의 파일 또는 `recover` 패키지로 업데이트하면 이전 버전/순정 상태로 완전히 되돌릴 수 있습니다.
 
 ---
 
