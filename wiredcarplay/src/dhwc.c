@@ -68,7 +68,9 @@ static int probe_once = 0;
 static int probe_i2c_opt = 0;
 static int probe_i2c_only = 0;
 static int auth_only_opt = 0;
+#define WC_SPLIT_TAG "R1.4.20"           /* run-dhwc.sh: an "off" note of another version is ignored */
 static int bt_audio_opt = 0;
+static const char *split_flag = NULL;   /* --nav-split FILE: bt_audio_opt=2; FILE is written when the split did not work */
 static int no_xwin = 0;
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -454,6 +456,19 @@ static int pipe_ensure_locked(wc_pipe_t *wp, const char *cmd)
     return 0;
 }
 
+/* The player ended by itself. Video: 1000 ms (inside dh-ui.py's 3.0 s grace), 5000 ms after repeated crashes. A prompt is
+ * over in 3 seconds: when the stock navi chime has the sound device, try again quickly. */
+static uint64_t pipe_respawn_ms(wc_pipe_t *wp)
+{
+    wp->fail_streak++;
+    if (wp == &g_aud && bt_audio_opt == 2) {
+        static unsigned busy_n;
+        if (busy_n++ < 20 || busy_n % 100 == 0) wc_log("nav split: the player ended (sound device busy?), trying again (#%u)", busy_n);
+        return wc_mono_ms() + 150ULL;
+    }
+    return wc_mono_ms() + (wp->fail_streak >= 3 ? 5000ULL : 1000ULL);
+}
+
 /* Bounded non-blocking write: returns 0 if full buffer written, 1 if dropped/backpressure, -1 on error */
 static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, size_t len, unsigned max_wait_ms, int require_shown)
 {
@@ -493,9 +508,7 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
             if (pfd.revents & (POLLERR | POLLHUP)) {
                 close(wp->fd); wp->fd = -1;
                 dead_pid = wp->pid; wp->pid = -1;
-                wp->fail_streak++;
-                /* First respawn in 1000ms (inside dh-ui.py 3.0s grace!), 5000ms after repeated crashes */
-                wp->next_spawn_ms = wc_mono_ms() + (wp->fail_streak >= 3 ? 5000ULL : 1000ULL);
+                wp->next_spawn_ms = pipe_respawn_ms(wp);
                 dropped = 1;
                 break;
             }
@@ -503,8 +516,7 @@ static int pipe_write_nb(wc_pipe_t *wp, const char *cmd, const uint8_t *data, si
         }
         close(wp->fd); wp->fd = -1;
         dead_pid = wp->pid; wp->pid = -1;
-        wp->fail_streak++;
-        wp->next_spawn_ms = wc_mono_ms() + (wp->fail_streak >= 3 ? 5000ULL : 1000ULL);
+        wp->next_spawn_ms = pipe_respawn_ms(wp);
         dropped = 1;
         break;
     }
@@ -802,6 +814,19 @@ static void live_audio_cb(void *ctx, const uint8_t *pcm, size_t len)
     int ch = (ap && (ap->aud_ch == 1 || ap->aud_ch == 2)) ? ap->aud_ch : ((sr <= 24000) ? 1 : 2);
     int fmt_changed = 0;
     uint64_t now = wc_mono_ms();
+    if (bt_audio_opt == 2) {
+        /* Silence between two prompts must not hold the speaker mix (it lowers the Bluetooth music) */
+        const int16_t *sm = (const int16_t *)(const void *)pcm;
+        size_t ns = len / 2, k = 0;
+        while (k < ns && sm[k] >= -8 && sm[k] <= 8) k++;
+        if (k == ns) {
+            pthread_mutex_lock(&g_aud.lock);
+            int closed = (g_aud.fd < 0) || g_aud_sr != sr || g_aud_ch != ch;
+            pthread_mutex_unlock(&g_aud.lock);
+            if (closed) return;
+            now = g_aud_last_ms;        /* played, but it does not count as sound */
+        }
+    }
     pthread_mutex_lock(&g_aud.lock);
     if (g_aud_sr != sr || g_aud_ch != ch) {
         fmt_changed = (g_aud.fd >= 0);
@@ -3073,6 +3098,14 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     break;
                 }
                 /* Release plughw:0,0 & MICOM 0x70 speaker mix after 2s audio silence so OEM Navi voice works! */
+                if (bt_audio_opt == 2 && sess->ap.split_main_seen) {
+                    /* Music or Siri moved to the cable: this connection plays them, the next one is all Bluetooth again */
+                    bt_audio_opt = 1;
+                    int ffd = split_flag ? open(split_flag, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+                    int wok = ffd >= 0 && write(ffd, WC_SPLIT_TAG "\n", sizeof WC_SPLIT_TAG) == (ssize_t)sizeof WC_SPLIT_TAG;
+                    if (ffd >= 0) { (void)fsync(ffd); close(ffd); }
+                    wc_log("nav split switched off (saved=%d)", wok);
+                }
                 int aud_idle = 0;
                 pthread_mutex_lock(&g_aud.lock);
                 if ((g_aud.fd >= 0 || g_mix_on) && g_aud_last_ms != 0 && (now - g_aud_last_ms >= 2000)) {
@@ -3364,8 +3397,9 @@ int main(int argc, char **argv)
             auth_only_opt = 1;
         } else if (strcmp(argv[i], "--bt-audio") == 0) {
             bt_audio_opt = 1;
-        } else if (strcmp(argv[i], "--bt-audio-all") == 0) {
+        } else if (strcmp(argv[i], "--nav-split") == 0 && i + 1 < argc) {
             bt_audio_opt = 2;
+            split_flag = argv[++i];
         } else if (strcmp(argv[i], "--no-xwin") == 0) {
             no_xwin = 1;
             g_video_shown = 1;
@@ -3397,7 +3431,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.19 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
+    wc_log("dhwc starting (R1.4.20 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt, bt_audio_opt);
     probe_host_capabilities();
 

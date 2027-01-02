@@ -1763,16 +1763,14 @@ def _oem_navi_watch_loop():
             return
         ifreq = ctypes.create_string_buffer(struct.pack('16sI12x', b'can0', 0), 32)
         if libc.ioctl(sfd, 0x8933, ifreq) < 0:  # SIOCGIFINDEX
-            libc.close(sfd)
-            return
+            return                      # closed once, below: a second close could hit the touch device
         ifindex = struct.unpack_from('I', ifreq.raw, 16)[0]
         # Kernel-filtered strictly to CAN ID 0x0115 (11-bit data frames only); ZERO TX ever!
         flt = ctypes.create_string_buffer(struct.pack('=II', 0x0115, 0xC00007FF), 8)
         libc.setsockopt(sfd, 101, 1, flt, 8)  # SOL_CAN_RAW, CAN_RAW_FILTER
         addr = ctypes.create_string_buffer(struct.pack('=HHiII', 29, 0, ifindex, 0, 0), 16)
         if libc.bind(sfd, addr, 16) < 0:
-            libc.close(sfd)
-            return
+            return                      # closed once, below: a second close could hit the touch device
         fl = fcntl.fcntl(sfd, fcntl.F_GETFL)
         fcntl.fcntl(sfd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         rxbuf = ctypes.create_string_buffer(16)
@@ -4228,7 +4226,7 @@ def veil_disabled():
     return False
 
 def main():
-    log('starting R1.4.19 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.20 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 

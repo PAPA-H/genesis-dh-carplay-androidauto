@@ -603,8 +603,6 @@ static void ap_session_reset(wc_airplay_t *ap)
     ap->aud_ct = 0;
     ap->aud_sr = 0;
     ap->aud_ch = 0;
-    ap->aud_type = 0;
-    ap->bt_sup_cnt = 0;
     ap->mic_conn_id = 0;
     ap->mic_pend_n = 0;
     ap->ntp_offset = 0;
@@ -804,22 +802,16 @@ static void extract_hdr_val_ci(const char *req, const char *key, char *out, size
 }
 
 /* ---------- Build Real Binary Plist (bplist00) GET /info Response ---------- */
-static int build_resource_dict_ex(bpw_t *w, uint64_t res_id, uint64_t prio,
-                                  uint64_t take_c, uint64_t borrow_c, uint64_t unborrow_c)
+static int build_resource_dict(bpw_t *w, uint64_t res_id)
 {
     int rk[6], rv[6];
     rk[0] = bpw_str(w, "resourceID");         rv[0] = bpw_uint(w, res_id);
     rk[1] = bpw_str(w, "transferType");       rv[1] = bpw_uint(w, 1);   /* Take */
-    rk[2] = bpw_str(w, "transferPriority");   rv[2] = bpw_uint(w, prio); /* 100=NiceToHave, 500=UserInitiated */
-    rk[3] = bpw_str(w, "takeConstraint");     rv[3] = bpw_uint(w, take_c); /* 100=Anytime, 500=UserInitiated, 1000=Never */
-    rk[4] = bpw_str(w, "borrowConstraint");   rv[4] = bpw_uint(w, borrow_c);
-    rk[5] = bpw_str(w, "unborrowConstraint"); rv[5] = bpw_uint(w, unborrow_c);
+    rk[2] = bpw_str(w, "transferPriority");   rv[2] = bpw_uint(w, 100); /* NiceToHave (500=UserInitiated) */
+    rk[3] = bpw_str(w, "takeConstraint");     rv[3] = bpw_uint(w, 100); /* Anytime */
+    rk[4] = bpw_str(w, "borrowConstraint");   rv[4] = bpw_uint(w, 100);
+    rk[5] = bpw_str(w, "unborrowConstraint"); rv[5] = bpw_uint(w, 100);
     return bpw_dict(w, rk, rv, 6);
-}
-
-static int build_resource_dict(bpw_t *w, uint64_t res_id)
-{
-    return build_resource_dict_ex(w, res_id, 100, 100, 100, 100);
 }
 
 /* Uncompressed 16-bit PCM only (audioFormat bits): 16k mono 0x10, 24k mono 0x40, 44.1k mono 0x400 / stereo 0x800.
@@ -898,7 +890,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
 
     int af_arr[8], af_cnt = 0;
     int al_arr[8], al_cnt = 0;
-    if (ap->bt_audio_only == 0) {
+    if (!ap->bt_audio_only) {
         af_arr[af_cnt++] = build_audio_format(&w, 100, "compatibility",     0x050, 0x050);
         af_arr[af_cnt++] = build_audio_format(&w, 100, "default",           0x050, 0x050);
         af_arr[af_cnt++] = build_audio_format(&w, 100, "telephony",         0x050, 0x050);
@@ -916,27 +908,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
         al_arr[al_cnt++] = build_audio_latency(&w, 100, "alert");
         al_arr[al_cnt++] = build_audio_latency(&w, 101, NULL);
         al_arr[al_cnt++] = build_audio_latency(&w, 101, "default");
-    } else if (ap->bt_audio_only == 1) {
-        /* Split mode: keep Main Audio (music/calls/Siri) on car Bluetooth via R1.4.14 type=100 + Never constraints,
-         * while advertising spec-compliant AltAudio (type=101) so CarPlay navigation prompts mix via stock navi! */
-        static const char OF[] = "audioOutputFormats", IF[] = "audioInputFormats";
-        static const char OL[] = "outputLatencyMicros", IL[] = "inputLatencyMicros";
-        af_arr[af_cnt++] = bt_audio_dict(&w, 100, NULL,                OF, 0x810, NULL, 0);
-        af_arr[af_cnt++] = bt_audio_dict(&w, 100, "media",             OF, 0x800, NULL, 0);
-        af_arr[af_cnt++] = bt_audio_dict(&w, 100, "speechRecognition", OF, 0x810, IF, 0x10);
-        af_arr[af_cnt++] = bt_audio_dict(&w, 100, "telephony",         OF, 0x810, IF, 0x10);
-        af_arr[af_cnt++] = build_audio_format(&w, 101, "compatibility", 0xC00, 0);
-        af_arr[af_cnt++] = build_audio_format(&w, 101, "default",       0xC00, 0);
-        af_arr[af_cnt++] = build_audio_format(&w, 101, "alert",         0xC00, 0);
-
-        al_arr[al_cnt++] = bt_audio_dict(&w, 100, "media",             OL, 50000, NULL, 0);
-        al_arr[al_cnt++] = bt_audio_dict(&w, 100, "speechRecognition", OL, 50000, IL, 50000);
-        al_arr[al_cnt++] = bt_audio_dict(&w, 100, "telephony",         OL, 50000, IL, 50000);
-        al_arr[al_cnt++] = build_audio_latency(&w, 101, NULL);
-        al_arr[al_cnt++] = build_audio_latency(&w, 101, "default");
-        al_arr[al_cnt++] = build_audio_latency(&w, 101, "alert");
     } else {
-        /* All-BT fallback (WC_BT_AUDIO=2): exact R1.4.14 audio section (zero USB audio streams) */
         static const char OF[] = "audioOutputFormats", IF[] = "audioInputFormats";
         static const char OL[] = "outputLatencyMicros", IL[] = "inputLatencyMicros";
         af_arr[af_cnt++] = bt_audio_dict(&w, 100, NULL,                OF, 0x810, NULL, 0);
@@ -950,6 +922,15 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
         al_arr[al_cnt++] = bt_audio_dict(&w, 100, "speechRecognition", OL, 50000, IL, 50000);
         al_arr[al_cnt++] = bt_audio_dict(&w, 100, "telephony",         OL, 50000, IL, 50000);
         al_arr[al_cnt++] = bt_audio_dict(&w, 101, "alert",             OL, 50000, NULL, 0);
+        if (ap->bt_audio_only == 2) {
+            /* Navigation prompts over the cable, everything else on Bluetooth: only the second stream gets entries with
+             * an audioType. The main audio resource stays "anytime": in the car the iPhone owned it while music and Siri
+             * played over Bluetooth, so it must not be refused. */
+            af_arr[af_cnt++] = build_audio_format(&w, 101, "default",       0xC00, 0);
+            af_arr[af_cnt++] = build_audio_format(&w, 101, "compatibility", 0xC00, 0);
+            al_arr[al_cnt++] = bt_audio_dict(&w, 101, "default",       OL, 50000, NULL, 0);
+            al_arr[al_cnt++] = bt_audio_dict(&w, 101, "compatibility", OL, 50000, NULL, 0);
+        }
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
     int audio_latencies = bpw_array(&w, al_arr, al_cnt);
@@ -967,12 +948,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     int res_elems[2];
     int res_cnt = 0;
     res_elems[res_cnt++] = build_resource_dict(&w, 1); /* Main Screen */
-    if (ap->bt_audio_only == 1) {
-        /* Car keeps Main Audio (Bluetooth/FM) with Never(1000) constraints so iOS routes nav guidance to AltAudio(101) */
-        res_elems[res_cnt++] = build_resource_dict_ex(&w, 2, 500, 1000, 1000, 1000);
-    } else {
-        res_elems[res_cnt++] = build_resource_dict(&w, 2); /* Main Audio */
-    }
+    res_elems[res_cnt++] = build_resource_dict(&w, 2); /* Main Audio */
     int res_arr = bpw_array(&w, res_elems, res_cnt);
 
     int as0_k[2], as0_v[2];
@@ -1269,22 +1245,23 @@ static int handle_setup_req(wc_airplay_t *ap, int is_event, int is_http, const c
                     return -1;
                 }
 
+                if (ap->bt_audio_only == 2) {
+                    if (stype == 100) ap->split_main_seen = 1;
+                    wc_log("nav split: the iPhone opened stream %" PRIu64 " ('%s') over the cable -> %s", stype, atype,
+                           stype == 100 ? "music/Siri left Bluetooth, played here; split is switched off from the next connection"
+                                        : "prompts play on the stock navi channel");
+                }
                 if (stype == 100 || ap->aud_sr == 0) {
                     ap->aud_ct = slot->ct;
                     ap->aud_sr = slot->sr;
                     ap->aud_ch = slot->ch;
-                    ap->aud_type = slot->type;
                     ap->aud_cipher = slot->cipher;
                     memcpy(ap->aud_chacha_key, slot->dl_key, 32);
-                }
-                if (stype == 101 && ap->bt_audio_only == 1) {
-                    wc_log("AirPlay SETUP AltAudio(type=101) armed for stock navi voice mix (sr=%d ch=%d connID=%" PRIu64 ")",
-                           slot->sr, slot->ch, sconn_id);
                 }
 
                 int talk = (strcasecmp(atype, "speechRecognition") == 0 || strcasecmp(atype, "telephony") == 0);
                 int generic = (!atype[0] || strcasecmp(atype, "default") == 0 || strcasecmp(atype, "compatibility") == 0);
-                if (ap->bt_audio_only == 0 && stype == 100 && (talk || (generic && (s_input || (s_dport > 0 && s_dport <= 65535))))) {
+                if (stype == 100 && (talk || (generic && (s_input || (s_dport > 0 && s_dport <= 65535))))) {
                     if (s_dport > 0 && s_dport <= 65535) ap->mic_peer_port = (uint16_t)s_dport;
                     else if (ap->mic_peer_port == 0) ap->mic_peer_port = ap->audio_port;
                     ap->mic_cipher = slot->cipher;
@@ -1984,7 +1961,7 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
 {
     if (!ap || !data || len <= 12) return;
     if (ap->mic_peer_port == 0 && sport > 0) ap->mic_peer_port = sport;
-    if (!ap->audio_fn || ap->bt_audio_only == 2) return;     /* bt_audio_only==2: All-BT (zero local playback) */
+    if (!ap->audio_fn) return;     /* also in Bluetooth mode: whatever the iPhone does send is played */
 
     const uint8_t *rtp_hdr = data;
     const uint8_t *pay = data + 12;
@@ -2024,15 +2001,6 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
                                    ((uint32_t)rtp_hdr[6] << 8) | rtp_hdr[7];
                     sl->origin_ms = now;
                 }
-                if (ap->bt_audio_only == 1 && sl->type != 101) {
-                    /* Split BT mode: only AltAudio(101) navigation guidance plays over stock navi mix (zero BT music echo!) */
-                    if (++ap->bt_sup_cnt == 1 || (ap->bt_sup_cnt % 500U) == 0) {
-                        wc_log("AirPlay split-BT: suppressed type=%" PRIu64 " audio pkt #%u (keeps MainAudio on BT)",
-                               sl->type, ap->bt_sup_cnt);
-                    }
-                    free(dec);
-                    return;
-                }
                 if (sl->type == 101) {
                     /* Navigation/alert prompt stream preempts media slot cleanly (zero rate-thrashing / 2x concat) */
                     ap->alt_audio_until_ms = now + 300ULL;
@@ -2052,7 +2020,6 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
     }
 
     if (ap->aud_ct != 1) return;
-    if (ap->bt_audio_only == 1 && ap->aud_type != 101) return;
     if (ap->aud_cipher == WC_CIPHER_NONE) {
         deliver_lpcm(ap, pay, plen, ap->aud_sr, ap->aud_ch);
         return;
@@ -2553,46 +2520,55 @@ int wc_airplay_selftest(void)
             memmem(hd, hdl, "\x26\x00\x05\x09\x30", 5) == NULL || memmem(hd, hdl, "\x26\xD0\x02\x09\x31", 5) == NULL) {
             wc_airplay_free(&ap); wc_mfi_free(&mfi); return -139;
         }
-        /* bt_audio_only=1 (Split): R1.4.14 type=100 + spec-compliant AltAudio type=101 (3 entries) + MainAudio Never(1000) */
+        /* bt_audio_only=1: the 6 formats and 4 latencies of R1.4.14, generic entries without audioType */
         ap.bt_audio_only = 1;
         if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_info, strlen(r_info)) != 0) {
             wc_airplay_free(&ap); wc_mfi_free(&mfi); return -136;
         }
+        ap.bt_audio_only = 0;
         size_t bbl = 0;
         const uint8_t *bb = strip_rtsp_hdr(mk.last_tx, mk.last_tx_len, &bbl);
         bp_t bbp;
-        uint64_t baf = 0, bal = 0, bafc = 99, balc = 99, bim = 0, bres = 0, brc = 0; size_t bpos = 0;
-        if (!bb || bp_init(&bbp, bb, bbl) != 0 ||
-            bp_dict_find(&bbp, bbp.top_obj, "audioFormats", &baf) != 0 ||
-            bp_array_info(&bbp, baf, &bpos, &bafc) != 0 || bafc != 7 ||
-            bp_dict_find(&bbp, bbp.top_obj, "audioLatencies", &bal) != 0 ||
-            bp_array_info(&bbp, bal, &bpos, &balc) != 0 || balc != 6 ||
-            bp_dict_find(&bbp, bbp.top_obj, "initialModes", &bim) != 0 ||
-            bp_dict_find(&bbp, bim, "resources", &bres) != 0 ||
-            bp_array_info(&bbp, bres, &bpos, &brc) != 0 || brc != 2) {
-            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -137;
-        }
-        {
-            uint64_t r2 = bp_rd_be(bbp.buf + bpos + bbp.ref_sz, bbp.ref_sz);
-            uint64_t tcv = 0, tc_out = 0, bcv = 0, bc_out = 0;
-            if (bp_dict_find(&bbp, r2, "takeConstraint", &tcv) != 0 || bp_get_uint(&bbp, tcv, &tc_out) != 0 || tc_out != 1000 ||
-                bp_dict_find(&bbp, r2, "borrowConstraint", &bcv) != 0 || bp_get_uint(&bbp, bcv, &bc_out) != 0 || bc_out != 1000) {
-                wc_airplay_free(&ap); wc_mfi_free(&mfi); return -157;
-            }
-        }
-        /* bt_audio_only=2 (All-BT fallback): the 6 formats and 4 latencies of R1.4.14 */
-        ap.bt_audio_only = 2;
-        if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_info, strlen(r_info)) != 0) {
-            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -158;
-        }
-        ap.bt_audio_only = 0;
-        bb = strip_rtsp_hdr(mk.last_tx, mk.last_tx_len, &bbl);
+        uint64_t baf = 0, bal = 0, bafc = 99, balc = 99; size_t bpos = 0;
         if (!bb || bp_init(&bbp, bb, bbl) != 0 ||
             bp_dict_find(&bbp, bbp.top_obj, "audioFormats", &baf) != 0 ||
             bp_array_info(&bbp, baf, &bpos, &bafc) != 0 || bafc != 6 || bp_dict_find(&bbp, bp_rd_be(bbp.buf + bpos, bbp.ref_sz), "audioType", &bal) == 0 ||
             bp_dict_find(&bbp, bbp.top_obj, "audioLatencies", &bal) != 0 ||
             bp_array_info(&bbp, bal, &bpos, &balc) != 0 || balc != 4) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -137;
+        }
+        /* bt_audio_only=2: those 6 unchanged + typed 101 entries; both resources can still be taken and borrowed anytime */
+        ap.bt_audio_only = 2;
+        if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_info, strlen(r_info)) != 0) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -136;
+        }
+        ap.bt_audio_only = 0;
+        bb = strip_rtsp_hdr(mk.last_tx, mk.last_tx_len, &bbl);
+        uint64_t sm = 0, sr_ = 0, srn = 0, x = 0, t = 0;
+        if (!bb || bp_init(&bbp, bb, bbl) != 0 ||
+            bp_dict_find(&bbp, bbp.top_obj, "audioLatencies", &bal) != 0 || bp_array_info(&bbp, bal, &bpos, &balc) != 0 || balc != 6 ||
+            bp_dict_find(&bbp, bbp.top_obj, "audioFormats", &baf) != 0 || bp_array_info(&bbp, baf, &bpos, &bafc) != 0 || bafc != 8) {
+            wc_airplay_free(&ap); wc_mfi_free(&mfi); return -157;
+        }
+        for (uint64_t i = 0; i < 8; i++) {
+            uint64_t fd = bp_rd_be(bbp.buf + bpos + i * bbp.ref_sz, bbp.ref_sz);
+            int typed = bp_dict_find(&bbp, fd, "audioType", &x) == 0;
+            if (bp_dict_find(&bbp, fd, "type", &x) != 0 || bp_get_uint(&bbp, x, &t) != 0 ||
+                t != (i < 4 ? 100U : 101U) || typed != (i != 0 && i != 4)) {
+                wc_airplay_free(&ap); wc_mfi_free(&mfi); return -158;
+            }
+        }
+        if (bp_dict_find(&bbp, bbp.top_obj, "initialModes", &sm) != 0 || bp_dict_find(&bbp, sm, "resources", &sr_) != 0 ||
+            bp_array_info(&bbp, sr_, &bpos, &srn) != 0 || srn != 2) {
             wc_airplay_free(&ap); wc_mfi_free(&mfi); return -159;
+        }
+        for (uint64_t i = 0; i < 2; i++) {
+            static const char *const ck_[3] = { "takeConstraint", "borrowConstraint", "unborrowConstraint" };
+            uint64_t rd = bp_rd_be(bbp.buf + bpos + i * bbp.ref_sz, bbp.ref_sz);
+            for (int c = 0; c < 3; c++)
+                if (bp_dict_find(&bbp, rd, ck_[c], &x) != 0 || bp_get_uint(&bbp, x, &t) != 0 || t != 100) {
+                    wc_airplay_free(&ap); wc_mfi_free(&mfi); return -160;
+                }
         }
     }
 
@@ -2707,12 +2683,15 @@ int wc_airplay_selftest(void)
     bpw_free(&s2w);
 
     mk.tx_stream.n = 0;
+    ap.bt_audio_only = 2;   /* split mode: the main stream is accepted and played as before, and reported */
     wc_hap_chan_encrypt_pack(&cli_ctrl, plain_req.p, plain_req.n, &enc_req);
     /* Feed coalesced encrypted SETUP+RECORD in 19-byte chunks */
     for (size_t o = 0; o < enc_req.n; o += 19) {
         size_t ch = (enc_req.n - o > 19) ? 19 : (enc_req.n - o);
         if (wc_airplay_on_rtsp_data(&ap, enc_req.p + o, ch) != 0) return -120;
     }
+    if (ap.split_main_seen != 1) return -161;
+    ap.bt_audio_only = 0;
     if (!ap.streaming || !ap.video_configured || ap.aud_sr != 24000 || ap.aud_ch != 1 ||
         ap.vid_cipher != WC_CIPHER_CHACHA20 ||
         ap.mic_cipher != WC_CIPHER_CHACHA20 || !ap.mic_active ||
@@ -2783,21 +2762,6 @@ int wc_airplay_selftest(void)
         const uint8_t mono[2] = { 0x12, 0x34 };
         deliver_lpcm(&ap, mono, 2, 44100, 1);
         if (mk.last_aud_len != 4 || memcmp(mk.last_aud, "\x34\x12\x34\x12", 4) != 0 || ap.aud_ch != 2) return -143;
-
-        /* Split-BT (1) must suppress type=100 MainAudio (zero BT echo) and deliver type=101 AltAudio! */
-        ap.bt_audio_only = 1;
-        int aud_before = mk.aud_cnt;
-        wc_airplay_on_audio_udp(&ap, 50000, apk, sizeof apk);
-        if (mk.aud_cnt != aud_before || ap.bt_sup_cnt != 1) return -160;
-        ap.aud_slots[0].type = 101;
-        wc_airplay_on_audio_udp(&ap, 50000, apk, sizeof apk);
-        if (mk.aud_cnt != aud_before + 1) return -161;
-        /* All-BT (2) must suppress even type=101! */
-        ap.bt_audio_only = 2;
-        wc_airplay_on_audio_udp(&ap, 50000, apk, sizeof apk);
-        if (mk.aud_cnt != aud_before + 1) return -162;
-        ap.aud_slots[0].type = 100;
-        ap.bt_audio_only = 0;
 
         const char *fbq = "POST /feedback RTSP/1.0\r\nCSeq: 12\r\n\r\n";
         wc_buf_t fe = { NULL, 0, 0 }, fr = { NULL, 0, 0 };

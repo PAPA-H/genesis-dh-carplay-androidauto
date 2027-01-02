@@ -10,12 +10,15 @@
 #   (Delete accessory.pk8 from the SD card after first boot import.)
 #
 # Onboard 2015 Genesis DH Apple MFi 2.0C chip (/dev/i2c-0@0x11) is enabled by default.
-# WC_BT_AUDIO=1 (default): split audio - music/Siri/calls use stock Bluetooth, navigation guidance (AltAudio 101) plays via stock navi speaker mix.
-# WC_BT_AUDIO=2: All-BT fallback (music, navigation, Siri and calls all stay on stock Bluetooth).
-# WC_BT_AUDIO=0: All-USB audio + direct car microphone capture (experimental).
+# WC_BT_AUDIO=1 (default): sound, Siri and calls use the car's stock Bluetooth; the iPhone must be paired and connected.
+# WC_BT_AUDIO=0: USB audio + direct car microphone capture (experimental, the microphone has only recorded silence).
+# WC_NAV_SPLIT=1 (experimental, off by default, needs WC_BT_AUDIO=1): navigation prompts play on the car's stock navi
+#   channel, music, Siri and calls stay on Bluetooth. If the iPhone moves music or Siri to the cable, it switches itself
+#   off from the next connection. WC_NAV_SPLIT=2 switches it on again after that.
 WC_DPI=180
 WC_HUD=1
 WC_CLUSTER_MEDIA=1
 WC_BT_AUDIO=1
 WC_PROBE_I2C=1
 WC_AUTH_ONLY=0
+WC_NAV_SPLIT=0
