@@ -325,6 +325,11 @@ function Invoke-Verify([string]$Root) {
     return $ok
 }
 
+function Test-IsUserSetting([string]$Name) {
+    foreach ($p in @('*.conf', '*.conf.txt', 'enable*', 'disable*', 'show-*', 'mic-dev*', 'mfi')) { if ($Name -like $p) { return $true } }
+    return $false
+}
+
 function Invoke-Apply([string]$Root) {
     Assert-SafeTarget $Root
     if (-not (Test-PayloadIntegrity)) {
@@ -364,34 +369,21 @@ function Invoke-Apply([string]$Root) {
 
     Write-Host "`n[2/3] AppUpgrade, CP_INSTALL, AA_INSTALL, WC_INSTALL 복사 중..."
     Copy-Item -LiteralPath (Join-Path $PayloadDir 'AppUpgrade') -Destination $appDst -Force
-    if (Test-Path -LiteralPath $cpDst) { Remove-Item -LiteralPath $cpDst -Recurse -Force }
-    if (Test-Path -LiteralPath $aaDst) { Remove-Item -LiteralPath $aaDst -Recurse -Force }
     if (Test-Path -LiteralPath $imDst) { Remove-Item -LiteralPath $imDst -Recurse -Force }
-    # Preserve user-placed WC_INSTALL\mfi and user opt-in/config files safely via try/finally
-    $savedWc = Join-Path $env:TEMP ("dh_wc_keep_" + $PID)
-    $hasSavedWc = $false
-    foreach ($keep in @('mfi', 'wc.conf', 'disable', 'enable', 'enable-wc', 'enable.txt', 'enable-wc.txt')) {
-        $kp = Join-Path $wcDst $keep
-        if (Test-Path -LiteralPath $kp) {
-            if (-not $hasSavedWc) { New-Item -ItemType Directory -Force -Path $savedWc | Out-Null; $hasSavedWc = $true }
-            Copy-Item -LiteralPath $kp -Destination (Join-Path $savedWc $keep) -Recurse -Force
+    # 사용자가 넣은 설정(*.conf, enable*, disable*, show-*, mfi 등)은 SD카드에서 지우지 않고 그대로 두고, 나머지만 새 파일로 교체
+    foreach ($name in @('CP_INSTALL', 'AA_INSTALL', 'WC_INSTALL')) {
+        $src = Join-Path $PayloadDir $name
+        $dst = Join-Path $Root $name
+        if (-not (Test-Path -LiteralPath $src -PathType Container)) { continue }
+        if (Test-Path -LiteralPath $dst -PathType Leaf) { Remove-Item -LiteralPath $dst -Force }
+        if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
+        $kept = @()
+        foreach ($item in @(Get-ChildItem -LiteralPath $dst -Force)) {
+            if ((Test-IsUserSetting $item.Name) -and -not (Test-Path -LiteralPath (Join-Path $src $item.Name))) { $kept += $item.Name; continue }
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force
         }
-    }
-    try {
-        if (Test-Path -LiteralPath $wcDst) { Remove-Item -LiteralPath $wcDst -Recurse -Force }
-        Copy-Item -LiteralPath (Join-Path $PayloadDir 'CP_INSTALL') -Destination $cpDst -Recurse
-        Copy-Item -LiteralPath (Join-Path $PayloadDir 'AA_INSTALL') -Destination $aaDst -Recurse
-        if (Test-Path -LiteralPath (Join-Path $PayloadDir 'WC_INSTALL') -PathType Container) {
-            Copy-Item -LiteralPath (Join-Path $PayloadDir 'WC_INSTALL') -Destination $wcDst -Recurse
-        }
-    } finally {
-        if ($hasSavedWc -and (Test-Path -LiteralPath $savedWc)) {
-            if (-not (Test-Path -LiteralPath $wcDst)) { New-Item -ItemType Directory -Force -Path $wcDst | Out-Null }
-            Get-ChildItem -LiteralPath $savedWc -Force | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $wcDst $_.Name) -Recurse -Force
-            }
-            Remove-Item -LiteralPath $savedWc -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        foreach ($item in @(Get-ChildItem -LiteralPath $src -Force)) { Copy-Item -LiteralPath $item.FullName -Destination $dst -Recurse -Force }
+        if ($kept.Count -gt 0) { Write-Ok ("{0} 기존 설정 유지: {1}" -f $name, ($kept -join ', ')) }
     }
     Get-ChildItem -LiteralPath $cpDst,$aaDst,$wcDst -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Write-Ok "파일 복사 완료"
