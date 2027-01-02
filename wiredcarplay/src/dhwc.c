@@ -3364,6 +3364,8 @@ int main(int argc, char **argv)
             auth_only_opt = 1;
         } else if (strcmp(argv[i], "--bt-audio") == 0) {
             bt_audio_opt = 1;
+        } else if (strcmp(argv[i], "--bt-audio-all") == 0) {
+            bt_audio_opt = 2;
         } else if (strcmp(argv[i], "--no-xwin") == 0) {
             no_xwin = 1;
             g_video_shown = 1;
@@ -3395,8 +3397,8 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.18 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
-           disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
+    wc_log("dhwc starting (R1.4.19 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
+           disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt, bt_audio_opt);
     probe_host_capabilities();
 
     wc_mfi_t mfi;

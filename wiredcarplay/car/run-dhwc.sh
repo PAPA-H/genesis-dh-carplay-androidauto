@@ -43,7 +43,8 @@ load_conf() {
 }
 load_conf "$D/wc.conf"
 load_conf /navi/WC_INSTALL/wc.conf
-# Default: sound, Siri and calls stay on the car's Bluetooth (the stock system opens the microphone by itself)
+# Default (1): split audio - music/Siri/calls stay on car Bluetooth, navigation guidance (AltAudio 101) mixes via stock navi (plughw:0,0 + 0x70).
+# WC_BT_AUDIO=2: All-BT fallback (even navigation guidance stays on Bluetooth). WC_BT_AUDIO=0: All-USB audio.
 WC_BT_AUDIO=${WC_BT_AUDIO:-1}
 
 # Apply WC_CLUSTER_MEDIA AFTER wc.conf is loaded (fixed config load ordering!)
@@ -218,14 +219,16 @@ if [ -n "$AMP_PID" ] && [ -r "/proc/$AMP_PID/status" ]; then
   AMP_CREDS=$(awk '/^(Uid|Groups|CapEff):/{gsub(/[ \t]+/," "); printf "%s; ", $0}' "/proc/$AMP_PID/status" 2>/dev/null)
 fi
 BUS_LS=$(ls -ld /run/udev /dev/.udev /dev/bus/usb/002 /proc/bus/usb/002 /proc/dh_usb_port_reset 2>/dev/null | tr '\n' '|' )
-echo "$(date) run-dhwc R1.4.18: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
+echo "$(date) run-dhwc R1.4.19: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
 
 rm -f "$FIFO" 2>/dev/null
 mkfifo -m 0600 "$FIFO" 2>/dev/null || true
 
 # Launch dh-ui.py in dedicated 'wc' mode (skip overlay/touch grab when WC_AUTH_ONLY=1)
+UI_BT=0
+[ "${WC_BT_AUDIO:-1}" != "0" ] && UI_BT=1
 if [ "${WC_AUTH_ONLY:-0}" != "1" ] && [ -x /usr/bin/python ] && [ -f "$D/dh-ui.py" ]; then
-  /usr/bin/python "$D/dh-ui.py" wc $$ "$FIFO" "$TOUCH_DEV" 1280 720 "$D/dh-ui.log" "$LOG" "${WC_BT_AUDIO:-0}" </dev/null >/dev/null 2>&1 &
+  /usr/bin/python "$D/dh-ui.py" wc $$ "$FIFO" "$TOUCH_DEV" 1280 720 "$D/dh-ui.log" "$LOG" "$UI_BT" </dev/null >/dev/null 2>&1 &
   UIPID=$!
 fi
 
@@ -237,13 +240,15 @@ VID_CMD=""
 AUD_CMD=""
 MIX_CMD=""
 MIC_CMD=""
-# The player is set up in both modes: it only starts when the iPhone really opens a sound stream over USB
-[ -x /rw_data/dhcp/cp-audio.sh ] && AUD_CMD="/rw_data/dhcp/cp-audio.sh"
-if [ -x /usr/bin/python ] && [ ! -e "$D/disable-mix" ] && [ ! -e /navi/WC_INSTALL/disable-mix ]; then
-  if [ -x /rw_data/dhcp/aa-mix.py ]; then
-    MIX_CMD="/usr/bin/python /rw_data/dhcp/aa-mix.py"
-  elif [ -x /rw_data/aahu/aa-mix.py ]; then
-    MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
+# Set up stock navi speaker mix (plughw:0,0 + 0x70) for Split (1: AltAudio navi guidance) and All-USB (0); skip only in All-BT (2)
+if [ "${WC_BT_AUDIO:-1}" != "2" ]; then
+  [ -x /rw_data/dhcp/cp-audio.sh ] && AUD_CMD="/rw_data/dhcp/cp-audio.sh"
+  if [ -x /usr/bin/python ] && [ ! -e "$D/disable-mix" ] && [ ! -e /navi/WC_INSTALL/disable-mix ]; then
+    if [ -x /rw_data/dhcp/aa-mix.py ]; then
+      MIX_CMD="/usr/bin/python /rw_data/dhcp/aa-mix.py"
+    elif [ -x /rw_data/aahu/aa-mix.py ]; then
+      MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
+    fi
   fi
 fi
 if [ "$WC_BT_AUDIO" = "0" ] && [ "${WC_MIC:-1}" != "0" ]; then
@@ -259,7 +264,8 @@ echo $$ > /tmp/dhwc-active
 set -- -p "${WC_DPI:-180}" -s /tmp/dhwc-status.txt -m "$D/mfi" -l "$D/lockdown" -P "$FIFO"
 [ "${WC_PROBE_I2C:-1}" != "0" ] && set -- --probe-i2c "$@"
 [ "${WC_AUTH_ONLY:-0}" = "1" ] && set -- --auth-only "$@"
-[ "${WC_BT_AUDIO:-0}" = "1" ] && set -- --bt-audio "$@"
+[ "${WC_BT_AUDIO:-1}" = "1" ] && set -- --bt-audio "$@"
+[ "${WC_BT_AUDIO:-1}" = "2" ] && set -- --bt-audio-all "$@"
 [ -n "$VID_CMD" ] && set -- "$@" -V "$VID_CMD"
 [ -n "$AUD_CMD" ] && set -- "$@" -A "$AUD_CMD"
 [ -n "$MIX_CMD" ] && set -- "$@" -X "$MIX_CMD"

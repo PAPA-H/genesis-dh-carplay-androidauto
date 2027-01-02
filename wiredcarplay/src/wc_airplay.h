@@ -50,7 +50,7 @@ typedef void (*wc_ap_mic_ctl_fn)(void *ctx, int enable, int sample_rate);
 typedef struct {
     int width, height, fps, dpi;
     int night_mode;
-    int bt_audio_only;  /* 1 = R1.4.14 audio part of /info: the iPhone kept its Bluetooth sound with it */
+    int bt_audio_only;  /* 0=All-USB, 1=Split (BT music/calls/Siri + USB type=101 navi guidance), 2=All-BT */
     int encrypted;
     int event_open;     /* 1 = dedicated :7001 TCP socket is connected (NEVER fallback to :7000!) */
 
@@ -96,6 +96,8 @@ typedef struct {
     int aud_ct;       /* 1 = LPCM */
     int aud_sr;
     int aud_ch;       /* channels of the PCM handed to audio_fn */
+    uint64_t aud_type;
+    uint32_t bt_sup_cnt;
     uint8_t aud_chacha_key[32];
     uint32_t aud_pkt_cnt;
     uint64_t alt_audio_until_ms; /* Priority window while type=101 nav/alert audio is active */
