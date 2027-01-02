@@ -276,15 +276,13 @@ if touch /rw_data/home/meego/upgrade_pass 2>/dev/null; then
   # The stock UI shows "update completed" on EVERY boot while this file exists, and after this restore nothing
   # of ours is left to remove it. It stays 15 s for the stock UI to read. Only an empty file is ours: the
   # stock updater writes a date into its own.
-  (
-    trap - EXIT INT TERM
-    trap '' HUP
-    sleep 15
-    if [ -f /rw_data/home/meego/upgrade_pass ] && [ ! -s /rw_data/home/meego/upgrade_pass ]; then
-      rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null
-      sync
-    fi
-  ) </dev/null >/dev/null 2>&1 &
+  # In a session of its own and deaf to HUP/INT/TERM, so that it outlives this script whoever ends it.
+  _PASS_RM='trap "" HUP INT TERM; sleep 15; F=/rw_data/home/meego/upgrade_pass; [ -f "$F" ] && [ ! -s "$F" ] && rm -f "$F" && sync'
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh -c "$_PASS_RM" </dev/null >/dev/null 2>&1 &
+  else
+    sh -c "$_PASS_RM" </dev/null >/dev/null 2>&1 &
+  fi
 fi
 
 # 8. Show green completion banner on X11 (AppCamera-safe)
