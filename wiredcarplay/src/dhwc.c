@@ -1804,6 +1804,8 @@ typedef struct {
     int cp_start_sent_flag;
     int cp_start_acked_flag;
     int cp_no_syn_warned;
+    uint64_t cp_start_last_ms;   /* published copies of the iAP2 thread's 0x4301 state */
+    int cp_start_repeated;
     int pending_req_ui;
     volatile int mic_want;
     volatile int active;
@@ -1811,6 +1813,84 @@ typedef struct {
 } live_sess_t;
 
 static live_sess_t *g_sess = NULL;
+
+/* ---------- Self-recovery when the iPhone does not open AirPlay ----------
+ * An iPhone can accept 0x4301 and still never connect to :7000; then nothing but a new CarPlay mode request
+ * helps (DiPlay #907 does the same). Each new attempt also presents us differently, so one plug-in tries all:
+ *   0 = as it last worked   1 = other version/feature values   2 = new identity   3 = new identity + other values
+ * The combination that reaches RECORD is stored and used first from then on. */
+#define CP_TRY_MAX 4
+typedef struct { unsigned gen; int v2; } cp_profile_t;
+static const char *cp_try_file = "/tmp/dhwc-cp-try";  /* survives the arbiter restarting dhwc during one drive */
+static int g_cp_try = -1;                             /* -1 = not loaded yet */
+
+static cp_profile_t cp_profile_of(cp_profile_t base, int step)
+{
+    cp_profile_t p;
+    p.v2 = (base.v2 ? 1 : 0) ^ (step & 1);
+    p.gen = (base.gen + (unsigned)(step >> 1)) & 0x7FU;
+    return p;
+}
+
+static cp_profile_t cp_profile_load(void)
+{
+    cp_profile_t p = { 0, 0 };
+    char path[320];
+    unsigned gen = 0;
+    int v2 = 0;
+    snprintf(path, sizeof path, "%s/cp_profile", lockdown_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return p;
+    if (fscanf(f, "%u %d", &gen, &v2) == 2 && gen < 128U) { p.gen = gen; p.v2 = v2 ? 1 : 0; }
+    fclose(f);
+    return p;
+}
+
+static void cp_profile_save(cp_profile_t p)
+{
+    cp_profile_t cur = cp_profile_load();
+    if (cur.gen == p.gen && cur.v2 == p.v2) return;
+    char path[320], tmp[332];
+    snprintf(path, sizeof path, "%s/cp_profile", lockdown_dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    int ok = fprintf(f, "%u %d\n", p.gen, p.v2) > 0;
+    if (fclose(f) != 0 || !ok || rename(tmp, path) != 0) unlink(tmp);
+}
+
+static void cp_try_set(int step)
+{
+    g_cp_try = step;
+    if (step <= 0) { unlink(cp_try_file); return; }
+    FILE *f = fopen(cp_try_file, "w");
+    if (!f) return;
+    fprintf(f, "%d\n", step);
+    fclose(f);
+}
+
+static int cp_try_get(void)
+{
+    if (g_cp_try < 0) {
+        int step = 0;
+        FILE *f = fopen(cp_try_file, "r");
+        if (f) { if (fscanf(f, "%d", &step) != 1) step = 0; fclose(f); }
+        g_cp_try = (step > 0 && step < CP_TRY_MAX) ? step : 0;
+    }
+    return g_cp_try;
+}
+
+/* Time for the next attempt? sent_ms = latest 0x4301; repeated = its one repeat already went out (or is not possible);
+ * closed_ms = since when :7000 is closed again after a handshake without RECORD (0 = open or never opened);
+ * unpaired = no pairing under this identity yet: the driver may still have to answer a question on the iPhone */
+static int cp_next_try_due(uint64_t now, uint64_t sent_ms, int repeated, int tx_ok, uint32_t hs_cnt,
+                           int ever_recorded, uint64_t closed_ms, int unpaired)
+{
+    if (ever_recorded || sent_ms == 0) return 0;
+    if (hs_cnt > 0) return closed_ms != 0 && now - closed_ms >= (unpaired ? 20000ULL : 10000ULL);
+    if (repeated && tx_ok && !unpaired) return now - sent_ms >= 8000ULL;
+    return now - sent_ms >= 30000ULL;
+}
 static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int live_ncm_usb_tx(void *ctx, const uint8_t *ntb, size_t len)
@@ -1918,9 +1998,9 @@ static void live_ncm_tcp_evt(void *ctx, int conn_id, uint16_t dport, int is_open
     live_sess_t *s = (live_sess_t *)ctx;
     if (s->ctrl_conn_id == conn_id) {
         if (is_open) {
-            const char *creq =
-                "GET /ctrl-int/1/connect?deviceid=02:44:48:20:15:01&port=7000 HTTP/1.1\r\n"
-                "Host: carplay.local\r\nContent-Length: 0\r\n\r\n";
+            char creq[192];
+            snprintf(creq, sizeof creq, "GET /ctrl-int/1/connect?deviceid=%s&port=7000 HTTP/1.1\r\n"
+                     "Host: carplay.local\r\nContent-Length: 0\r\n\r\n", s->ap.hap.acc_dev);
             wc_log("CarPlay ctrl outbound connected (port=%u) -> sending /ctrl-int/1/connect", dport);
             wc_ncm_tcp_send(&s->ncm, conn_id, (const uint8_t *)creq, strlen(creq));
         } else {
@@ -2136,7 +2216,8 @@ static void *iap2_control_thread(void *arg)
         char link_id[18];
         const uint8_t *lm = s->ncm.local_mac;
         snprintf(link_id, sizeof link_id, "%02x:%02x:%02x:%02x:%02x:%02x", lm[0], lm[1], lm[2], lm[3], lm[4], lm[5]);
-        wc_iap2_set_wired_identity(&s->iap2, link_id, s->ap.hap.acc_ltpk, WC_AIRPLAY_SRCVERS);
+        wc_iap2_set_wired_identity(&s->iap2, link_id, s->ap.hap.acc_ltpk, s->ap.hap.srcvers);
+        s->iap2.acc_gen = s->ap.hap.gen;
 
         int carkit_port = 0, carkit_ssl = 0;
         if (wc_lockdown_start_carkit(&s->mux, lockdown_dir, s->serial, &carkit_port, &carkit_ssl) != 0) {
@@ -2193,6 +2274,8 @@ static void *iap2_control_thread(void *arg)
             pthread_mutex_lock(&g_sess_lock);
             s->cp_start_sent_flag = (s->iap2.cp_start_sent_ms != 0) ? 1 : 0;
             s->cp_start_acked_flag = s->iap2.cp_start_acked;
+            s->cp_start_last_ms = s->iap2.cp_start_sent_ms;
+            s->cp_start_repeated = s->iap2.cp_start_resent;
             link_open_ms = s->ncm.tx_open_ms;
             /* A SYN from before the link opened got no answer, so it does not count as an attempt */
             snap_rtsp = s->ncm.rtsp_hs_cnt > 0 || (link_open_ms != 0 && s->ncm.rtsp_syn_ms >= link_open_ms);
@@ -2713,6 +2796,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
     } else if (!bringup_theft && wc_mfi_is_ready(mfi) && claimed_ctrl && claimed_data && alt_ok) {
         /* Live Userspace CDC-NCM + IPv6 + mDNS + AirPlay + usbmux/iAP2 HUD Session */
         live_sess_t *sess = calloc(1, sizeof *sess);
+        cp_profile_t cp_prof = { 0, 0 };
         if (sess) {
             sess->h = h;
             sess->cfg = cfg;
@@ -2738,6 +2822,14 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             sess->ncm.ctrl_srv_ctx = sess;
             wc_airplay_init(&sess->ap, disp_w, disp_h, disp_fps, disp_dpi, mfi,
                             live_ap_tx, sess, live_video_cb, NULL, live_audio_cb, &sess->ap.aud_sr);
+            char link_id[18];
+            snprintf(link_id, sizeof link_id, "%02x:%02x:%02x:%02x:%02x:%02x", link_mac[0], link_mac[1], link_mac[2],
+                     link_mac[3], link_mac[4], link_mac[5]);
+            cp_prof = cp_profile_of(cp_profile_load(), cp_try_get());
+            wc_hap_set_profile(&sess->ap.hap, cp_prof.gen, cp_prof.v2, link_id);
+            wc_log("CarPlay attempt %d/%d: identity #%u pi=..%s deviceID=%s srcvers=%s features=0x%llx",
+                   cp_try_get() + 1, CP_TRY_MAX, cp_prof.gen, sess->ap.hap.acc_pi + 32, sess->ap.hap.acc_dev,
+                   sess->ap.hap.srcvers, (unsigned long long)sess->ap.hap.features);
             if (wc_airplay_set_store_dir(&sess->ap, lockdown_dir) != 0) {
                 wc_log("ERROR: HAP identity store bind failed (%s) -> aborting session to prevent key mismatch", lockdown_dir);
                 wc_airplay_free(&sess->ap);
@@ -2746,7 +2838,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             }
         }
         if (sess) {
-            wc_ncm_set_hap_identity(&sess->ncm, sess->ap.hap.acc_ltpk, WC_HAP_ACC_PI);
+            wc_ncm_set_hap_identity(&sess->ncm, sess->ap.hap.acc_ltpk, sess->ap.hap.acc_pi);
+            snprintf(sess->ncm.hap_dev, sizeof sess->ncm.hap_dev, "%s", sess->ap.hap.acc_dev);
+            snprintf(sess->ncm.hap_srcvers, sizeof sess->ncm.hap_srcvers, "%s", sess->ap.hap.srcvers);
+            sess->ncm.hap_features = sess->ap.hap.features;
             sess->ap.event_tx_fn = live_ap_event_tx;
             sess->ap.event_tx_ctx = sess;
             sess->ap.udp_tx_fn = live_ap_udp_tx;
@@ -2795,6 +2890,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             int warned_no_ntb = 0;
             int in_err_logs = 0;
             int mdns_fail_streak = 0;
+            int cp_recorded = 0, cp_gave_up = 0;
+            uint64_t cp_closed_ms = 0;
             const char *exit_reason = "signal";
             uint8_t rxbuf[MAX_USB_BULK];
             size_t rx_used = 0;
@@ -2927,7 +3024,34 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     }
                 }
                 int streaming_now = sess->ap.streaming;
+                if (sess->rtsp_conn_id >= 0 || sess->ncm.rtsp_hs_cnt == 0) cp_closed_ms = 0;
+                else if (cp_closed_ms == 0) cp_closed_ms = now;
+                int cp_due = !cp_gave_up &&
+                    cp_next_try_due(now, sess->cp_start_last_ms, sess->cp_start_repeated, sess->ncm.tx_ok_cnt > 0,
+                                    sess->ncm.rtsp_hs_cnt, cp_recorded || streaming_now, cp_closed_ms,
+                                    sess->ap.hap.num_peers == 0);
+                uint32_t cp_hs = sess->ncm.rtsp_hs_cnt;
                 pthread_mutex_unlock(&g_sess_lock);
+                if (streaming_now && !cp_recorded) {
+                    cp_recorded = 1;
+                    wc_log("CarPlay attempt %d/%d WORKED (identity #%u srcvers=%s) -> used first from now on",
+                           cp_try_get() + 1, CP_TRY_MAX, cp_prof.gen, sess->ap.hap.srcvers);
+                    cp_profile_save(cp_prof);
+                    cp_try_set(0);
+                }
+                if (cp_due) {
+                    int next = cp_try_get() + 1;
+                    wc_log("CarPlay attempt %d/%d FAILED: %s", next, CP_TRY_MAX,
+                           cp_hs ? "iPhone closed :7000 before RECORD" : "iPhone never opened :7000");
+                    if (next < CP_TRY_MAX) {
+                        cp_try_set(next);
+                        exit_reason = "no_airplay";
+                        break;
+                    }
+                    cp_gave_up = 1;
+                    cp_try_set(0);
+                    wc_log("CarPlay: all %d attempts failed; staying connected until the next plug-in", CP_TRY_MAX);
+                }
                 if (first_rx_ms == 0 && sess->ncm.rx_ntb_cnt > 0) {
                     first_rx_ms = now;
                     tx_err_at_first_rx = sess->ncm.tx_err_cnt;
@@ -3060,7 +3184,10 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             int want_retry = (usb_lost ||
                               strcmp(exit_reason, "bulk_in_err_limit") == 0 ||
                               strcmp(exit_reason, "out_stalled") == 0);
-            if (want_retry && g_running && ++g_cfg_theft_retries <= 3) {
+            if (strcmp(exit_reason, "no_airplay") == 0 && g_running) {
+                wc_log("new CarPlay mode request with attempt %d/%d", cp_try_get() + 1, CP_TRY_MAX);
+                retry_without_replug = 2;
+            } else if (want_retry && g_running && ++g_cfg_theft_retries <= 3) {
                 wc_log("scheduling automatic session retry (%d/3, reason=%s) with clean handback",
                        g_cfg_theft_retries, exit_reason);
                 retry_without_replug = 2;
@@ -3259,7 +3386,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.12 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.13 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 
@@ -3320,6 +3447,7 @@ int main(int argc, char **argv)
                 /* Require >= 5s continuous USB absence (10 x 500ms) before re-arming! */
                 if (++absent_ticks >= 10) {
                     wc_log("direct iPhone unplugged (>=5s); resetting state for next connect");
+                    cp_try_set(0);
                     did_run = 0;
                     absent_ticks = 0;
                     g_last_apple_devnum = -1;

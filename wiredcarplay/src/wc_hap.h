@@ -11,11 +11,15 @@
 #define WC_HAP_ACC_ID   "02:44:48:20:15:01"
 /* v2: pairings made up to R1.4.10 were signed with the MAC as identifier. A phone that kept one would reject the
  * same key under a new identifier, so start with a new key; the old files stay for a rollback. */
-#define WC_HAP_IDENTITY_FILE "hap_identity2.bin"
-#define WC_HAP_PEERS_FILE    "hap_peers2.bin"
+#define WC_HAP_IDENTITY_BASE "hap_identity2"
+#define WC_HAP_PEERS_BASE    "hap_peers2"
 #define WC_HAP_ACC_PI   "e5f7a68d-7b0f-4305-984b-974f677a1500"
 /* AirPlay source version: must read the same in mDNS, RTSP Server, /info and iAP2 0x4301 */
 #define WC_AIRPLAY_SRCVERS "366.0"
+#define WC_CARPLAY_FEATURES_U64 0x0000006344000280ULL
+/* Second set of values, the one current receivers use (AllPlay, DiPlay, cars, EntryNav2) */
+#define WC_AIRPLAY_SRCVERS_V2   "950.7.1"
+#define WC_CARPLAY_FEATURES_V2  0x000000615653AEE2ULL
 #define WC_HAP_PIN      "3939"
 #define WC_HAP_MAX_PEERS 16
 #define WC_HAP_MAX_FRAME 1024
@@ -57,6 +61,14 @@ typedef struct {
 
 typedef struct {
     char store_dir[256];
+    /* How we present ourselves (wc_hap_set_profile): generation 0 is the built-in identity, every other one
+     * has its own key, pi and device id, so that the iPhone meets a car it has never paired with */
+    unsigned gen;
+    int values_v2;
+    char acc_pi[40];
+    char acc_dev[18];
+    const char *srcvers;
+    uint64_t features;
     uint8_t acc_seed[32];
     uint8_t acc_sk[64];   /* seed[32] || ltpk[32] */
     uint8_t acc_ltpk[32];
@@ -103,6 +115,8 @@ int  wc_tlv8_put(wc_buf_t *b, uint8_t tag, const uint8_t *val, size_t vlen);
 /* Lifecycle & connection reset */
 int  wc_hap_init(wc_hap_t *h, const char *store_dir, mbedtls_ctr_drbg_context *drbg);
 int  wc_hap_bind_store(wc_hap_t *h, const char *store_dir);
+/* Call after init and before wc_hap_bind_store. link_id: our MAC on the NCM link, used as device id with v2. */
+void wc_hap_set_profile(wc_hap_t *h, unsigned gen, int values_v2, const char *link_id);
 void wc_hap_free(wc_hap_t *h);
 void wc_hap_reset_ctrl_conn(wc_hap_t *h);
 void wc_hap_reset_event_conn(wc_hap_t *h);

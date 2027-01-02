@@ -201,7 +201,8 @@ static int send_ident_info(wc_iap2_t *st, int level)
     const char *name  = "Genesis DH";
     const char *model = "DIS 2.0";
     const char *mfr   = "Hyundai";
-    const char *ser   = "DH2015CARPLAY01";
+    char ser[24];
+    snprintf(ser, sizeof ser, "DH2015CARPLAY%02u", 1U + st->acc_gen);
     const char *fw    = "1.4.0";
     const char *hw    = "DH92";
     const char *lang  = "ko";

@@ -452,14 +452,18 @@ static int send_mdns_svc(wc_ncm_t *n, const char *svc_type, const char *inst_nam
     wr_be16(dns + o, 16); wr_be16(dns + o + 2, 0x8001); wr_be32(dns + o + 4, 120); o += 8;
     char devid[32], pk_txt[80], pi_txt[64];
     /* Same accessory id as /info deviceID; the link MAC itself is assigned by the iPhone */
-    snprintf(devid, sizeof devid, "deviceid=%s", WC_HAP_ACC_ID);
+    snprintf(devid, sizeof devid, "deviceid=%s", n->hap_dev[0] ? n->hap_dev : WC_HAP_ACC_ID);
+    char feat_txt[40], ver_txt[32];
+    uint64_t feat = n->hap_features ? n->hap_features : WC_CARPLAY_FEATURES_U64;
+    snprintf(feat_txt, sizeof feat_txt, "features=0x%08x,0x%x", (unsigned)(feat & 0xFFFFFFFFU), (unsigned)(feat >> 32));
+    snprintf(ver_txt, sizeof ver_txt, "srcvers=%s", n->hap_srcvers[0] ? n->hap_srcvers : WC_AIRPLAY_SRCVERS);
     const char *txts[8];
     int ntxt = 0;
     txts[ntxt++] = devid;
-    txts[ntxt++] = "features=0x44000280,0x63";
+    txts[ntxt++] = feat_txt;
     txts[ntxt++] = "flags=0x4";
     txts[ntxt++] = "model=DH92,1";
-    txts[ntxt++] = "srcvers=" WC_AIRPLAY_SRCVERS;
+    txts[ntxt++] = ver_txt;
     txts[ntxt++] = "vv=2";
     if (n->has_hap_pk) {
         int po = snprintf(pk_txt, sizeof pk_txt, "pk=");

@@ -38,6 +38,7 @@ typedef struct {
     uint8_t usb_mux_if;
     char acc_id[24];        /* 0x4301 pid 3: our MAC on the iPhone's NCM link (iMACAddress) */
     char acc_pk_hex[65];    /* 0x4301 pid 4: HAP Ed25519 public key, lower-case hex */
+    unsigned acc_gen;       /* identity generation: part of the serial number in IdentificationInformation */
     char acc_srcvers[16];   /* 0x4301 pid 5: same as /info sourceVersion */
     int cp_start_avail;
     uint64_t cp_start_sent_ms;

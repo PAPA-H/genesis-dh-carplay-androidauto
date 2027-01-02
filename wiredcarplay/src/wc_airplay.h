@@ -15,7 +15,6 @@
  * bit7 Screen + bit9 Audio + bit26 MFi + bit30 UnifiedMediaControl +
  * bit32 IsCarPlay + bit33 VideoPlayQueue/CarPlay + bit37 CarPlayControl +
  * bit38 SupportsCoreUtilsPairingAndEncryption (bit14 FairPlay intentionally OFF!) */
-#define WC_CARPLAY_FEATURES_U64 0x0000006344000280ULL
 
 typedef enum {
     WC_CIPHER_NONE = 0,

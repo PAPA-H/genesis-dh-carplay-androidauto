@@ -746,12 +746,12 @@ static int rtsp_send_status_ex(wc_airplay_t *ap, int is_event, int is_http, int 
         "%s%s%s"
         "%s"
         "Content-Length: %u\r\n"
-        "Server: AirTunes/" WC_AIRPLAY_SRCVERS "\r\n\r\n",
+        "Server: AirTunes/%s\r\n\r\n",
         is_http ? "HTTP/1.1" : "RTSP/1.0", code, reason,
         (cseq && cseq[0]) ? "CSeq: " : "", (cseq && cseq[0]) ? cseq : "", (cseq && cseq[0]) ? "\r\n" : "",
         (ctype && ctype[0]) ? "Content-Type: " : "", (ctype && ctype[0]) ? ctype : "", (ctype && ctype[0]) ? "\r\n" : "",
         extra_hdr ? extra_hdr : "",
-        (unsigned)blen);
+        (unsigned)blen, ap->hap.srcvers);
     if (hn <= 0 || (size_t)hn >= sizeof hdr) return -1;
 
     wc_buf_t pkt = { NULL, 0, 0 };
@@ -947,14 +947,14 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     /* Top-level /info dictionary (includes real Ed25519 pk, pi, vv, initialModes & modes) */
     int tk[24], tv[24];
     int tc = 0;
-    tk[tc] = bpw_str(&w, "deviceID");        tv[tc++] = bpw_str(&w, WC_HAP_ACC_ID);
-    tk[tc] = bpw_str(&w, "features");        tv[tc++] = bpw_uint(&w, WC_CARPLAY_FEATURES_U64);
+    tk[tc] = bpw_str(&w, "deviceID");        tv[tc++] = bpw_str(&w, ap->hap.acc_dev);
+    tk[tc] = bpw_str(&w, "features");        tv[tc++] = bpw_uint(&w, ap->hap.features);
     tk[tc] = bpw_str(&w, "statusFlags");     tv[tc++] = bpw_uint(&w, 0x04);
     tk[tc] = bpw_str(&w, "vv");              tv[tc++] = bpw_uint(&w, 2);
     tk[tc] = bpw_str(&w, "pk");              tv[tc++] = bpw_data(&w, ap->hap.acc_ltpk, 32);
-    tk[tc] = bpw_str(&w, "pi");              tv[tc++] = bpw_str(&w, WC_HAP_ACC_PI);
+    tk[tc] = bpw_str(&w, "pi");              tv[tc++] = bpw_str(&w, ap->hap.acc_pi);
     tk[tc] = bpw_str(&w, "protocolVersion"); tv[tc++] = bpw_str(&w, "1.1");
-    tk[tc] = bpw_str(&w, "sourceVersion");   tv[tc++] = bpw_str(&w, WC_AIRPLAY_SRCVERS);
+    tk[tc] = bpw_str(&w, "sourceVersion");   tv[tc++] = bpw_str(&w, ap->hap.srcvers);
     tk[tc] = bpw_str(&w, "name");            tv[tc++] = bpw_str(&w, "Genesis DH");
     tk[tc] = bpw_str(&w, "model");           tv[tc++] = bpw_str(&w, "DH92,1");
     tk[tc] = bpw_str(&w, "manufacturer");    tv[tc++] = bpw_str(&w, "Hyundai");
@@ -973,7 +973,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     if (bpw_finish(&w, top) == 0) {
         wc_log("AirPlay RTSP GET /info -> bplist00 (%uB, %dx%d@%dfps, features=0x%" PRIx64 ", hap=%d, bt_only=%d)",
                (unsigned)w.body.n, ap->width, ap->height, ap->fps,
-               WC_CARPLAY_FEATURES_U64, ap->hap.verified, ap->bt_audio_only);
+               ap->hap.features, ap->hap.verified, ap->bt_audio_only);
         rc = rtsp_send_resp(ap, is_event, is_http, cseq, "application/x-apple-binary-plist", w.body.p, w.body.n);
     }
     bpw_free(&w);

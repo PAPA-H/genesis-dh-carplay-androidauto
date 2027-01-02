@@ -78,6 +78,9 @@ typedef struct {
     int has_hap_pk;
     uint8_t hap_pk[32];
     char hap_pi[48];
+    char hap_dev[24];       /* mDNS deviceid / srcvers / features; empty or 0 = built-in values */
+    char hap_srcvers[16];
+    uint64_t hap_features;
 
     wc_tcp_conn_t conns[WC_NCM_MAX_TCP];
 
