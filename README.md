@@ -44,6 +44,7 @@
 
 ### 1단계. 패치 파일 내려받기
 * 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.4.18.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+  * 정식 릴리즈는 `R1.4.18`이고, `Code` → `Download ZIP`으로 받는 `main` 소스는 `R1.4.20`입니다. `R1.4.20`은 PC 시험만 통과했고 **실차 확인 전**입니다.
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -93,7 +94,10 @@
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
 | 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 켜기 (선택) | 기본 꺼짐 *(순정 BT↔iPod HUD 아이콘 반복 방지)* — 필요 시 SD `AA_INSTALL` 또는 `CP_INSTALL`에 빈 파일 `enable-cluster-media` 추가 |
-| 유선 네이티브 CarPlay (`WC_INSTALL` · `dhwc`) 활성화 (Phase 1 진단·준비) | 기본 비활성 *(순정 iPod 보호)* — SD `WC_INSTALL`에 빈 파일 `enable` 추가 시 직결 아이폰(`05ac`) USB `wIndex=4` Config 6·커널·MFi 준비 점검 실행 *(필요 시 `wc.conf`에 `WC_PROBE_I2C=1` 추가)* |
+| 유선 네이티브 CarPlay (`WC_INSTALL` · `dhwc`, 동글 없이 케이블 연결) 켜기 | 기본 꺼짐 *(순정 iPod 보호)* — SD `WC_INSTALL`에 빈 파일 `enable` 추가. 세부 설정은 `wc.conf.example`을 `wc.conf`로 복사해 사용 |
+| 유선 CarPlay 소리 경로 | `wc.conf`의 `WC_BT_AUDIO=1` *(기본값: 음악·Siri·통화 모두 차량 순정 블루투스, 아이폰 블루투스 연결 필요)* / `0` = USB 소리 *(실험, 차량 마이크는 무음)* |
+| 유선 CarPlay 길 안내 음성만 순정 내비 음성 채널로 내기 (실험, `R1.4.20`, 실차 미확인) | `wc.conf`에 `WC_NAV_SPLIT=1` *(기본 `0`, `WC_BT_AUDIO=1` 필요)*. 음악·Siri·통화는 블루투스 유지. 아이폰이 음악·Siri를 케이블로 옮기면 다음 연결부터 저절로 꺼지며, `2`로 바꾸면 다시 켜짐 |
+| 순정 블루링크 경로가 3G 음영에서 로컬 경로로 바뀌는 현상 완화 (실차 검증 필요) | `sd_patch\bluelink_fix\Apply-Bluelink-Fix.cmd` 실행 — 원리·설정·복원은 [`BLUELINK_FIX.md`](BLUELINK_FIX.md) |
 | 순정 내비 음성 볼륨 조절 메뉴(DIS 0.7초 길게 누르기) 끄기 / 플로팅 버튼 복원 | 끄기: `disable-vol-menu` / 플로팅 버튼 복원: `show-vol-btn` (SD `AA_INSTALL`·`CP_INSTALL`·`WC_INSTALL`) |
 | 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, `libdh-mixwin.so`로 `+0+0` 정규화 + 후방카메라 가드 내장, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
@@ -132,7 +136,7 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `aahu 2026-12-31 R1.3.0 (v8.6)` / `dhcp 2026-12-31 R1.3.0 (v8.6)` / `dhwc 2026-12-31 R1.3.0 (v8.6)`
+* **최신 버전**: `main` 소스 `R1.4.20 (v9.20)` · 정식 릴리즈 `R1.4.18 (v9.18)` *(AA·동글 CarPlay·유선 CarPlay 공통)*
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `WC_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `wiredcarplay/`(유선 네이티브 CarPlay `dhwc` 모듈형 C99 소스·빌드), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
@@ -149,7 +153,7 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `R1.1.0`)
+## ✅ 지금까지 개선된 내용 (`v1` → `R1.4.20`)
 
 ### 한눈에 보기 (`R1.1.0` 정식 릴리즈 현황)
 
@@ -167,6 +171,14 @@
 | 동글 없는 iPhone USB 미러링 (`imirror`) | USB 직결 + Valeria 720p 미러링 | ⚠️ iOS 16 이하 *(iOS 17/18 Apple USB 차단)* |
 
 ### 버전별 상세
+
+* **유선 CarPlay 실사용화 · 음성 블루투스 통일 · 휴대폰 내비 HUD 우선 (`R1.4.1` → `R1.4.20`)**:
+  * **`R1.4.20`** *(PC 시험만 통과, 실차 미확인)*: 유선 CarPlay 길 안내 음성만 순정 내비 채널로 내는 선택 기능(`WC_NAV_SPLIT=1`, 기본 꺼짐). `R1.4.19`의 주 오디오 "절대 금지" 선언을 되돌리고, 케이블로 온 음악·Siri를 버리지 않고 재생. CAN 연결 실패 시 터치가 끊길 수 있던 중복 닫기 수정
+  * **`R1.4.18`**: AA·CarPlay 중 휴대폰 내비가 항상 HUD 우선, 음성 버튼 누를 때 순정 화면 깜빡임 가림, 유선 CarPlay 길 안내 정보 요청 방식 개선
+  * **`R1.4.16`**: 세 모드의 음성인식을 차량 순정 블루투스 한 경로로 통일, 순정 음성인식 화면(`AppVR`) 숨김
+  * **`R1.4.15`**: 유선 CarPlay 터치·조그, Siri 종료 처리, SOS 화면 보호
+  * **`R1.4.4` ~ `R1.4.14`**: 유선 CarPlay 연결·화면 표시 안정화 *(`R1.4.14`부터 실차에서 화면 표시 확인)*, 부팅 때마다 뜨던 순정 "업데이트 완료" 팝업 제거
+  * **`R1.4.1` ~ `R1.4.3`**: 순정 블루링크 경로 변경 완화([`BLUELINK_FIX.md`](BLUELINK_FIX.md)), 안내 음량 표시 되돌아감 수정
 
 * **유선 네이티브 CarPlay 풀 스택 + 순정 HUD TBT·음악/재생목록 연동 (`R1.3.0` · 실물 아이폰 USB 벤치 검증 + Claude Opus · Codex `gpt-6-astra xhigh` 교차감사 P0 전량 수정)**:
   * **실물 아이폰(`05ac:12a8`) 벤치 검증 완료**: 노트북 USB 패스스루 환경에서 실제 아이폰에 `0xC0/0x52 wIndex=4` 전환(`cfg5`/`cfg6` 비-Valeria `usbmux + CDC-NCM` 노출) → `usbmux v2` → `lockdownd(62078)` Trust 페어링 + `TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384` → `StartService("com.apple.carkit.service")` → **6바이트 iAP2 Detect (`FF 55 02 00 EE 10`)** → `SYN`/`SYN+ACK` → `0xAA00 RequestAuthenticationCertificate` 수신까지 실물 아이폰으로 검증 완료.
