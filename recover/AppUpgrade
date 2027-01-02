@@ -273,6 +273,18 @@ rm -f /rw_data/home/meego/upgrade_fail 2>/dev/null || true
 if touch /rw_data/home/meego/upgrade_pass 2>/dev/null; then
   chown 500:500 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
   chmod 666 /rw_data/home/meego/upgrade_pass 2>/dev/null || true
+  # The stock UI shows "update completed" on EVERY boot while this file exists, and after this restore nothing
+  # of ours is left to remove it. It stays 15 s for the stock UI to read. Only an empty file is ours: the
+  # stock updater writes a date into its own.
+  (
+    trap - EXIT INT TERM
+    trap '' HUP
+    sleep 15
+    if [ -f /rw_data/home/meego/upgrade_pass ] && [ ! -s /rw_data/home/meego/upgrade_pass ]; then
+      rm -f /rw_data/home/meego/upgrade_pass 2>/dev/null
+      sync
+    fi
+  ) </dev/null >/dev/null 2>&1 &
 fi
 
 # 8. Show green completion banner on X11 (AppCamera-safe)
@@ -390,5 +402,5 @@ PYEOF
 
 log "=== Factory Stock Recovery COMPLETE - rebooting returns to 100% stock ==="
 restore_sd_ro
-show_banner "DH FACTORY STOCK RESTORED OK!" "All AA/CarPlay patch files removed. Please reboot."
+show_banner "DH FACTORY STOCK RESTORED OK!" "All AA/CarPlay patch files removed. Wait 30 s, then restart."
 exit 0
