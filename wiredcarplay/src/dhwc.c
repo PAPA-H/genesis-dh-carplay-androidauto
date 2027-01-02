@@ -38,7 +38,6 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
-#include <sys/ioctl.h>
 #include <sys/prctl.h>
 
 extern char **environ;
@@ -615,7 +614,6 @@ static void *vid_writer_thread(void *arg)
     (void)arg;
     int first_drain_seen = 0;
     uint64_t total_written = 0;
-    uint64_t spawn_ms = 0;
 
     while (g_running) {
         vid_frame_t fr = { NULL, 0, 0, 0 };
@@ -661,7 +659,6 @@ static void *vid_writer_thread(void *arg)
             pipe_close(&g_vid);
             first_drain_seen = 0;
             total_written = 0;
-            spawn_ms = 0;
             continue;
         }
 
@@ -680,7 +677,6 @@ static void *vid_writer_thread(void *arg)
                 pthread_mutex_unlock(&g_vq_lock);
                 first_drain_seen = 0;
                 total_written = 0;
-                spawn_ms = wc_mono_ms();
             }
         }
 
@@ -716,16 +712,18 @@ static void *vid_writer_thread(void *arg)
                 off += (size_t)w;
                 total_written += (uint64_t)w;
                 last_prog_ms = wc_mono_ms();
-                if (!first_drain_seen && total_written > 262144ULL) first_drain_seen = 1;
+                /* Two full pipes written: the decoder really consumes. An empty pipe alone proves nothing,
+                 * fdsrc takes the small first frame before MixVideo/EMGD is ready. */
+                if (!first_drain_seen && total_written > 524288ULL) first_drain_seen = 1;
                 continue;
             }
             if (w < 0 && errno == EINTR) continue;
             if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 uint64_t now = wc_mono_ms();
-                /* Cold-start grace: 12s until decoder drains pipe once (MixVideo/EMGD init); 3s after steady! */
+                /* Cold-start grace: 12s without progress (MixVideo/EMGD init); 3s once steady. Measured from the
+                 * last progress, not from the spawn: a prewarmed decoder may get its first video much later. */
                 uint64_t limit_ms = first_drain_seen ? 3000ULL : 12000ULL;
-                uint64_t ref_ms = first_drain_seen ? last_prog_ms : (spawn_ms ? spawn_ms : last_prog_ms);
-                if (now >= ref_ms && (now - ref_ms >= limit_ms)) {
+                if (now - last_prog_ms >= limit_ms) {
                     sink_stalled = 1;
                     break;
                 }
@@ -747,13 +745,6 @@ static void *vid_writer_thread(void *arg)
         }
         free(fr.data);
 
-        if (!aborted_hide && !sink_dead && !sink_stalled && !first_drain_seen && g_vid.fd >= 0) {
-            int qbytes = -1;
-            if (ioctl(g_vid.fd, FIONREAD, &qbytes) == 0 && qbytes == 0) {
-                first_drain_seen = 1;
-            }
-        }
-
         if (aborted_hide) {
             pthread_mutex_lock(&g_vq_lock);
             g_vid_active_pid = -1;
@@ -762,7 +753,6 @@ static void *vid_writer_thread(void *arg)
             pipe_close(&g_vid);
             first_drain_seen = 0;
             total_written = 0;
-            spawn_ms = 0;
         } else if (sink_dead || sink_stalled) {
             pthread_mutex_lock(&g_vq_lock);
             int still_shown = (g_video_shown && !g_vid_hide_req && fr.gen == g_vid_gen);
@@ -785,7 +775,6 @@ static void *vid_writer_thread(void *arg)
             pthread_mutex_unlock(&g_vid.lock);
             first_drain_seen = 0;
             total_written = 0;
-            spawn_ms = 0;
             g_need_kf = 1;
         } else {
             pthread_mutex_lock(&g_vid.lock);
@@ -865,7 +854,7 @@ static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
 {
     *cam_up_o = 0; *host_up_o = 0; *block_raise_o = 0;
     *video_o = 0; *vid_view_o = 0; *vid_top_o = 0;
-    int full_holds = 0;
+    int full_holds = 0, popup_holds = 0;
     snprintf(g_xw_top, sizeof g_xw_top, "-");
     wc_xid_t rr = 0, rp = 0, *kids = NULL;
     unsigned nk = 0;
@@ -915,16 +904,17 @@ static int xwin_scan_once(const wc_x11_t *xf, void *dpy, wc_xid_t root,
             if (!has_cls || ((!rc || !rc[0]) && (!rn || !rn[0]))) holds = 1;
             /* Children come bottom to top: a phone/standby window left mapped UNDER this one is not visible */
             full_holds = holds;
+            popup_holds = 0;
             snprintf(g_xw_top, sizeof g_xw_top, "%s", (rc && rc[0]) ? rc : (rn && rn[0]) ? rn : "unnamed");
         } else if (holds) {
-            *block_raise_o = 1;
+            popup_holds = 1;
         }
         if (has_cls) {
             if (ch.res_name) xf->xfree(ch.res_name);
             if (ch.res_class) xf->xfree(ch.res_class);
         }
     }
-    if (full_holds) *block_raise_o = 1;
+    if (full_holds || popup_holds) *block_raise_o = 1;
     xf->xfree(kids);
     return 0;
 }
@@ -3269,7 +3259,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.11 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.12 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 
