@@ -17,6 +17,7 @@ typedef struct {
     int cp_type;
     char road_hex[256];
     char cue_hex[256];
+    int index;              /* number of this maneuver in the route (the table is a ring) */
 } wc_iap2_man_t;
 
 typedef struct {
@@ -45,6 +46,15 @@ typedef struct {
     uint8_t cp_start_seq;
     int cp_start_acked;
     int cp_start_resent;
+
+    /* Route guidance subscription: 0x5200 has no reply, so it is repeated until real guidance data arrives */
+    uint64_t rg_sub_ms;     /* time of the last 0x5200 */
+    int rg_sub_cnt;         /* how many were sent */
+    int rg_data;            /* 1 = the iPhone has sent a route state, a maneuver or the source information */
+    int rg_src_ok;          /* -1 unknown, 0 = the navigation app gives no route guidance, 1 = it does */
+    char rg_src[64];        /* name of the navigation app */
+    unsigned rg_msgs;       /* 0x5201 + 0x5202 received (the first ones are logged in full) */
+    unsigned np_msgs;       /* now playing updates of this session (log limit) */
 
     /* HUD RouteGuidance join state (0x5200..0x5203) */
     int rg_state;
@@ -87,6 +97,9 @@ void wc_iap2_set_wired_identity(wc_iap2_t *st, const char *dev_id, const uint8_t
  * 10s if it was open before (the iPhone's own ~7s of connection attempts must be over) */
 int wc_iap2_cp_resend_due(uint64_t now_ms, uint64_t sent_ms, uint64_t link_open_ms, int resent, int syn_seen);
 uint8_t wc_iap2_cksum(const uint8_t *buf, size_t len);
+
+/* Repeat StartRouteGuidanceUpdates (0x5200) when due; call about 4 times a second from the thread that owns the link */
+int wc_iap2_rg_tick(wc_iap2_t *st, uint64_t now_ms);
 
 /* Initiate iAP2 Link SYN (0xFF 0x5A) */
 int wc_iap2_send_syn(wc_iap2_t *st);

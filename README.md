@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.4.16`)
+# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.4.18`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -43,7 +43,7 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.4.16.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.4.18.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -71,7 +71,7 @@
 * **아이폰 (CarPlay · 무선 — 순정 블루투스 직결 권장)**: **CarLinkit CPC200-CCPA** 동글을 차 USB에 꽂고 아이폰 블루투스/CarPlay 연결.
   * **🎙️ 아이폰 권장 설정 (`DHCP_BT_AUDIO=1`)**: SD카드 `CP_INSTALL\dhcp.conf` 파일에 **`DHCP_BT_AUDIO=1`** 한 줄을 넣고 아이폰을 차량 순정 블루투스에 직결(오디오 소스 BT)하면, **차량 순정 HFP 마이크(통화·Siri 완벽 동작)·순정 스피커·물리 볼륨 노브·핸들 버튼**을 에코 없이 가장 안정적으로 사용할 수 있습니다. *(구형 동글 펌웨어 `2022.04`에서도 Siri 마이크 정상 동작!)*
 * **음성인식 (Siri / Google 어시스턴트) — 휴대폰 블루투스 연결 필수 (`R1.4.16`)**:
-  * **핸들 음성인식 버튼** 또는 **DIS `BACK` 0.65초 길게 누르기**: 세 모드 모두 차량 순정 블루투스 핸즈프리로 음성인식을 시작합니다. 휴대폰이 블루투스로 연결돼 있지 않으면 안내가 표시됩니다. *(Android Auto와 유선 CarPlay에서의 동작은 아직 실차 미확인)*
+  * **핸들 음성인식 버튼** 또는 **DIS `BACK` 0.65초 길게 누르기**: 세 모드 모두 차량 순정 블루투스 핸즈프리로 음성인식을 시작합니다. 휴대폰이 블루투스로 연결돼 있지 않으면 안내가 표시됩니다. *(유선 CarPlay에서 실차 확인, Android Auto는 아직 실차 미확인)*
   * **순정 음성인식·경로검색 화면(`AppVR`)은 표시되지 않습니다.** 다시 쓰려면 SD카드 최상위에 빈 파일 `enable-stock-vr`를 넣으세요. SOS·전화·후방카메라는 그대로입니다.
 * **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료. iOS 16 이하 지원 — iOS 17/18은 Apple USB Valeria 프로토콜 차단으로 CarLinkit 무선 CarPlay 사용을 권장합니다)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
@@ -88,6 +88,8 @@
 | AA·CarPlay 중 순정 내비 CPU 양보(`nice +10`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-navi-pause` |
 | AA·CarPlay 중 CPU-0 코어 고정(`sched_setaffinity`) 끄기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-cpu-pin` |
 | CarPlay HUD 길 안내 끄기 | `dhcp.conf`에 `DHCP_HUD=0` *(2023+ 동글 펌웨어 지원, 2022.04 구형은 미지원)* |
+| AA·CarPlay 중 순정 내비 경로를 HUD·계기판에 다시 표시 | 기본은 **휴대폰 내비가 항상 우선**입니다(순정 경로는 바로 지워짐, 순정 내비 자체와 스마트 크루즈 도로 정보는 계속 동작). 예전처럼 순정 경로를 우선하려면 SD `AA_INSTALL`·`CP_INSTALL`·`WC_INSTALL` 중 한 곳에 빈 파일 `enable-stock-navi-hud` |
+| 음성인식 중 순정 화면 가림(깜빡임 방지) 끄기 | 해당 모드의 SD 폴더에 빈 파일 `disable-voice-veil` |
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
 | 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 켜기 (선택) | 기본 꺼짐 *(순정 BT↔iPod HUD 아이콘 반복 방지)* — 필요 시 SD `AA_INSTALL` 또는 `CP_INSTALL`에 빈 파일 `enable-cluster-media` 추가 |

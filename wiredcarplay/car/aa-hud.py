@@ -13,8 +13,9 @@
 #   * Byte 7 = (bar_10 << 4) | km_tenths (bar_10 in 1..10; OFF = 0xF0).
 # - PERMANENT SAFETY DENYLIST: NEVER touches ADAS/SCC CAN IDs (0x00CA..0x00CE, 0x0197, 0x01CA),
 #   LgeDBus_NaviCANSendMsg, or LgeDBus_NaviSCCDateSend.
-# - PASSIVE APPNAVI SUPPRESSION: Yields 180s if stock AppNavi sends active route (b0 != 0x08/0x00);
-#   re-asserts AA arrow if stock AppNavi emits idle compass (b0 == 0x08) while AA is guiding.
+# - STOCK NAVI NEVER OWNS THE HUD while this helper runs (R1.4.18): every stock turn frame is answered at once with the
+#   phone's arrow, or with the stock "no route" frames when the phone is not guiding. AppNavi keeps running (smart cruise
+#   map data is not touched). An (empty) file enable-stock-navi-hud brings the old behaviour back: yield 180s.
 # - KILL-SWITCH: /rw_data/aahu/disable-hud OR /navi/AA_INSTALL/disable-hud disables all TX.
 
 import os, sys, time, select, signal, struct, fcntl, ctypes, binascii
@@ -69,6 +70,33 @@ MEDIA_PAUSE_CLEAR_S = 60.0
 OEM_SEARCH_PAUSE_S = 20.0
 INACTIVE_DEBOUNCE_S = 0.40
 HUD_TX_0115_PATH = '/tmp/dh-hud-tx-0115'
+HUD_PID_PATH = '/tmp/dh-hud-pid'
+STOCK_NAMES_PACE_S = 2.0
+
+def stock_navi_hud_allowed():
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/',
+              '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
+        if os.path.exists(d + 'enable-stock-navi-hud') or os.path.exists(d + 'enable-stock-navi-hud.txt'):
+            return True
+    return False
+
+def stock_route_0506(data):
+    # the idle frame has no distance and no time: FF FF FF <compass> FF FF xx xx
+    return len(data) == 8 and not (data[0] == '\xff' and data[1] == '\xff' and data[4] == '\xff' and data[5] == '\xff')
+
+def no_route_frames(idle_0115, compass):
+    # exactly what AppNavi sends without a route, with its last compass direction
+    f115 = idle_0115 or OFF_0115
+    cb = compass if (1 <= compass <= 0x31) else 0xFF
+    return ((0x0115, f115), (0x0123, OFF_0123), (0x0506, '\xff\xff\xff' + chr(cb) + '\xff\xff\x0f\x00'))
+
+def hud_helper_alive():
+    # asked by the icon filter of dh-ui.py: a running aa-hud.py answers the stock frames itself
+    try:
+        pid = int(open(HUD_PID_PATH).read().split()[0])
+        return 'aa-hud' in open('/proc/%d/cmdline' % pid).read()
+    except Exception:
+        return False
 
 def _hud_mono_time():
     try:
@@ -462,13 +490,14 @@ class CanRawSocket(object):
                 libc.close(sfd)
                 raise Exception('SIOCGIFINDEX(%s) failed' % iface)
             ifindex = struct.unpack_from('I', ifreq.raw, 16)[0]
-            # Filter RX strictly to standard data frames 0x0115 (TBT), 0x0506 (compass), 0x0114 (media source)
+            # Filter RX strictly to standard data frames 0x0115 (TBT), 0x0123 (turn bar), 0x0506 (compass), 0x0114 (media source)
             flt = ctypes.create_string_buffer(struct.pack(
-                '=IIIIII',
+                '=IIIIIIII',
                 0x0115, 0xC00007FF,
+                0x0123, 0xC00007FF,
                 0x0506, 0xC00007FF,
-                0x0114, 0xC00007FF), 24)
-            libc.setsockopt(sfd, SOL_CAN_RAW, CAN_RAW_FILTER, flt, 24)
+                0x0114, 0xC00007FF), 32)
+            libc.setsockopt(sfd, SOL_CAN_RAW, CAN_RAW_FILTER, flt, 32)
             # struct sockaddr_can (16 bytes on i386): sa_family(H), pad(H), can_ifindex(i), rx_id(I), tx_id(I)
             addr = ctypes.create_string_buffer(struct.pack('=HHiII', PF_CAN, 0, ifindex, 0, 0), 16)
             if libc.bind(sfd, addr, 16) < 0:
@@ -579,6 +608,12 @@ class HudTransmitter(object):
         self.media_yield_until = 0.0
         self.last_48f_frame = ''
         self._own_0115_ring = []
+        self.stock_allowed = stock_navi_hud_allowed()
+        self.idle_0115 = None
+        self.stock_beaten = 0
+        self.stock_beaten_ts = 0.0
+        self.stock_names_dirty = False
+        self.stock_names_ts = 0.0
 
         if hud_disabled():
             log('HUD TX disabled (kill-switch or AAHU_HUD_TX=0); observe-only mode')
@@ -634,6 +669,7 @@ class HudTransmitter(object):
         saw_idle_compass = False
         saw_idle_0506 = False
         restore_after_search = False
+        stock_route = False
         for _ in range(32):
             fr = self.can.recv_frame()
             if fr is None:
@@ -647,6 +683,12 @@ class HudTransmitter(object):
                 if dlc == 8 and ord(data[0]) == 0xFF and ord(data[1]) == 0xFF and ord(data[4]) == 0xFF and ord(data[5]) == 0xFF:
                     saw_idle_0506 = True
                     self.last_can_bytes.pop(0x0506, None)
+                elif dlc == 8 and not self.stock_allowed:
+                    stock_route = True
+                continue
+            if cid == 0x0123:
+                if dlc == 8 and data != OFF_0123 and not self.stock_allowed:
+                    stock_route = True
                 continue
             if cid == 0x0114 and dlc == 8:
                 b0 = ord(data[0])
@@ -672,8 +714,13 @@ class HudTransmitter(object):
                 continue
             if cid == 0x0115 and dlc >= 1:
                 b0 = ord(data[0])
+                if b0 not in (0x00, 0x08) and not self.stock_allowed:
+                    stock_route = True
+                    continue
                 if b0 == 0x08:
                     saw_idle_compass = True
+                    if dlc == 8:
+                        self.idle_0115 = data
                     self.oem_search_done = False
                     if self.oem_search_until > 0.0:
                         log('stock AppNavi search ended (0x0115 b0=0x08): restoring AA HUD')
@@ -729,6 +776,8 @@ class HudTransmitter(object):
                         self.last_can_bytes.pop(0x0506, None)
                         self.last_cantp_bytes.pop(('049b', 0xF0), None)
                         self.last_cantp_bytes.pop(('049b', 0xF4), None)
+        if stock_route:
+            self.beat_stock_navi()
         # Also release stock AppNavi holdoff if stock has been completely silent for >=15s (e.g. parked/cancelled)
         now_p = time.time()
         if self.stock_navi_until > 0.0 and self.last_stock_active_ts > 0.0 and (now_p - self.last_stock_active_ts >= 15.0):
@@ -755,6 +804,33 @@ class HudTransmitter(object):
                 self.send_can(0x0506, f506_live)
             if restore_after_search:
                 self.search_restore_cantp = True
+
+    def beat_stock_navi(self):
+        # AppNavi has just drawn its own route. It sends a frame only when something changes, so the last writer wins.
+        if hud_disabled():
+            return
+        now = time.time()
+        for cid in (0x0115, 0x0123, 0x0506):
+            self.last_can_bytes.pop(cid, None)
+        phone = self.tx_active and self.active_0115 is not None
+        if phone:
+            self.send_can(0x0115, self.active_0115)
+            if self.active_0123:
+                self.send_can(0x0123, self.active_0123)
+            if self.active_0506_params is not None:
+                dm, ht, ds = self.active_0506_params
+                self.send_can(0x0506, encode_dh_506(dm, ht, ds, self.oem_compass))
+            else:
+                self.send_can(*no_route_frames(None, self.oem_compass)[2])
+        else:
+            for cid, data in no_route_frames(self.idle_0115, self.oem_compass):
+                self.send_can(cid, data)
+        self.stock_names_dirty = True
+        self.stock_beaten += 1
+        if now - self.stock_beaten_ts >= 30.0 or now < self.stock_beaten_ts:
+            log('stock navi route kept off the HUD (%s shown, %d times so far)' % (
+                phone and 'phone route' or 'no route', self.stock_beaten))
+            self.stock_beaten_ts = now
 
     def can_tx_allowed(self):
         if hud_disabled():
@@ -941,6 +1017,20 @@ class HudTransmitter(object):
                 mtype, meters, dest_m, dest_sec, binascii.hexlify(f_0115), 1 if ok1 else 0,
                 binascii.hexlify(f_0123), 1 if ok2 else 0))
 
+    def tick_stock_names(self, now):
+        # road and destination names of the stock route (0x049B): replaced at most every 2 s
+        if (not self.stock_names_dirty) or hud_disabled() or 0.0 <= now - self.stock_names_ts < STOCK_NAMES_PACE_S:
+            return
+        self.stock_names_dirty = False
+        self.stock_names_ts = now
+        if self.tx_active and self.active_0115 is not None:
+            self.search_restore_cantp = True        # tick_f4_keepalive() sends both names of the phone again
+            if not self.last_dest_sent:
+                self.send_cantp_049b(0xF4, '\x00\x00', force=True)
+        else:
+            self.send_cantp_049b(0xF0, '\x00\x00', force=True)
+            self.send_cantp_049b(0xF4, '\x00\x00', force=True)
+
     def tick_f4_keepalive(self, now):
         if (not self.tx_active) or hud_disabled() or self._navi_yielded(now):
             return
@@ -1044,11 +1134,8 @@ class HudTransmitter(object):
         self.last_cantp_bytes.pop(('049b', 0xF0), None)
         self.last_cantp_bytes.pop(('049b', 0xF4), None)
         if self.can_tx_allowed():
-            self.send_can(0x0115, OFF_0115)
-            self.send_can(0x0123, OFF_0123)
-            cb = self.oem_compass if (1 <= self.oem_compass <= 0x31) else 0xFF
-            off_0506 = '\xff\xff\xff' + chr(cb) + '\xff\xff\x0f\x00'
-            self.send_can(0x0506, off_0506)
+            for cid, data in no_route_frames(self.idle_0115, self.oem_compass):
+                self.send_can(cid, data)
             self.send_cantp_049b(0xF0, '\x00\x00', force=True)
             self.send_cantp_049b(0xF4, '\x00\x00', force=True)
 
@@ -1091,6 +1178,15 @@ def main():
         pass
     log('starting aa-hud.py R1.1.0 (tx=%d media=%d)' % (
         0 if hud_disabled() else 1, 0 if cluster_media_disabled() else 1))
+    try:
+        if not os.path.exists(HUD_PID_PATH):
+            open(HUD_PID_PATH, 'a').close()
+            os.chmod(HUD_PID_PATH, 0x1b6)
+        fp = open(HUD_PID_PATH, 'w')
+        fp.write('%d\n' % os.getpid())
+        fp.close()
+    except Exception:
+        pass
     tx = HudTransmitter()
     nav_stopped = False
     have_turn = False
@@ -1140,6 +1236,7 @@ def main():
                 continue
             now = time.time()
             tx.poll_stock_navi()
+            tx.tick_stock_names(now)
             tx.tick_f4_keepalive(now)
             if tx.tx_active and last_event_ts > 0.0 and (now - last_event_ts >= 300.0):
                 tx.send_clear('300s idle timeout')

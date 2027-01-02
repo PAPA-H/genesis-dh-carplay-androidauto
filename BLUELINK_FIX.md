@@ -16,6 +16,8 @@
 | **3. 주기적 재탐색 & 음영 로컬 폴백** | `0x08115940` (`nTrafficReroute`, `0x493e0`=5분 블루링크 / `0x927c0`=10분 로컬) + `0x081262bb..0x081266ee` (`execTrafficReRoute`) | 3G 정상 시 블루링크 5분 재탐색, 3G 음영 시 로컬 폴백 | `nTrafficReroute`가 ON이면 5분마다 블루링크 센터 재탐색을 실행합니다. **3G 정상(`nShowPopupType==0`) 구간에서는 로컬 `option.kr.traffic`을 검사하지 않고 블루링크 재탐색을 수행**하지만, **3G 음영(`nShowPopupType!=0`)에서는 로컬 폴백 분기로 내려온 뒤 `0x08126397`에서 로컬 `option.kr.traffic`이 ON이면 로컬 오프라인 재탐색(`0x0812656c`)으로 기존 블루링크 경로를 덮어써 파괴**합니다. 반대로 로컬 `option.kr.traffic`이 OFF이면 `0x081263a5`(`Cancel execTrafficReRoute`)로 **로컬 폴백만 취소하고 기존 블루링크 경로(`route_type=6`)를 유지**한 채 5분 타이머를 다시 겁니다. |
 
 ### CarPlay / AA 동시 사용 시 순정 내비 CPU 보호 (`dh-ui.py` 독립 CAN `0x0115` 감시)
+> **R1.4.18부터 기본 꺼짐**: AA·CarPlay 중에는 휴대폰 내비가 항상 우선이며, 순정 경로가 생겨도 HUD·계기판과 CPU 우선순위를 가져가지 않습니다. 아래 동작은 SD `AA_INSTALL`·`CP_INSTALL`·`WC_INSTALL` 중 한 곳에 빈 파일 `enable-stock-navi-hud`를 넣었을 때만 적용됩니다.
+
 - 기존 `dh-ui.py`는 CarPlay/AA 화면이 떠 있을 때 배경의 `AppNavi`에 `nice +10` 및 CPU 0 고정을 적용했습니다.
 - `bluelink-fix` 브랜치에서는 `dh-ui.py` 자체에 **읽기 전용 CAN `0x0115` 감시 스레드**(CAN 송신 0건, 커널 필터 `0x0115`, `/proc/uptime` 모노토닉 시계)를 내장했습니다:
   1. `disable-hud`가 켜져 있거나 CarPlay/AA 내비가 아직 시작되지 않은 상태에서도, 순정 내비의 경로 안내 또는 탐색(`b0=0x09`)을 직접 감지해 `AppNavi` 스로틀링과 디코더 CPU 0 고정을 즉시 해제합니다.

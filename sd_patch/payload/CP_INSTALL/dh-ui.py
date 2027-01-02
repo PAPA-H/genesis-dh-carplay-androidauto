@@ -67,6 +67,48 @@ def _write_small(path, text):
     except Exception:
         return False
 
+# While the voice key is handled the stock UI opens and closes its own screens (AppVR, map, home, phone) on top of our
+# picture. dh-ui.py gives them an empty shape for that time (the "veil"), so nothing of it is drawn and nothing flickers.
+# The list of these windows is kept in a file: if dh-ui.py dies meanwhile, every other helper puts the screens back.
+VEIL_PATHS = ('/tmp/dh-veil-aa', '/tmp/dh-veil-cp', '/tmp/dh-veil-wc')
+VEIL_VALID_S = 6.0
+
+def _veil_shape(x, xe, dpy, w, hide):
+    for kind in (0, 2):                                 # ShapeBounding, ShapeInput
+        if hide:
+            xe.XShapeCombineRectangles(dpy, w, kind, 0, 0, None, 0, 0, 0)
+        else:
+            xe.XShapeCombineMask(dpy, w, kind, 0, 0, 0, 0)
+
+def _veil_rescue(x, xe, dpy, vlog):
+    for path in VEIL_PATHS:
+        if not os.path.exists(path):
+            continue
+        try:
+            parts = open(path).read().split()
+            pid, until, wins = int(parts[0]), float(parts[1]), [int(v) for v in parts[2:]]
+        except Exception:
+            continue                                    # being written right now
+        alive = False
+        try:
+            alive = 'dh-ui' in open('/proc/%d/cmdline' % pid).read()
+        except Exception:
+            pass
+        try:
+            up_s = float(open('/proc/uptime').read().split()[0])
+        except Exception:
+            continue
+        if alive and up_s < until:
+            continue
+        for w in wins:
+            _veil_shape(x, xe, dpy, w, False)
+        x.XSync(dpy, 0)
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
+        vlog('%d stock windows made visible again (dh-ui pid %d %s)' % (len(wins), pid, alive and 'stuck' or 'gone'))
+
 def _hide_appvr_main(running, vlog):
     # The stock voice recognition screen must never be seen. Its window gets an empty shape: AppVR and the stock UI keep
     # working exactly as before (nothing is unmapped, moved or killed), only no pixel of it is drawn and touches pass
@@ -159,6 +201,7 @@ def _hide_appvr_main(running, vlog):
                 x.XNextEvent(dpy, ev)
                 if (ev[0] & 0x7f) in (16, 19, 28):      # CreateNotify, MapNotify, PropertyNotify
                     fresh = True
+            _veil_rescue(x, xe, dpy, vlog)
             left = end_w - time.time()
             if fresh or left <= 0.0 or left > 60.0:
                 break
@@ -374,6 +417,21 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 return False
 
         afw_seen = {}       # (event id, dst) -> times logged
+        trc = {'n': 0, 'pre': []}
+
+        def trace_audio(line):
+            # Repeated audio commands are left out of the log, except around voice recognition or a phone mic request
+            now = time.time()
+            try:
+                near = abs(now - os.stat('/tmp/dh-mic-open').st_mtime) < 20.0
+            except Exception:
+                near = False
+            trc['pre'] = [x for x in trc['pre'] if 0.0 <= now - x[0] < 3.0][-11:] + [(now, line)]
+            if (near or st['bt_vr'] == 1 or st['vq_wait'] > 0.0) and trc['n'] < 200:
+                for ts, ln in trc['pre']:
+                    trc['n'] += 1
+                    dlog('trace at %.2f: %s' % (ts, ln))
+                trc['pre'] = []
         navivol_cmd = osd_path.replace('dh-vol-', 'dh-navivol-cmd-').replace('.osd', '')
         navivol_state = osd_path.replace('dh-vol-', 'dh-navivol-state-').replace('.osd', '')
         bt_state_path = osd_path.replace('dh-vol-', 'dh-bt-state-').replace('.osd', '')
@@ -883,8 +941,11 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                     # any other audio command (source, mute, call, microphone): what the stock system does around a call
                     key = 'acmd ' + str((cur_ints[:6], cur_hex[:12]))
                     afw_seen[key] = afw_seen.get(key, 0) + 1
+                    aline = 'stock audio cmd 0x%04x ints=%s hex=%s' % (cur_ints[0] & 0xffff, str(cur_ints[1:6]), str(cur_hex[:12]))
                     if afw_seen[key] <= 3 and len(afw_seen) < 600:
-                        dlog('stock audio cmd 0x%04x ints=%s hex=%s' % (cur_ints[0] & 0xffff, str(cur_ints[1:6]), str(cur_hex[:12])))
+                        dlog(aline)
+                    else:
+                        trace_audio(aline)
             elif is_key_msg(cur_member, cur_hdr):
                 is_mic = ('mic' in cur_member.lower())
                 if is_mic:
@@ -1124,8 +1185,12 @@ def _hud_quiet_main(hud_py, log_path, off_files):
     if c.fd < 0:
         say('HUD icon filter: no can0')
         return
-    flt = ctypes.create_string_buffer(struct.pack('=II', HUD_ICON_ID, 0xC00007FF), 8)
-    c.libc.setsockopt(c.fd, g['SOL_CAN_RAW'], g['CAN_RAW_FILTER'], flt, 8)
+    # 0x0115 / 0x0506: route of the stock navi. aa-hud.py keeps it off the HUD, this child does it while none is running
+    flt = ctypes.create_string_buffer(struct.pack(
+        '=IIIIII', HUD_ICON_ID, 0xC00007FF, 0x0115, 0xC00007FF, 0x0506, 0xC00007FF), 24)
+    c.libc.setsockopt(c.fd, g['SOL_CAN_RAW'], g['CAN_RAW_FILTER'], flt, 24)
+    stock_ok = g['stock_navi_hud_allowed']()
+    idle115, compass, beaten = None, 0xFF, 0
     # the parent stops this child by closing stdin; a signal to the whole process group must still restore the icon
     signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
     on, last, hidden, buf = False, HUD_ICON_OFF, 0, ''
@@ -1147,6 +1212,21 @@ def _hud_quiet_main(hud_py, log_path, off_files):
                 fr = c.recv_frame()
                 if fr is None:
                     break
+                if fr[0] in (0x0115, 0x0506) and len(fr[2]) == 8:
+                    if fr[0] == 0x0115:
+                        route = fr[2][0] not in '\0\x08'
+                        if fr[2][0] == '\x08':
+                            idle115 = fr[2]
+                    else:
+                        route = g['stock_route_0506'](fr[2])
+                        compass = ord(fr[2][3])
+                    if route and on and not stock_ok and not g['hud_disabled']() and not g['hud_helper_alive']():
+                        for cid, data in g['no_route_frames'](idle115, compass):
+                            c.send_frame(cid, data)
+                        beaten += 1
+                        if beaten == 1:
+                            say('stock navi route kept off the HUD (no phone route)')
+                    continue
                 if fr[0] != HUD_ICON_ID or len(fr[2]) != 8:
                     continue
                 last = fr[2]
@@ -1292,6 +1372,7 @@ def voice_request(kind):
     try:
         now_r = _mono_time()
         if kind == 'drop':
+            _mtrace['sos'] = _mono_time()
             state['voice_drop_ts'] = now_r
         elif 0.0 <= now_r - state['voice_drop_ts'] < 2.0:
             return True                 # the SOS screen came while this request was on its way
@@ -1320,6 +1401,7 @@ def start_voice(writer, kind):
     if kind == 'back':
         with _vr_lock:
             state['vr_key_ts'] = time.time()        # the AppBtPhone window that comes now belongs to this press
+            wake_main()
     if MODE == 'cp':
         if not writer.send('c 5\n'):
             return False
@@ -1552,7 +1634,13 @@ _oem_navi_lock = threading.Lock()
 _oem_navi_state = {'active': False, 'last_active_mono': 0.0, 'idle08_cnt': 0}
 
 def _oem_navi_priority_enabled():
-    # Opt-out kill-switch for users who want max projection FPS even during active OEM route.
+    # User decision: the stock navi is not used during AA / CarPlay, so its route never takes CPU or HUD back.
+    # An (empty) file enable-stock-navi-hud brings the old behaviour back (the same file is read by aa-hud.py).
+    for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
+        if os.path.exists(d + 'enable-stock-navi-hud') or os.path.exists(d + 'enable-stock-navi-hud.txt'):
+            break
+    else:
+        return False
     for d in ('/rw_data/aahu/', '/rw_data/dhcp/', '/rw_data/dhwc/', '/navi/AA_INSTALL/', '/navi/CP_INSTALL/', '/navi/WC_INSTALL/'):
         if os.path.exists(d + 'disable-oem-navi-priority') or os.path.exists(d + 'disable-oem-navi-priority.txt'):
             return False
@@ -1618,7 +1706,8 @@ def _process_oem_0115_frame(data8, now_m=None):
             _oem_navi_state['last_active_mono'] = now_m
             _oem_navi_state['idle08_cnt'] = 0
             if not was:
-                ev_msg = 'OEM route/search active on CAN 0x0115 (b0=0x%02x): protecting AppNavi scheduling' % b0
+                ev_msg = 'OEM route/search active on CAN 0x0115 (b0=0x%02x): %s' % (b0, _oem_navi_priority_enabled() and
+                          'protecting AppNavi scheduling' or 'ignored, the phone has priority')
         elif b0 == 0x08:
             if _oem_navi_state['active'] and (now_m - _oem_navi_state['last_active_mono'] >= 5.0):
                 _oem_navi_state['idle08_cnt'] += 1
@@ -2050,6 +2139,22 @@ try:
 except Exception:
     _wake_r, _wake_w = -1, -1
 
+try:
+    _mwake_r, _mwake_w = os.pipe()
+    for _fd in (_mwake_r, _mwake_w):
+        fcntl.fcntl(_fd, fcntl.F_SETFL, fcntl.fcntl(_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+        fcntl.fcntl(_fd, fcntl.F_SETFD, fcntl.fcntl(_fd, fcntl.F_GETFD) | 1)
+except Exception:
+    _mwake_r, _mwake_w = -1, -1
+
+def wake_main():
+    # a voice key must reach the window loop before the stock UI draws its first screen
+    if _mwake_w >= 0:
+        try:
+            os.write(_mwake_w, b'w')
+        except Exception:
+            pass
+
 def wake_touch():
     if _wake_w >= 0:
         try:
@@ -2145,6 +2250,186 @@ def _format_amixer_contents(out):
             val = ln[len(': values='):].strip()
             items.append('%s(%s)=%s' % (cur_id, cur_name, val))
     return items
+
+# --- microphone trace (enable-mic-trace): which car input carries the voice?
+# Passive part: what changes in the sound system when the Android Auto mic icon or Bluetooth voice recognition starts.
+# Level part: only during Bluetooth voice recognition, never in a call or SOS, never while another program records or
+# plays on card 1. Only loudness numbers are logged, no sound is kept. Nothing is switched: no mixer, GPIO or MICOM write.
+MIC_MARK_PATH = '/tmp/dh-mic-open'               # touched by aa-mic.sh each time the phone opens the mic
+MIC_TRACE_LOG = os.path.join(os.path.dirname(LOG_PATH) or '/tmp', 'mic-diag.log')
+_mtrace = {'bytes': 0, 'sos': -99.0}
+
+def mic_trace_enabled():
+    for d in (os.environ.get('DH_TEST_NAVI', '/navi'), '/rw_data'):
+        for n in ('enable-mic-trace', 'enable-mic-trace.txt'):
+            if os.path.exists(os.path.join(d, n)):
+                return True
+    return False
+
+def mtrace(msg):
+    if _mtrace['bytes'] > 40000:
+        return
+    ln = '[%.2f] [mic-trace %s] %s\n' % (time.time(), MODE, msg)
+    _mtrace['bytes'] += len(ln)
+    try:
+        f = open(MIC_TRACE_LOG, 'a')
+        f.write(ln)
+        f.close()
+    except Exception:
+        pass
+
+def _snd_users(prefix, skip_pid=0):
+    res = {}
+    for p in os.listdir('/proc'):
+        if not p.isdigit() or int(p) == skip_pid:
+            continue
+        try:
+            fns = os.listdir('/proc/%s/fd' % p)
+        except Exception:
+            continue
+        for fn in fns:
+            try:
+                tgt = os.readlink('/proc/%s/fd/%s' % (p, fn))
+            except Exception:
+                continue
+            if tgt.startswith(prefix):
+                res['%s %s' % (tgt[9:], _read_short('/proc/%s/comm' % p).strip() or '?')] = 'open'
+    return res
+
+def _mic_snapshot():
+    snap = {}
+    for card in ('0', '1', '2'):
+        if card == '0' or os.path.isdir('/proc/asound/card' + card):
+            for it in _format_amixer_contents(_run_bounded(['amixer', '-c', card, 'contents'], 0.8)):
+                k, v = it.split('=', 1)
+                snap['mixer%s %s' % (card, k)] = v
+    for sub in glob.glob('/proc/asound/card*/pcm*/sub*'):
+        hw = ' '.join(_read_short(sub + '/hw_params').split())
+        if hw and hw != 'closed':
+            m = re.search(r'state: *(\S+)', _read_short(sub + '/status'))
+            snap['pcm ' + sub[13:]] = '%s %s' % (m and m.group(1) or '?', hw[:120])
+    snap.update(_snd_users('/dev/snd/pcm'))
+    try:
+        f = open('/sys/kernel/debug/gpio', 'r')
+        try:
+            for ln in f.read(16384).splitlines():
+                m = re.match(r'\s*(gpio-\d+)\s*(.*)', ln)
+                if m:
+                    snap[m.group(1)] = ' '.join(m.group(2).split())
+        finally:
+            f.close()
+    except Exception:
+        pass
+    return snap
+
+def _mic_diff(tag, base, cur):
+    out = []
+    for k in sorted(set(base) | set(cur)):
+        if base.get(k) != cur.get(k):
+            out.append('%s: %s -> %s' % (k, base.get(k, '-'), cur.get(k, '-')))
+    mtrace('%s: %s' % (tag, ' ; '.join(out[:40]) or 'nothing changed'))
+
+def _mic_level(dev, secs, stop):
+    """Loudness of one capture device, or why there is none."""
+    dn = open('/dev/null', 'r+')
+    try:
+        p = subprocess.Popen(['arecord', '-q', '-D', dev, '-f', 'S16_LE', '-r', '16000', '-c', '2', '-t', 'raw'],
+                             stdin=dn, stdout=subprocess.PIPE, stderr=dn, close_fds=True)
+    except Exception:
+        return 'no arecord'
+    finally:
+        dn.close()
+    buf, t0, t_chk, why = [], _mono_time(), _mono_time(), ''
+    try:
+        while _mono_time() - t0 < secs:
+            if stop():
+                why = ' stopped'
+                break
+            if dev.startswith('plughw:1') and _mono_time() - t_chk >= 0.4:
+                t_chk = _mono_time()
+                if [1 for k in _snd_users('/dev/snd/pcmC1', p.pid) if not k.endswith(' arecord')]:
+                    why = ' stopped: card 1 wanted by another program'
+                    break
+            if select.select([p.stdout], [], [], 0.05)[0]:
+                b = os.read(p.stdout.fileno(), 8192)
+                if not b:
+                    break
+                buf.append(b)
+    except Exception:
+        why = ' error'
+    for act in (p.terminate, p.kill):
+        try:
+            if p.poll() is None:
+                act()
+                end = _mono_time() + 0.15
+                while p.poll() is None and _mono_time() < end:
+                    time.sleep(0.01)
+        except Exception:
+            pass
+    try:
+        p.stdout.close()
+    except Exception:
+        pass
+    d = ''.join(buf)
+    d = d[:len(d) // 4 * 4]
+    if not d:
+        return 'no data%s rc=%s' % (why, p.returncode)
+    a = struct.unpack('<%dh' % (len(d) // 2), d)
+    res = []
+    for ch in (a[0::2], a[1::2]):
+        mid = sum(ch) / len(ch)
+        res.append('peak=%d mean=%d' % (max(max(ch) - mid, mid - min(ch)), sum([abs(x - mid) for x in ch]) / len(ch)))
+    return 'L(%s) R(%s) %dms%s' % (res[0], res[1], len(d) / 64, why)
+
+def _mic_mark():
+    try:
+        return os.stat(MIC_MARK_PATH).st_mtime
+    except Exception:
+        return 0.0
+
+def mic_trace_loop():
+    if not mic_trace_enabled():
+        return
+    time.sleep(float(os.environ.get('DH_MIC_TRACE_WAIT', '20')))
+    base = _mic_snapshot()
+    mtrace('start, base: ' + ' ; '.join(['%s=%s' % (k, base[k]) for k in sorted(base)])[:6000])
+    others = ['plughw:1,0,0', 'plughw:1,0,1', 'plughw:1,0,2', 'plughw:1,0,4', 'plughw:1,0,5', 'plughw:0,0', 'plughw:0,1']
+    mark, was_vr, n = _mic_mark(), False, 0
+    while state['running'] and n < 12 and _mtrace['bytes'] < 40000:
+        time.sleep(0.25)
+        b = _read_short(BT_STATE_PATH).split()
+        vr = len(b) >= 6 and b[1] == '1' and b[2] == '0' and b[5] == '1'
+        mk = _mic_mark()
+        icon = mk != mark
+        if not icon and not (vr and not was_vr):
+            was_vr = vr
+            continue
+        mark, was_vr, n = mk, vr, n + 1
+        t0 = _mono_time()
+        what = icon and 'ICON' or 'BTVOICE'
+        mtrace('%s #%d begins (bluetooth voice=%d, phone mic request=%d)' % (what, n, vr, icon))
+        _mic_diff('%s +%.1fs' % (what, _mono_time() - t0), base, _mic_snapshot())
+        def over():
+            s = _read_short(BT_STATE_PATH).split()
+            return not (len(s) >= 6 and s[1] == '1' and s[2] == '0') or _mic_mark() != mark or _mtrace['sos'] >= t0
+        if vr and not icon:
+            time.sleep(1.0)                     # the assistant's start tone is over, the user speaks
+            r = (n - 1) * 3 % len(others)       # the first sessions together reach every input, 1,0,3 is in each of them
+            for dev in ['plughw:1,0,3'] + (others[r:] + others[:r]) + ['plughw:1,0,3']:
+                if over():
+                    break
+                busy = _snd_users(dev.startswith('plughw:1') and '/dev/snd/pcmC1' or '/dev/snd/pcmC0D%sc' % dev[-1])
+                if busy:
+                    mtrace('%s level %s: in use by %s' % (what, dev, ', '.join(sorted(busy))))
+                    continue
+                at = _mono_time() - t0
+                mtrace('%s level %s at +%.1fs: %s' % (what, dev, at, _mic_level(dev, 0.8, over)))
+        else:
+            time.sleep(1.5)
+        _mic_diff('%s +%.1fs' % (what, _mono_time() - t0), base, _mic_snapshot())
+        while state['running'] and not over() and _mono_time() - t0 < 20.0:
+            time.sleep(0.25)
+# --- end of microphone trace
 
 def _is_own_capture(info):
     who = (info or '').split(' ', 1)[0]
@@ -3406,6 +3691,7 @@ def touch_loop():
                                     with _vr_lock:
                                         if not (0.0 <= now_vrk - state['vr_key_ts'] < 2.0):
                                             state['vr_key_ts'] = now_vrk
+                                            wake_main()
                                             state['send_vr_key'] = True
                                             state['send_vr_kind'] = 'key'
                                             state['vr_pending_absorb'] = True
@@ -3539,6 +3825,7 @@ def touch_loop():
                                     with _vr_lock:
                                         if not (0.0 <= now_vrk - state['vr_key_ts'] < 2.0):
                                             state['vr_key_ts'] = now_vrk
+                                            wake_main()
                                             state['send_vr_key'] = True
                                             state['send_vr_kind'] = 'key'
                                             state['vr_pending_absorb'] = True
@@ -3932,8 +4219,16 @@ def _cp_log_has_live_phone(path):
     except Exception:
         return False
 
+BT_VR_CAP_S = 300.0     # longest voice session that keeps the stock phone window in the background
+
+def veil_disabled():
+    for d in _MODE_DIRS:
+        if os.path.exists(d + 'disable-voice-veil') or os.path.exists(d + 'disable-voice-veil.txt'):
+            return True
+    return False
+
 def main():
-    log('starting R1.4.16 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.18 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4379,6 +4674,80 @@ def main():
                 libx.XFree(kids)
         return out
 
+    veil = {'wins': {}, 'cls': {}, 'ts': 0.0, 'xe': None, 'voice': False}
+    VEIL_CLASSES = ('AppHomeMenu', 'AppNavi', 'AppRadio', 'AppMediaPlayer', 'AppBtPhone')   # never camera, SOS, stand-by
+    veil_path = '/tmp/dh-veil-%s' % MODE
+    if not veil_disabled():
+        try:
+            xe = ctypes.CDLL('libXext.so.6')
+            xe.XShapeQueryExtension.argtypes = [c_void_p, c_void_p, c_void_p]
+            xe.XShapeCombineMask.argtypes = [c_void_p, c_ulong, c_int, c_int, c_int, c_ulong, c_int]
+            xe.XShapeCombineRectangles.argtypes = [c_void_p, c_ulong, c_int, c_int, c_int, c_void_p, c_int, c_int, c_int]
+            e_a, e_b = c_int(0), c_int(0)
+            if xe.XShapeQueryExtension(dpy, ctypes.byref(e_a), ctypes.byref(e_b)):
+                veil['xe'] = xe
+                _veil_rescue(libx, xe, dpy, log)
+        except Exception:
+            log('voice veil not available: %s' % sys.exc_info()[1])
+
+    def veil_write():
+        veil['ts'] = _mono_time()
+        return _write_small(veil_path, '%d %.2f %s\n' % (
+            os.getpid(), veil['ts'] + VEIL_VALID_S, ' '.join(['%d' % w for w in veil['wins']])))
+
+    def veil_set(wins, classes, why):
+        # classes = the stock screens that must not be drawn now; everything else of the veil becomes visible again
+        if veil['xe'] is None:
+            return
+        back = [w for w in veil['wins'] if veil['wins'][w] not in classes]
+        for w in back:
+            _veil_shape(libx, veil['xe'], dpy, w, False)
+            del veil['wins'][w]
+        new = []
+        if classes:
+            for w in wins:
+                if w in veil['wins']:
+                    continue
+                v_cls = veil['cls'].get(w)
+                if v_cls is None:
+                    v_pair = x_get_classes(dpy, w)
+                    if not (v_pair[0] or v_pair[1]):
+                        continue                        # no class yet: asked again in the next round
+                    v_cls = [c for c in v_pair if c in VEIL_CLASSES]
+                    v_cls = v_cls and v_cls[0] or ''
+                    veil['cls'][w] = v_cls
+                if v_cls in classes:
+                    new.append(w)
+                    veil['wins'][w] = v_cls
+            for w in list(veil['cls'].keys()):
+                if w not in wins:
+                    del veil['cls'][w]
+                    veil['wins'].pop(w, None)
+        if (new or back or not (0.0 <= _mono_time() - veil['ts'] < 2.0)) and veil['wins']:
+            if not os.path.exists(veil_path):           # a helper took this process for stuck and made them visible
+                new = list(veil['wins'].keys())
+            if not veil_write() and new:                # no way back after a crash: do not hide anything
+                for w in new:
+                    del veil['wins'][w]
+                new = []
+        for w in new:
+            _veil_shape(libx, veil['xe'], dpy, w, True)
+        if new or back:
+            libx.XFlush(dpy)
+        if not veil['wins'] and back:
+            try:
+                os.unlink(veil_path)
+            except Exception:
+                pass
+        voice = len(classes) > 1
+        if voice != veil['voice']:
+            veil['voice'] = voice
+            log('voice: stock screens %s' % (voice and 'veiled' or 'back (%s)' % why))
+
+    def veil_off(why):
+        veil_set((), (), why)
+        libx.XFlush(dpy)
+
     initial_wins = set(query_tree())
     tagged_vaapi = set()
     win_cls_cache = {}
@@ -4388,6 +4757,9 @@ def main():
         mw = threading.Thread(target=mic_watch_loop)
         mw.setDaemon(True)
         mw.start()
+        mt = threading.Thread(target=mic_trace_loop)
+        mt.setDaemon(True)
+        mt.start()
         ow = threading.Thread(target=_oem_navi_watch_loop)
         ow.setDaemon(True)
         ow.start()
@@ -4632,6 +5004,7 @@ def main():
             log('deactivate: %s' % reason)
             log_alsa_snap('hide')
         set_ui_shown(False)
+        veil_off(reason)
         set_dis_xgrab(False)
         bg_vr_wins.clear()
         state['user_active'] = False
@@ -4660,10 +5033,13 @@ def main():
         while state['running'] and parent_alive():
             check_front_request()
             check_not_shown()
+            if veil['wins'] and not state['ui_shown']:
+                veil_off('picture not shown')
             # 40ms minimum inter-scan floor caps CPU <2% even under X11 event storms while catching AppCamera <=40ms
             dt_scan = time.time() - last_scan_ts
-            if 0.0 <= dt_scan < 0.04:
-                time.sleep(0.04 - dt_scan)
+            scan_gap = 0.005 if veil['voice'] else 0.04     # a stock screen created during the veil is hidden before it is drawn
+            if 0.0 <= dt_scan < scan_gap:
+                time.sleep(scan_gap - dt_scan)
             last_scan_ts = time.time()
 
             # Drain X11 events (Expose + ButtonRelease fallback + SubstructureNotify)
@@ -4905,6 +5281,26 @@ def main():
             if cp_phone_plugged and MODE in ('cp', 'wc') and (not aa_manual_exit) and (not user_active) and (not stock_media_up) and (not camera_resume_pending):
                 auto_activate_pending = True
 
+            # Voice veil: from the key (or the phone's own start) until 4 s after the end, only while our picture is shown.
+            # The phone window is veiled the whole time the picture is shown, because the phone can start Siri by itself.
+            # A real call, the camera, SOS, a hard key or any other exit ends it (deactivate() -> veil_off()).
+            poll_bt_state()
+            now_w = time.time()
+            mono_w = _mono_time()
+            if (state['ui_shown'] and user_active and (not camera_up) and (top_stock_cls != 'AppIBox')
+                    and (not state['trigger_deactivate']) and bt_st['call'] == 0
+                    and (not (0.0 <= now_w - state['last_unhandled_key_ts'] <= 2.0))):
+                if (0.0 <= now_w - state['vr_key_ts'] <= 6.0 or vr_intercept_active or bt_vr_intercept_active or
+                        bt_st['vr'] == 1 or (bt_st['vr_end'] > 0.0 and 0.0 <= mono_w - bt_st['vr_end'] <= 4.0)):
+                    veil_set(wins, VEIL_CLASSES, '')
+                else:
+                    if veil['voice'] and real_video and real_video_viewable and (not real_video_top) and top_stock_cls in VEIL_CLASSES:
+                        libx.XMapRaised(dpy, real_video)    # our picture first, then the stock screens below it
+                        real_video_top = True
+                    veil_set(wins, ('AppBtPhone',), 'voice over')
+            elif veil['wins']:
+                veil_off('camera' if camera_up else 'stock screen needed')
+
             # SAFETY-CRITICAL: Always yield immediately to Rearview Backup Camera (AppCamera):
             # drop touch grab + unmap ALL overlays + XSync FIRST, THEN resume opt-in AppNavi!
             if camera_up:
@@ -5062,12 +5458,21 @@ def main():
             if user_active and (not just_activated):
                 mono_bt = _mono_time()
                 if bt_vr_intercept_active:
+                    if bt_st['vr_conf'] == 1:
+                        # the confirmation often comes a moment after the window (0.16 s in the car): full time from there
+                        bt_vr_intercept_deadline = max(bt_vr_intercept_deadline, bt_st['vr_ts'] + BT_VR_CAP_S)
                     expired_bt_vr = (not bt_st['valid']) or (mono_bt >= bt_vr_intercept_deadline) or (
                         bt_st['vr'] == 0 and (bt_st['vr_end'] <= 0.0 or (mono_bt - bt_st['vr_end']) > 4.0))
                     if expired_bt_vr:
                         bt_vr_intercept_active = False
                         bt_vr_intercept_deadline = 0.0
-                        if top_stock_cls == 'AppBtPhone':
+                        if top_stock_cls == 'AppBtPhone' and bt_st['valid'] and bt_st['call'] == 0:
+                            # No call: the stock window is only a left-over of the voice session. Our picture stays.
+                            log('BT Siri over, AppBtPhone left in the background')
+                            if (not camera_up) and state['ui_shown'] and real_video and real_video_viewable and (not real_video_top):
+                                libx.XMapRaised(dpy, real_video)
+                                real_video_top = True
+                        elif top_stock_cls == 'AppBtPhone':
                             user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
                                 'BT Siri intercept expired (AppBtPhone visible)')
                             vid_lost_since = 0.0
@@ -5099,7 +5504,7 @@ def main():
                 def _eval_bt_siri(mb):
                     if (not bt_st['valid']) or bt_st['call'] != 0:
                         return False, False
-                    vr_cap = 60.0 if bt_st['vr_conf'] else 5.0
+                    vr_cap = BT_VR_CAP_S if bt_st['vr_conf'] else 5.0
                     win = (
                         (bt_st['vr'] == 1 and bt_st['vr_ts'] > 0.0 and 0.0 <= (mb - bt_st['vr_ts']) <= vr_cap) or
                         (bt_st['vr_conf'] == 1 and bt_st['vr_ts'] > 0.0 and 0.0 <= (mb - bt_st['vr_ts']) <= 4.0))
@@ -5109,11 +5514,13 @@ def main():
                 with _vr_lock:
                     vr_kts = state['vr_key_ts']
                     vr_pend = state['vr_pending_absorb']
-                # Window-before-state race guard (Opus P1 #8): if AppBtPhone arrives right after steering VR key 59
-                # before vol-watch flushes bt_state, wait up to 200ms (4x50ms) for D-Bus state to settle!
-                if stock_changed and top_stock_cls == 'AppBtPhone' and (not bt_siri_window) and (not (bt_st['valid'] and bt_st['call'] == 1)) and (0.0 <= now_vr - vr_kts <= 3.5) and bt_wait_kts != vr_kts:
-                    bt_wait_kts = vr_kts
-                    for _bw in range(4):
+                # Window before state: AppBtPhone opens up to 0.2 s before the watcher hears whether it is Siri (key or
+                # started on the phone) or a call. It is veiled, so wait up to 0.4 s (not after a hard key: PHONE button).
+                recent_key_w = (0.0 <= now_vr - state['last_unhandled_key_ts'] <= 2.0)
+                if stock_changed and top_stock_cls == 'AppBtPhone' and (not bt_siri_window) and (not (bt_st['valid'] and bt_st['call'] == 1)) and bt_st['valid'] and (not recent_key_w) and (
+                        not (0.0 <= now_vr - bt_wait_kts < 3.0)):
+                    bt_wait_kts = now_vr
+                    for _bw in range(8):
                         time.sleep(0.05)
                         poll_bt_state()
                         mono_bt = _mono_time()
@@ -5174,13 +5581,14 @@ def main():
                         marker_mapped = place_marker(top_m)
                     stock_changed = False
                 elif stock_changed and MODE in ('aa', 'cp', 'wc') and state['ui_shown'] and (not camera_up) and (not state['trigger_deactivate']) and (
-                        top_stock_cls == 'AppBtPhone') and bt_siri_window:
+                        top_stock_cls == 'AppBtPhone') and (bt_siri_window or (bt_siri_post and not recent_unhandled_key)):
                     # iPhone BT HFP Siri opened stock AppBtPhone listening window (afw id=2000 src=8, bt_call=0):
-                    # keep CarPlay/AA on top with a fixed non-renewing 60s deadline!
+                    # keep CarPlay/AA on top; a real call (bt_call=1) always wins. The window may also come once more
+                    # just after the end (0.5 s in the car), e.g. when the voice key is pressed a second time.
                     if not bt_vr_intercept_active:
                         pre_bt_vr_stock_wins = set(bg_stock_wins)
                         bt_vr_intercept_active = True
-                        bt_vr_intercept_deadline = mono_bt + (60.0 if bt_st['vr_conf'] else 5.0)
+                        bt_vr_intercept_deadline = mono_bt + (BT_VR_CAP_S if bt_st['vr_conf'] else 5.0)
                     log('absorbed BT Siri AppBtPhone popup (bt_vr=%d conf=%d bt_call=%d); keeping %s on top' % (
                         bt_st['vr'], bt_st['vr_conf'], bt_st['call'], MODE))
                     if real_video and real_video_viewable:
@@ -5521,7 +5929,14 @@ def main():
                         break
                     if libx.XPending(dpy) == 0:
                         try:
-                            rw, _, _ = select.select([x_fd], [], [], min(rem, 0.12))
+                            rw, _, _ = select.select(_mwake_r >= 0 and [x_fd, _mwake_r] or [x_fd], [], [], min(rem, 0.12))
+                            if _mwake_r in rw:
+                                try:
+                                    os.read(_mwake_r, 64)
+                                except Exception:
+                                    pass
+                                scan_had_xev = True
+                                break
                         except Exception:
                             time.sleep(min(rem, 0.05))
                             break

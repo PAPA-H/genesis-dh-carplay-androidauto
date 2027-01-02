@@ -2257,6 +2257,7 @@ static void *iap2_control_thread(void *arg)
             wc_log("iAP2 Detect reply: %d bytes (magic=%02x %02x)", dr, dr > 0 ? det_rx[0] : 0, dr > 1 ? det_rx[1] : 0);
         }
         wc_iap2_send_syn(&s->iap2);
+        live_hud_emit(NULL, "status 0\n");      /* starts the helper: it keeps the stock navi route off the HUD */
 
         wc_buf_t rxbuf = { NULL, 0, 0 };
         uint8_t tmp[4096];
@@ -2274,6 +2275,7 @@ static void *iap2_control_thread(void *arg)
                 wc_iap2_send_syn(&s->iap2);
                 last_syn = wc_mono_ms();
             }
+            (void)wc_iap2_rg_tick(&s->iap2, wc_mono_ms());
             /* Publish synchronized iAP2 start/ACK flags; 0x4301 is repeated at most once, and only after silence */
             int snap_rtsp = 0;
             uint32_t snap_ntb = 0;
@@ -3393,7 +3395,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.16 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.18 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

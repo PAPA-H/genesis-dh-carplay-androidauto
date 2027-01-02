@@ -98,6 +98,7 @@ void wc_iap2_init(wc_iap2_t *st, wc_mfi_t *mfi, wc_iap2_tx_fn tx_fn, void *tx_ct
     st->hud_fn = hud_fn;
     st->hud_ctx = hud_ctx;
     snprintf(st->playlist_path, sizeof st->playlist_path, "/tmp/dhwc-playlist.txt");
+    st->rg_src_ok = -1;
     hud_state_reset(st);
     media_state_reset(st);
 }
@@ -274,15 +275,61 @@ static int send_ident_info(wc_iap2_t *st, int level)
     return send_ctrl_msg(st, 0x1D01, tlvs, o);
 }
 
+/* Same request as production head units: our display component, plus "send me the name of the navigation app" (1),
+ * "whether it gives route guidance" (2) and "exit information" (3). Until R1.4.17 only the component was sent, and the
+ * only answer ever seen in the car was an update without any content. */
+static int send_rg_start(wc_iap2_t *st)
+{
+    uint8_t rg_tlv[32];
+    uint8_t cid[2] = { 0x00, 0x01 };
+    size_t ro = put_tlv(rg_tlv, sizeof rg_tlv, 0x0000, cid, 2);
+    ro += put_tlv(rg_tlv + ro, sizeof(rg_tlv) - ro, 0x0001, NULL, 0);
+    ro += put_tlv(rg_tlv + ro, sizeof(rg_tlv) - ro, 0x0002, NULL, 0);
+    ro += put_tlv(rg_tlv + ro, sizeof(rg_tlv) - ro, 0x0003, NULL, 0);
+    st->rgi_started = 1;
+    st->rg_sub_cnt++;
+    st->rg_sub_ms = wc_mono_ms();
+    return send_ctrl_msg(st, 0x5200, rg_tlv, ro);
+}
+
+int wc_iap2_rg_tick(wc_iap2_t *st, uint64_t now_ms)
+{
+    /* seconds to wait after the n-th 0x5200: quick at the start, then slow for a route that begins later */
+    static const uint16_t wait_s[] = { 3, 3, 5, 10, 20, 30, 60, 60 };
+    if (!st->ident_ok || !st->link_up || !st->rgi_started || st->rg_data) return 0;
+    if (st->rg_sub_cnt < 1 || st->rg_sub_cnt > (int)(sizeof wait_s / sizeof wait_s[0])) return 0;
+    if (now_ms < st->rg_sub_ms + 1000ULL * wait_s[st->rg_sub_cnt - 1]) return 0;
+    wc_log("iAP2: no route guidance data yet -> 0x5200 again (%d)", st->rg_sub_cnt + 1);
+    return send_rg_start(st) == 0 ? 1 : -1;
+}
+
+/* Full content of the first updates (names of places are left out: type and length only) */
+static void log_rg_msg(wc_iap2_t *st, uint16_t mid, const uint8_t *msg, size_t mlen)
+{
+    char line[600];
+    size_t n = 0, o = 6;
+    if (st->rg_msgs++ >= 40) return;
+    line[0] = 0;
+    while (o + 4 <= mlen && n < sizeof(line) - 64) {
+        uint16_t plen = rd_be16(msg + o), pid = rd_be16(msg + o + 2);
+        if (plen < 4 || o + plen > mlen) break;
+        const uint8_t *pv = msg + o + 4;
+        size_t pn = plen - 4;
+        int text = (mid == 0x5201) ? (pid == 3 || pid == 4 || pid == 8 || pid == 11)
+                                   : (pid == 2 || pid == 4 || pid == 6 || pid == 13);
+        if (text || pn > 16) n += (size_t)snprintf(line + n, sizeof(line) - n, " %u=(%u bytes)", pid, (unsigned)pn);
+        else {
+            n += (size_t)snprintf(line + n, sizeof(line) - n, " %u=", pid);
+            for (size_t i = 0; i < pn; i++) n += (size_t)snprintf(line + n, sizeof(line) - n, "%02x", pv[i]);
+        }
+        o += plen;
+    }
+    wc_log("iAP2 route guidance 0x%04x:%s", mid, line);
+}
+
 static int send_start_subscriptions(wc_iap2_t *st)
 {
-    if (st->ident_level < 2) {
-        uint8_t rg_tlv[16];
-        uint8_t cid[2] = { 0x00, 0x01 };
-        size_t ro = put_tlv(rg_tlv, sizeof rg_tlv, 0x0000, cid, 2);
-        st->rgi_started = 1;
-        if (send_ctrl_msg(st, 0x5200, rg_tlv, ro) != 0) return -1;
-    }
+    if (st->ident_level < 2 && send_rg_start(st) != 0) return -1;
     if (st->ident_level < 2) {
         uint8_t np_tlv[128];
         size_t no = 0;
@@ -310,9 +357,9 @@ static int send_start_subscriptions(wc_iap2_t *st)
 
 static void emit_tbt_if_ready(wc_iap2_t *st, const char *cur_road)
 {
-    if (st->cur_man_idx < 0 || st->cur_man_idx >= IAP2_MAX_MANEUVERS || !st->mans[st->cur_man_idx].valid)
-        return;
-    wc_iap2_man_t *me = &st->mans[st->cur_man_idx];
+    if (st->cur_man_idx < 0) return;
+    wc_iap2_man_t *me = &st->mans[st->cur_man_idx % IAP2_MAX_MANEUVERS];
+    if (!me->valid || me->index != st->cur_man_idx) return;
     int aa_type = (me->cp_type >= 0 && me->cp_type < 54) ? (int)cp_to_aa_man[me->cp_type] : MAN_NONE;
     if (aa_type == MAN_NONE) {
         if (st->rg_state != 3 && st->hud_fn) {
@@ -548,8 +595,9 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
     uint16_t mid  = rd_be16(msg + 4);
     if (mlen < 6 || mlen > len) return -1;
 
-    /* Log EVERY incoming iAP2 Control message ID + short hex preview (zero silent drops!) */
-    {
+    /* Log every incoming iAP2 control message with a short hex preview. The play position (0x5001) comes twice a second and
+     * pushed the whole drive out of the log: only the first 6 of a session, then 1 in 240 (about every 2 minutes). */
+    if (mid != 0x5001 || st->np_msgs++ < 6 || st->np_msgs % 240 == 0) {
         char hx[120] = "";
         for (size_t i = 6; i < mlen && i < 30; i++) {
             char b[4]; snprintf(b, sizeof b, "%02x ", msg[i]);
@@ -674,6 +722,7 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
     }
 
     /* --- 3. RouteGuidance HUD/TBT (0x5201 & 0x5202 -> aa-hud.py contract) --- */
+    if (mid == 0x5201 || mid == 0x5202) log_rg_msg(st, mid, msg, mlen);
     if (mid == 0x5202) {
         int idx = -1, mtype = -1;
         char road[256] = "-";
@@ -692,11 +741,14 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
             else if (pid == 0x0004 && pvlen > 0) hex_encode_utf8(pv, pvlen, road, sizeof road);
             o += plen;
         }
-        if (idx >= 0 && idx < IAP2_MAX_MANEUVERS) {
-            st->mans[idx].valid = 1;
-            st->mans[idx].cp_type = mtype;
-            snprintf(st->mans[idx].road_hex, sizeof st->mans[idx].road_hex, "%s", road);
-            snprintf(st->mans[idx].cue_hex, sizeof st->mans[idx].cue_hex, "%s", cue);
+        if (idx >= 0) {
+            wc_iap2_man_t *m = &st->mans[idx % IAP2_MAX_MANEUVERS];
+            st->rg_data = 1;
+            m->valid = 1;
+            m->index = idx;
+            m->cp_type = mtype;
+            snprintf(m->road_hex, sizeof m->road_hex, "%s", road);
+            snprintf(m->cue_hex, sizeof m->cue_hex, "%s", cue);
             /* Fix ordering: emit even if 0x5201 arrived before 0x5202 (rg_state still 0/3)! */
             if (idx == st->cur_man_idx) {
                 emit_tbt_if_ready(st, NULL);
@@ -709,6 +761,8 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
         int rg_state = -1;
         int cur_idx = -1;
         long next_m = -1;
+        int src_ok = -1;
+        char src[64] = "";
         char cur_road[256] = "-";
         size_t o = 6;
         while (o + 4 <= mlen) {
@@ -720,13 +774,29 @@ int wc_iap2_on_ctrl_msg(wc_iap2_t *st, const uint8_t *msg, size_t len)
             if (pid == 0x0001 && pvlen >= 1) rg_state = (int)pv[0];
             else if (pid == 0x0003 && pvlen > 0) hex_encode_utf8(pv, pvlen, cur_road, sizeof cur_road);
             else if (pid == 0x0004 && pvlen > 0) hex_encode_utf8(pv, pvlen, st->dest_hex, sizeof st->dest_hex);
-            else if (pid == 0x0005 && pvlen > 0) hex_encode_utf8(pv, pvlen, st->eta_hex, sizeof st->eta_hex);
+            /* arrival time: text, or 8 bytes of seconds since 1970 (the car shows its own from the time left) */
+            else if (pid == 0x0005 && pvlen > 0 && pv[0] != 0) hex_encode_utf8(pv, pvlen, st->eta_hex, sizeof st->eta_hex);
             else if (pid == 0x0006 && pvlen == 4) st->dest_sec = (long)rd_be32(pv);
             else if (pid == 0x0006 && pvlen == 8) st->dest_sec = (long)rd_be32(pv + 4);
             else if (pid == 0x0007 && pvlen == 4) st->dest_m = (long)rd_be32(pv);
             else if (pid == 0x000A && pvlen == 4) next_m = (long)rd_be32(pv);
             else if ((pid == 0x000D || pid == 0x000F) && pvlen >= 2) cur_idx = (int)rd_be16(pv);
+            else if (pid == 0x0013 && pvlen > 0) {
+                copy_utf8_str(pv, pvlen, src, sizeof src);
+                st->rg_data = 1;
+            } else if (pid == 0x0014 && pvlen >= 1) {
+                src_ok = pv[pvlen - 1] != 0;
+                st->rg_data = 1;
+            }
             o += plen;
+        }
+        if (rg_state >= 0) st->rg_data = 1;
+        if ((src[0] && strcmp(src, st->rg_src) != 0) || (src_ok >= 0 && src_ok != st->rg_src_ok)) {
+            if (src[0]) snprintf(st->rg_src, sizeof st->rg_src, "%s", src);
+            if (src_ok >= 0) st->rg_src_ok = src_ok;
+            wc_log("iAP2 navigation app on the iPhone: %s, route guidance for the HUD: %s",
+                   st->rg_src[0] ? st->rg_src : "?",
+                   st->rg_src_ok == 1 ? "yes" : st->rg_src_ok == 0 ? "NO (the app does not give it)" : "unknown");
         }
 
         if (rg_state == 0 || rg_state == 2) {
@@ -933,6 +1003,8 @@ typedef struct {
     int syn_seen, cert_seen, sig_seen, ident_seen, rgi_seen, np_seen, ml_seen, ml_sub_seen, cp_start_seen;
     uint8_t cp_start_msg[512];
     size_t cp_start_len;
+    uint8_t rg_msg[64];
+    size_t rg_len;
 } mock_tx_t;
 
 static int mock_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
@@ -945,7 +1017,11 @@ static int mock_iap2_tx(void *ctx, const uint8_t *pkt, size_t len)
         if (mid == 0xAA01) t->cert_seen++;
         else if (mid == 0xAA03) t->sig_seen++;
         else if (mid == 0x1D01) t->ident_seen++;
-        else if (mid == 0x5200) t->rgi_seen++;
+        else if (mid == 0x5200) {
+            t->rgi_seen++;
+            t->rg_len = len - 16;       /* 9 link header + 6 message header + 1 checksum */
+            if (t->rg_len <= sizeof t->rg_msg) memcpy(t->rg_msg, pkt + 15, t->rg_len);
+        }
         else if (mid == 0x5000) t->np_seen++;
         else if (mid == 0x4C00) t->ml_seen++;
         else if (mid == 0x4C03) t->ml_sub_seen++;
@@ -1011,6 +1087,21 @@ int wc_iap2_selftest_full_session(void)
     if (wc_iap2_on_ctrl_msg(&st, d2, sizeof d2) != 0 || !st.ident_ok || !st.rgi_started || !st.np_started) {
         wc_mfi_free(&m); return -7;
     }
+
+    /* Step 3b: 0x5200 asks for the component + three optional fields and is repeated only until guidance data arrives */
+    static const uint8_t want_rg[] = { 0,6,0,0,0,1, 0,4,0,1, 0,4,0,2, 0,4,0,3 };
+    uint8_t rg_empty[12] = { 0x40, 0x40, 0x00, 0x0C, 0x52, 0x01, 0, 6, 0, 0, 0, 1 };
+    uint8_t rg_src[20]   = { 0x40, 0x40, 0x00, 0x14, 0x52, 0x01, 0, 9, 0, 0x13, 'N', 'a', 'v', 'i', 0, 0, 5, 0, 0x14, 0 };
+    uint64_t t0 = st.rg_sub_ms;
+    if (mt.rg_len != sizeof want_rg || memcmp(mt.rg_msg, want_rg, sizeof want_rg) != 0) { wc_mfi_free(&m); return -16; }
+    if (wc_iap2_rg_tick(&st, t0 + 2999) != 0 || wc_iap2_rg_tick(&st, t0 + 3000) != 1 || mt.rgi_seen != 2 ||
+        wc_iap2_on_ctrl_msg(&st, rg_empty, sizeof rg_empty) != 0 || st.rg_data ||
+        wc_iap2_rg_tick(&st, st.rg_sub_ms + 3000) != 1 || mt.rgi_seen != 3) { wc_mfi_free(&m); return -17; }
+    if (wc_iap2_on_ctrl_msg(&st, rg_src, sizeof rg_src) != 0 || !st.rg_data || st.rg_src_ok != 0 ||
+        strcmp(st.rg_src, "Navi") != 0 || wc_iap2_rg_tick(&st, st.rg_sub_ms + 999999) != 0) { wc_mfi_free(&m); return -18; }
+    st.rg_data = 0;
+    for (int i = 0; i < 50; i++) (void)wc_iap2_rg_tick(&st, st.rg_sub_ms + 999999);
+    if (mt.rgi_seen != 9) { wc_mfi_free(&m); return -19; }
 
     /* Step 4: 0x4C01 MediaLibraryInformation -> auto-subscribes 0x4C03 */
     uint8_t ml_info[64], sub[48];
@@ -1078,7 +1169,7 @@ int wc_iap2_selftest_full_session(void)
 
     wc_mfi_free(&m);
     if (!(mt.syn_seen == 1 && mt.cert_seen == 1 && mt.sig_seen == 1 && mt.ident_seen == 1 &&
-          mt.rgi_seen == 1 && mt.np_seen == 1 && mt.ml_sub_seen == 1 && mt.cp_start_seen == 2))
+          mt.rgi_seen == 9 && mt.np_seen == 1 && mt.ml_sub_seen == 1 && mt.cp_start_seen == 2))
         return -9;
     return 0;
 }

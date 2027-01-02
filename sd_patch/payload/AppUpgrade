@@ -303,7 +303,7 @@ if [ "$SD_IO_ERR" = 0 ] && [ -n "$LOGSD" ] && sd_is_rw; then
     cp_log /rw_data/tmu-diag.log "tmu-diag.log"
     cp_log /rw_data/tmu-diag.log.old "tmu-diag.log.old"
     for bd in aahu dhcp dhwc; do
-      for fn in aahu.log dhcp.log dhwc.log dh-ui.log bus-diag.log mic-diag.log video-mode.log hud.log op-latest.log op-prev.log mfi-probe.log; do
+      for fn in aahu.log dhcp.log dhwc.log dhwc.log.old dh-ui.log bus-diag.log mic-diag.log video-mode.log hud.log op-latest.log op-prev.log mfi-probe.log; do
         cp_log "/rw_data/$bd/$fn" "${bd}-${fn}"
       done
     done
