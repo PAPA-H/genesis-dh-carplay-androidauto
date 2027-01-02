@@ -51,6 +51,10 @@ int  wc_mux_tls_upgrade(wc_mux_t *m, const char *lockdown_dir);
 int  wc_mux_stream_write(wc_mux_t *m, const uint8_t *data, size_t len);
 int  wc_mux_stream_read(wc_mux_t *m, uint8_t *out, size_t cap, unsigned tmo_ms);
 
+/* Make (first time in this car: 12-26 s on the Atom) or load the key pair the iPhone trusts. Call it before the iPhone is
+ * switched to CarPlay: when the phone had to wait for it, it left the bus. 0 = ready */
+int  wc_lockdown_prepare(const char *lockdown_dir);
+
 /* Full lockdownd(62078) flow: QueryType -> Pair/StartSession (+TLS) -> StartService("com.apple.carkit.service") */
 int  wc_lockdown_start_carkit(wc_mux_t *m, const char *lockdown_dir, const char *udid, int *out_port, int *out_ssl);
 

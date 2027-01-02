@@ -508,11 +508,11 @@ def mode_enabled(mode):
         # Phase 1 safety: require explicit opt-in (enable / enable-wc) so default users' stock iPod is untouched
         if ROOT_DIR:
             return True
-        for ep in (os.path.join(d, 'enable'), os.path.join(d, 'enable-wc'),
-                   os.path.join(NAVI_DIR, 'WC_INSTALL', 'enable'),
-                   os.path.join(NAVI_DIR, 'WC_INSTALL', 'enable-wc')):
-            if os.path.exists(ep):
-                return True
+        # '.txt': Windows hides the ending, a file made with Notepad is called enable.txt
+        for ed in (d, os.path.join(NAVI_DIR, 'WC_INSTALL')):
+            for en in ('enable', 'enable-wc', 'enable.txt', 'enable-wc.txt'):
+                if os.path.exists(os.path.join(ed, en)):
+                    return True
         return False
     return False
 
@@ -1041,6 +1041,121 @@ def stop_voice_guard(pr):
     except Exception:
         pass
 
+# ---------- Read-ahead: the first picture after a boot waited for these files to come from the disk ----------
+# One background child, once per boot, lowest CPU and disk priority. It only reads files into the page cache, runs no
+# decoder and opens no window. Off: an empty file named disable-preload (or .txt) on the SD card or in /rw_data.
+PRELOAD_MAX = 48 * 1024 * 1024
+
+def preload_wanted():
+    for d in (NAVI_DIR, RW_DIR):
+        for n in ('disable-preload', 'disable-preload.txt'):
+            if os.path.exists(os.path.join(d, n)):
+                return False
+    return True
+
+def preload_roots():
+    """Programs and plugins of the video path; the libraries they need are looked up with the system loader."""
+    usr = ROOT_DIR + '/usr'
+    gst = usr + '/lib/gstreamer-0.10/libgst%s.so'
+    elf = [usr + '/bin/gst-launch-0.10', usr + '/lib/libusb-1.0.so.0', usr + '/lib/dri/emgd_drv_video.so']
+    for p in ('coreelements', 'h264parse', 'videoparsersbad', 'mixvideoplugin'):
+        elf.append(gst % p)
+    data = []
+    for m, names in (('dhcp', ('libdh-mixwin.so', 'dh-h264dec')), ('aahu', ('libdh-mixwin.so', 'dh-h264dec')), ('dhwc', ())):
+        for n in names:
+            elf.append(os.path.join(RW_DIR, m, n))
+        for n in (m, 'dh-ui.py', 'aa-hud.py', 'cp-video.sh', 'aa-video.sh', '.gst/dhcp-registry.bin', '.gst/aa-registry.bin'):
+            data.append(os.path.join(RW_DIR, m, n))
+    return elf, data
+
+def preload_files():
+    """Full list, each real file once."""
+    elf, data = preload_roots()
+    out = []
+    def add(p):
+        try:
+            rp = os.path.realpath(p)
+            if rp not in out and os.path.isfile(rp):
+                out.append(rp)
+        except Exception:
+            pass
+    ld = ROOT_DIR + '/lib/ld-linux.so.2'
+    for p in elf:
+        if not os.path.isfile(p):
+            continue
+        add(p)
+        try:
+            dn = open('/dev/null', 'w')
+            try:
+                pr = subprocess.Popen([ld, '--list', p], stdout=subprocess.PIPE, stderr=dn, close_fds=True)
+                txt = pr.communicate()[0].decode('ascii', 'ignore')
+            finally:
+                dn.close()
+            for ln in txt.splitlines():
+                for w in ln.split():
+                    if w.startswith('/'):
+                        add(w)
+        except Exception:
+            pass
+    for p in data:
+        add(p)
+    return out
+
+def preload_run():
+    t0 = mono_time()
+    total = n = 0
+    for p in preload_files():
+        try:
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                while total < PRELOAD_MAX:
+                    b = os.read(fd, 131072)
+                    if not b:
+                        break
+                    total += len(b)
+            finally:
+                os.close(fd)
+            n += 1
+        except Exception:
+            pass
+        if total >= PRELOAD_MAX:
+            break
+    log('read-ahead done: %d files %d KB in %.1fs' % (n, total // 1024, mono_time() - t0))
+
+def start_preload(lock_fd):
+    """Double fork: no zombie, also when this arbiter re-executes itself after an update."""
+    if not preload_wanted():
+        return
+    try:
+        pid = os.fork()
+    except Exception:
+        return
+    if pid == 0:
+        try:
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                if lock_fd >= 0:
+                    os.close(lock_fd)           # only the arbiter itself may hold the lifetime lock
+                if os.fork() == 0:
+                    signal.alarm(60)
+                    os.nice(19)
+                    try:
+                        # ioprio_set(IOPRIO_WHO_PROCESS, self, best-effort class, lowest level), i386 number
+                        if os.uname()[4] in ('i386', 'i486', 'i586', 'i686'):
+                            ctypes.CDLL(None).syscall(289, 1, 0, (2 << 13) | 7)
+                    except Exception:
+                        pass
+                    preload_run()
+            except Exception:
+                pass
+        finally:
+            os._exit(0)
+    try:
+        os.waitpid(pid, 0)
+    except Exception:
+        pass
+
 def launch_session(mode, token, dev):
     cmd = mode_cmd(mode)
     if not cmd:
@@ -1145,6 +1260,7 @@ def main():
                 break
             time.sleep(0.5)
         if running[0]:
+            start_preload(lock_fd)
             time.sleep(3.0)
 
     # Sweep any stale DH_SESSION= processes left over from a prior crashed arbiter

@@ -118,6 +118,9 @@ int  wc_hap_bind_store(wc_hap_t *h, const char *store_dir);
 /* Call after init and before wc_hap_bind_store. link_id: our MAC on the NCM link, used as device id with v2. */
 void wc_hap_set_profile(wc_hap_t *h, unsigned gen, int values_v2, const char *link_id);
 void wc_hap_free(wc_hap_t *h);
+/* Compute the next one-time SRP-6a salt/v/b/B in a thread (0.6-3 s on the Atom), so that the session start does not wait
+ * for it. Does nothing when one is ready or on its way. wc_hap_init and /pair-setup M1 take it. */
+void wc_hap_srp_prepare(void);
 void wc_hap_reset_ctrl_conn(wc_hap_t *h);
 void wc_hap_reset_event_conn(wc_hap_t *h);
 

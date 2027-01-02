@@ -15,6 +15,8 @@
 # WC_NAV_SPLIT=1 (experimental, off by default, needs WC_BT_AUDIO=1): navigation prompts play on the car's stock navi
 #   channel, music, Siri and calls stay on Bluetooth. If the iPhone moves music or Siri to the cable, it switches itself
 #   off from the next connection. WC_NAV_SPLIT=2 switches it on again after that.
+# WC_PRESTART=1 (default): the video decoder starts, hidden, as soon as the iPhone has accepted the car, so the first
+#   picture comes sooner. 0 = start it only when the picture is shown (as before R1.4.21).
 WC_DPI=180
 WC_HUD=1
 WC_CLUSTER_MEDIA=1
@@ -22,3 +24,4 @@ WC_BT_AUDIO=1
 WC_PROBE_I2C=1
 WC_AUTH_ONLY=0
 WC_NAV_SPLIT=0
+WC_PRESTART=1

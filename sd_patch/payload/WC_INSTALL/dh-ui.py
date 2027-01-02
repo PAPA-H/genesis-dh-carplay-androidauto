@@ -1351,6 +1351,88 @@ BT_NOTE_B64 = (
     'rPI9EGD0Oe6bs9Ps57lDnpIedlVUPqIe5j+zjest7Ye34setn23/Nq8Wi//78HwTPwMO+F/iZePb6p2OM88mnOUPD4/ZF4cT4ka7G/7HGOJ+MX'
     '2hdfJ2cviXLMS/DgOp5X1/OmYxm8f/a0drJyxooeFMs/REsttdRS166/fLk0kw=='
 )
+# What the person has to do on the iPhone before wired CarPlay can start (dhwc writes its state to PHONE_STATUS_PATH).
+# English text only if the picture cannot be made.
+PHONE_STATUS_PATH = '/tmp/dhwc-status.txt'
+PHONE_NOTES = {
+    'unlock': ('Unlock the iPhone', (
+        'eNrt1T1OwzAUB/AXvcELIhewHI6RIYIrZcyAqBFDNnolnwCu4CMYGNohqnnPTtIWOtggJAb/l9ip+pPjj2eAkpKSkpI/i0aA1nhfUVtq78FsAGJf'
+        'zU/5M++wCZ6j5pnncry9RiPOvL3H4Lgqej15U5XqHR7R1W1sbmggDjotQndCBWAR2PMi1fNPuG9aUB1/efAk0J+pfxCrZ3yTOnvbEYfuzAvjkxJU'
+        'Td4g2LMi2RMjdm30DNI0uXX+6mvy7pvgVV3y6o4oh5bHA0aQ16/rK5QC3TxAf5AW2mRvy15YX1sHb9l/7Nl6j1mewWeUffScks4fV1JMDVjhcMj0'
+        '7hZvuGVv9P4O+MmeAV0NOfM3e2Bow95O3zwOe7wVE73t6qmeD5aePSGkWrz0/WfieoR5u7o5HlTyeT34/ZBzPvSJN2eiJp9jcR29Kcsbw34OnvUN'
+        'O4tXL94bnUCRed44X7xw3ui7X3K8uR5wEVw84HoANtYD8l4/crxYr6JXSY12HV+oV6bS4y7Hi/X0ksf1lD3cySleB+n1/pLH9Z6/t3r/nSfnl4tH'
+        '90e+x+P5sr4nXvb99t+9yz/NXt59XlJSUlKSnU/Al2SU'
+    )),
+    'trust': ('Unlock the iPhone and tap Trust', (
+        'eNrt1bGO1DAQANAxW6Tb8AFW9hcot8jt8in3CUEUbIEUI4or+YET30HpiP8Ar7agjXQFkYh2mBk7m83FPk6CBilTeb3y8yRjTwCWWGKJJZb4x6EB'
+        'rDpjTkMHPWZwXgH43xJrgAoAUYFT9NNk0GJNg+xPXosn9gxTF8+lvDLu2UzDbuJZ3IjncO+9Dt9cPIsfvafJqyNem2tTWyVD8mh7p0qf2cRjbPCg'
+        'A/YsqrnXbbRFq1p+Fu3Egy3ZTom38p6d5Be8FiOP/L7U9tRMPM7P0ZBd9sANHu1g2Pum2OuaiFdutWuCV7icvOH9BU95Lw9vQLzvGXsHyCPVJc9+'
+        'VZLPjr3VWN/gjc8bPHe3gft9tuXSz7yDeLK+Fm88f+y1q9HjYK9bnZNeUWlnvGd+OoNS1BDsdVdej9jgL/JUD5+TXn8Mnn04skerlHfJgy/Z+sDn'
+        'mWPwXsEtFIn3Fzzeqj3+mHiavXIjnkPacPBkHdXXROpbHEbPnEIWweNzXezkPItHrlXm4kXPXyH1+MDrb+E4zq9BPJOXc493LBL3Q49eCLkX3Gck'
+        'v+xluG/+n4u3T3hlyefZe4jsTL0XlOl66C9XXk1eo5L3TcaPPZ6rIh5NmrcJL/QDPXr+nEDEo38s3olnHxJe6FeyNndkzPID8agSkh9+Es8db+Je'
+        '6KcRr5eUKr5778bnHTx7kyHWyX7/XE/6PU2+NuWzvTA59TLp1TB4/P14ypM6PKqvf7/cDatZfsnv0X/iPf3Jr67Gg5f8ni+xxBJLLPEX8RsLCxDU'
+    )),
+    'denied': ('Plug the cable in again and tap Trust', (
+        'eNrt1bGO00AQANBZUixVTEkRxb9AeYUT8yl8QqwrCALJe6K4kh9A9x2UY11BB38Ai/gBIxpLZzLszNprJ1mfxHGlp8o66+f1zO4YYI455phjjkeO'
+        'HQCqzGg4LHio5crhT9L/v5QLRAqsckM3sabST4wFFp1nKIl4dsrL4l77tYAtqpY0UupuSzRo71nKvddQETyk995bOa+Me6YUz6ps8FAtjz3Geg8a'
+        'YA9JRT0k78HF4NnOW3gPj9bXeTXFXvlLgT8rzp+sT0PwgH32wPaee4Jh75tir6li3ufCVlXIX/BWSecp73F5gvdds7eHJO7hLXtS35g3vG/n2esU'
+        'Pub6gkt/Gofgyf5jLxl79WLwONhrFodpjwprbkOheBOwByvwXjPyWqKK7pynWriZ8Frxrojylm9xnhl78Ekv97yf/VzvvYBXsJ7IH5576Q6MG8OK'
+        'vSwVz5LLbu9xOK8xkfpideJpDF7G921lP4vnXFQmeNH9Zyupx5A/bTcjzyTZucdPXk+cjxr7+sp5cF79pkuXrE8/686b33/By+/x/H4Wj1Ld1DtO'
+        'vfbeE1fEZd9fRl7pvCri7VHOW/By/c5edp7vjueeu2guJ7wtSj/gtib9INcZd8So52YgXYuHvye8NYZ+Jf0J9HPD+Uuh90A8VwlZH30Qz/7YxL2n'
+        '2PfT3hPD5JIl36vp9fC+vYcbTVRO9vsz723ck37vLr402b1exp0YBs/enXgauhne4+/Hv6yv+dXt/Zq74u5sfZPfowmvxPRRva1JHuj57/kw9NOX'
+        'R71tN/rde1Pf8znmmGOOOf4n/gIYRf3W'
+    )),
+    'replug': ('Unlock the iPhone and plug the cable in again', (
+        'eNrt1c1q3DAQB/AxhiqHYl97WOLXWKgbv5KWXlxaWIUt7C3pE7Sv0UMPWnLorXmDIuhhrwq9GOpanRnJ8kc2KaU5eiB4vWv/IkujvwGWWmqppZZ6'
+        'upL4JxpX4UGl1hXQ5AD+PPysk1IJ6FI6FfxN9xuvWePR4dE84Gl3zV5XjTy9CZ6iW0956jjhCgnN1HNb9pRzAO3tBi500jqh8RdwuQDhPZV7T+2O'
+        'YPLI6UpClwj+iB7AuRKWf+k9tWXPJOXg6SQzxZpGA+Q1VfTMVoJLhd7Rgyj2UpwQPO897bxHz9d7JslsNXidi569k3AtJh6NT+1SP9HfNvrHgeaP'
+        'xycgek2Nnn7JXtUMnpFKBK9WOO7zfv6893VjDoc4f9Fb5bVEz/xiLzdJXF300lzweBrysmF9g6dvyOP1HXlr8lqbqp9HEHrkbcjj+9tL9mL/oddF'
+        'j/uPvDx4Fr2tLmZerdHLvPd9l3ZumFr23Maom3i1gC17sILSoFepQs+9u33v3e7Js44GQy56LXuXzlWtcwl5KnpNCs/guZ7OX/CoGfT+08ST1Df3'
+        'PdwA2EoVe9S16BU2PlNtBi+9oisGD6/Sh5kndO/ZwRv1X+3Xg+5Xyfs0fo8+eebA6zHMnzCvem/NRz3dH3LwQvG+oH1MntX9+hqaYfTsG+n/YfDM'
+        'fuJZy/3MXusoD+55vp/Zc4VorKQrRV0H7/oI6/V8v/HnuefbifZb9Crxzrxmj/cbdqu8mnghD+TghYBcsXehOQ8A85TzoBIlJSJ6Pg8yqD9OvJBX'
+        '7JUqlbCajO9cx7zyCSteKMm54vMqg/LLxAt5esLjvjnTfZ72HuczbnTOU/RWn4/GuXyW9w95Ie/veW99S6F39uFvXuq/HHtlfOt4D3Oq9/D9ccLj'
+        'dZit7+h9NB9fcydG3on32z96mFNP6l2o/HHv0df9kG69lxEUvPn7fKmlllpqqf+tPyU1cN8='
+    )),
+    'allow': ('Allow CarPlay on the iPhone', (
+        'eNrt1jFvnDAUAOCHPLhDFK8ZrONvMDjHX8rIkDaOIpWtrB2i5o90YMvW/gWiDB3rtEM8INz3bHN3BHON1CyVeMMJmcd3xn48AFhjjTXW+N9CM4Ci'
+        'dS4DkABmfroAKwDaKzzmNLKBXfZxr1vyhhJPYMLEM2nPatZy712ix5Oew7lZx7znRPAu0OuzuTdcMyMKfzT1qp2naVQhNnrQMSDP8bnnbpjNC9go'
+        'cA/B6yirF8E7ca7QrAOG5156rcvnq9fUrFLeu38MXk9ZfXng4Sjz83MO4BS9ipPX8YTHa6YK8nQdvcF7V3uP1o/59Ru9y9x7mUrsbs1kVYCU+iZ6'
+        '5RmOKxs93HzaX+b3N3o6/wAXg+ygSHgNebhj1+TVDrSgcWWi1/GCVoBR/flArxOWLXgt+8TkRfCc1I2jRbfXP9Drar6BE5PT5IFRsnGOu5857phh'
+        '1aJXTr2Ww1A/o2fv0ANbeg9vtdx5LeisSq9f9KDNNHnC4Ah6jrxc4K2rryUxE8+XJ3psk/Canfco29x7HxuhqupsS560ew+zsAo3o5eqvzbsB15S'
+        'k3fuPWgE1Ys63XsxO3g0UKWfDz3xuvfR41TP6gvmUzFR9C7U8+j1C17t65k8rGdjvdejJypTjh71q5n3hNXKF583jPsHWZkn2l/XcAVVX97iVJUK'
+        '/erQo/v+lvZiP6AmiP1g2z1h/Wnhva3qWagX52uZLu7A5cH7/jvthX5FHvYr2Rp8PjT33kZZHMV61sLu5+dK7+n6Oe2Ffkoe9tN31J/Lz3Xwtjaj'
+        '7uX71cxjz7L3bT/Z7+ln7PfDXVi/obQ+fepBXL/s12u9Pr8K+3EemnW4XxlTRw/fH8c8+ufoGb71nlXR8/vxcn5L76O5t4/RO6yXf/Gq6B3W8+u8'
+        'cLjkTSN6S+/zI18O5Rt/ieRv7In1626NNdZY42/xB4SB9M8='
+    )),
+    'setup': ('First setup of wired CarPlay, please wait', (
+        'eNrt1r1u2zAQAOATNLBDEXbsYIiv4DGDW71KH0FBFhkRIgYZOuYN2hfpQCMP0DdoVfQBSqMLCwi+3p1+LFlKEQNZCugAm5Zsf9Ydj5QBllhiiSX+'
+        'ryjpUZ2e1B68AfBI79pYxoJGSAAy+YCSFy6acA4juJjz6nLs4V3vWTRPeh7VvHdA8dzdR/Es3scJJB47T2UOHyNJb+TtRp6X5xr3YDz9eADxeHyc'
+        '9Ti9UeSgxXOaDoI5eoqTqaPGa8bOo3p3Hqc3isvWCyl75Yn3LW6873QkXgYDb/cYhd2Mp6lUtXjo+/pxvu7BiMfj0PNUtsbj9Cb5GvJu13zg96P5'
+        'CAodksfjyIs67xIuTubDKfGM4NV+1C8hqhuPxruBF+ISNHtm6mFsU6qfBh9/3VZ7p/UG4AGln9eQiZfBh3Z+M/BUsC9KPeXRhLubCqyGWv8iz6et'
+        '170v88E9MvA+aWUbb1I/qmz1hzxFHoqXJGA/Y4Woe69GjGh9dJ7VqbJG+iVYNV0i+5/svTYm935dsGe8eOTsOo/Wb1c/q1bKmfn+4+q6H+xBYrhf'
+        '8lUCLp16wKu3nY/4lareza8PxDK3rae5n/ONhmrb9XXjMbI6Xp8ktZX9YM5bg9QvGE3rrSrJ89SHckkZyPzCIWbvgLTerqTvVfCNt5t6oGR+D0bn'
+        '4EN5qaCofo88S7l33nXjFdU1JDMen1DSfyZhr8iDgo1rrq+6ajyHhnIfeRt39bQHvD60eJucGuKN9bIfVJwc7adV/J69fn/OQb212T+927WWfDeF'
+        'j2XFjzzaNnrPicdw0pRr1qtTFK8uh1509Fbd/YNOPsML6UHyDTeCnHiU7xmelF4X4vlt68lJTMVr56PPN6B4B4yn97fWO8aMZ2WtHOfjLM/DxON+'
+        'PsM72R6O9zkJO/hSfz+HwYtn/GF4yUhf2DPLf7olllhiiXPiL6TNH9g='
+    )),
+}
+PHONE_NOTE_OF = {'UNLOCK_PHONE': 'unlock', 'PAIRING_WAIT': 'trust', 'USER_DENIED': 'denied', 'UNLOCK_PHONE_TIMEOUT': 'replug',
+                 'FIRST_SETUP': 'setup', 'SWITCH_W4': 'allow', 'PROBE_DONE': 'replug'}
+
+def phone_note_wanted():
+    try:
+        f = open(PHONE_STATUS_PATH, 'r')
+        try:
+            word = (f.read(200).split() or [''])[0]
+            age = time.time() - os.fstat(f.fileno()).st_mtime
+        finally:
+            f.close()
+    except Exception:
+        return ''
+    if word == 'SWITCH_W4' and 0.0 <= age < 7.0:
+        return ''           # the iPhone needs 1.5 - 5 s for the change when it asks nothing
+    return PHONE_NOTE_OF.get(word, '')
+
 # Live Right-Side Vertical Volume OSD (76x420 on right edge: completely clear of AA left dock & top bar!)
 VOL_X, VOL_Y, VOL_W, VOL_H = 1192, 150, 76, 420
 VOL_OSD_PATH = '/tmp/dh-vol-%s.osd' % MODE
@@ -4226,7 +4308,7 @@ def veil_disabled():
     return False
 
 def main():
-    log('starting R1.4.20 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.23 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4437,6 +4519,59 @@ def main():
         mtxt = ('/%d' % mx).encode('ascii')
         libx.XDrawString(dpy, vol_win, vol_gc, (VOL_W - len(mtxt) * 6) // 2, 405, mtxt, len(mtxt))
         libx.XFlush(dpy)
+
+    # 2a. Notice for the person: what to do on the iPhone (wired CarPlay only, never together with the picture)
+    pnote = {'win': 0, 'gc': None, 'kind': '', 'bmp': {}, 'raise_ts': 0.0, 'poll_ts': 0.0, 'want': ''}
+    if MODE == 'wc':
+        pnote['win'] = libx.XCreateSimpleWindow(dpy, root, (SCR_W - BT_NOTE_W) // 2, 40, BT_NOTE_W, BT_NOTE_H, 2, white, vol_bg)
+        libx.XChangeWindowAttributes(dpy, pnote['win'], 1 << 9, ctypes.byref(swa))
+        libx.XSelectInput(dpy, pnote['win'], 1 << 15)  # ExposureMask
+        libx.XStoreName(dpy, pnote['win'], b'DHPhoneNote')
+        pnote['gc'] = libx.XCreateGC(dpy, pnote['win'], 0, None)
+
+    def draw_pnote():
+        k = pnote['kind']
+        if not k:
+            return
+        if k not in pnote['bmp']:
+            try:
+                import base64, zlib
+                pnote['bmp'][k] = libx.XCreateBitmapFromData(dpy, pnote['win'], zlib.decompress(base64.b64decode(PHONE_NOTES[k][1])), BT_NOTE_W, BT_NOTE_H)
+            except ImportError:
+                pnote['bmp'][k] = 0
+        w, gc_n = pnote['win'], pnote['gc']
+        if pnote['bmp'][k]:
+            libx.XSetForeground(dpy, gc_n, white)
+            libx.XSetBackground(dpy, gc_n, vol_bg)
+            libx.XCopyPlane(dpy, pnote['bmp'][k], w, gc_n, 0, 0, BT_NOTE_W, BT_NOTE_H, 0, 0, 1)
+        else:
+            txt = PHONE_NOTES[k][0].encode('ascii')
+            libx.XSetForeground(dpy, gc_n, vol_bg)
+            libx.XFillRectangle(dpy, w, gc_n, 0, 0, BT_NOTE_W, BT_NOTE_H)
+            libx.XSetForeground(dpy, gc_n, white)
+            libx.XDrawString(dpy, w, gc_n, (BT_NOTE_W - len(txt) * 6) // 2, 34, txt, len(txt))
+
+    def set_pnote(allowed, over_full=False):
+        if not pnote['win']:
+            return
+        now_p = time.time()
+        if not (0.0 <= now_p - pnote['poll_ts'] < 0.5):
+            pnote['poll_ts'] = now_p
+            pnote['want'] = phone_note_wanted()
+        k = allowed and pnote['want'] or ''
+        if not k:
+            if pnote['kind']:
+                pnote['kind'] = ''
+                libx.XUnmapWindow(dpy, pnote['win'])
+                log('iPhone notice off')
+            return
+        if k != pnote['kind'] or (over_full and not (0.0 <= now_p - pnote['raise_ts'] < 1.0)):
+            if k != pnote['kind']:
+                log('iPhone notice: %s' % k)
+            pnote['kind'] = k
+            pnote['raise_ts'] = now_p
+            libx.XMapRaised(dpy, pnote['win'])
+            draw_pnote()
 
     def hide_vol():
         if vol_state['mapped']:
@@ -4659,7 +4794,7 @@ def main():
     libx.XChangeWindowAttributes(dpy, marker_win, 1 << 9, ctypes.byref(swa))
     libx.XStoreName(dpy, marker_win, b'DHStackMarker')
 
-    our_wins = set([btn_win, vol_win, nvol_win, nbtn_win, nmenu_win, host_win, init_win, marker_win])
+    our_wins = set([btn_win, vol_win, nvol_win, nbtn_win, nmenu_win, host_win, init_win, marker_win, pnote['win'] or marker_win])
 
     def query_tree():
         r = c_ulong(0); p = c_ulong(0)
@@ -5055,6 +5190,8 @@ def main():
                             state['trigger_activate'] = True
                 elif ev.window == vol_win and ev.type == 12 and vol_state['mapped']:
                     draw_vol()
+                elif pnote['win'] and ev.window == pnote['win'] and ev.type == 12:
+                    draw_pnote()
                 elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                     draw_nvol()
                 elif ev.window == nbtn_win and ev.type == 12 and nbtn_mapped:
@@ -5127,6 +5264,7 @@ def main():
             prev_connected = connected
 
             if not connected:
+                set_pnote(False)
                 set_dis_xgrab(False)
                 _usb_tuned.clear()
                 if user_active or state['ui_shown'] or btn_mapped or nvol_mapped or nbtn_mapped or nmenu_mapped or host_mapped or init_mapped or vol_state['mapped']:
@@ -5190,7 +5328,7 @@ def main():
                         seen_marker = True
                     continue
                 if w in our_wins:
-                    if (w == btn_win and btn_mapped) or (w == vol_win and vol_state['mapped']) or (w == nvol_win and nvol_mapped) or (w == nbtn_win and nbtn_mapped) or (w == nmenu_win and nmenu_mapped):
+                    if (w == btn_win and btn_mapped) or (w == vol_win and vol_state['mapped']) or (w == nvol_win and nvol_mapped) or (w == nbtn_win and nbtn_mapped) or (w == nmenu_win and nmenu_mapped) or (pnote['kind'] and w == pnote['win']):
                         top_view_win = w
                     continue
                 attr = XWinAttr()
@@ -5307,6 +5445,9 @@ def main():
                     # Uncover the camera picture first: the DIS grab release waits for an X round trip
                     libx.XUnmapWindow(dpy, real_video)
                     libx.XFlush(dpy)
+                if pnote['kind']:
+                    set_pnote(False)
+                    libx.XFlush(dpy)
                 set_dis_xgrab(False)
                 camera_resume_at = 0.0
                 if not was_camera_up:
@@ -5342,6 +5483,11 @@ def main():
                 if camera_resume_pending:
                     camera_resume_at = time.time() + 1.8
                     camera_exit_cls = top_stock_cls
+
+            # The notice never covers a call, SOS or the standby screen, and never the phone picture
+            set_pnote((not state['ui_shown']) and (not (real_video and real_video_viewable)) and bt_st['call'] == 0 and
+                      top_stock_cls not in ('AppBtPhone', 'AppPhone', 'AppStandBy', 'AppIBox'),
+                      bool(cur_stock_full) and top_view_win == cur_stock_full[-1])
 
             if not stock_media_up:
                 stock_dismissed = False
@@ -5820,7 +5966,8 @@ def main():
                 if marker_mapped: libx.XUnmapWindow(dpy, marker_win); marker_mapped = False
                 init_mapped = set_init(False)
                 init_pulse_resume_at = 0.0
-                btn_mapped, last_btn_raise_ts = set_btn(True, top_view_win)
+                # The way back to the phone is on the stock home screen only, never over the stock map, radio or settings
+                btn_mapped, last_btn_raise_ts = set_btn(home_up, top_view_win)
 
             # Floating AA Navi Volume Pill + Stock Navi Volume Menu + opt-in AppNavi pause + Live Volume OSD
             if state['ui_shown']:
@@ -5957,6 +6104,8 @@ def main():
                                     ext_ev = True
                         elif ev.window == vol_win and ev.type == 12 and vol_state['mapped']:
                             draw_vol()
+                        elif pnote['win'] and ev.window == pnote['win'] and ev.type == 12:
+                            draw_pnote()
                         elif ev.window == nvol_win and ev.type == 12 and nvol_mapped:
                             draw_nvol()
                         elif ev.window == nbtn_win and ev.type == 12 and nbtn_mapped:

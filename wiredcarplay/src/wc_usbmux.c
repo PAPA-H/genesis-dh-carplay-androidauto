@@ -204,6 +204,12 @@ out:
     return rc;
 }
 
+/* Random source of the long key calculation: an error ends it at once when the program has to stop */
+static int keygen_rng(void *ctx, unsigned char *out, size_t n)
+{
+    return g_running ? mbedtls_ctr_drbg_random(ctx, out, n) : -1;
+}
+
 static int ensure_host_identity(const char *lockdown_dir)
 {
     if (!lockdown_dir || !lockdown_dir[0]) return -1;
@@ -251,12 +257,14 @@ static int ensure_host_identity(const char *lockdown_dir)
                               (const unsigned char *)pers, strlen(pers)) != 0) goto fail;
 
     wc_log("generating per-car RSA-2048 lockdownd identity in %s (one-time)...", path);
+    wc_set_status("FIRST_SETUP");
+    uint64_t gen_t0 = wc_mono_ms();
     gen_uuid(&drbg, g_host_id.host_id);
     gen_uuid(&drbg, g_host_id.system_buid);
     if (mbedtls_pk_setup(&rk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0 ||
-        mbedtls_rsa_gen_key(mbedtls_pk_rsa(rk), mbedtls_ctr_drbg_random, &drbg, 2048, 65537) != 0) goto fail;
+        mbedtls_rsa_gen_key(mbedtls_pk_rsa(rk), keygen_rng, &drbg, 2048, 65537) != 0) goto fail;
     if (mbedtls_pk_setup(&hk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0 ||
-        mbedtls_rsa_gen_key(mbedtls_pk_rsa(hk), mbedtls_ctr_drbg_random, &drbg, 2048, 65537) != 0) goto fail;
+        mbedtls_rsa_gen_key(mbedtls_pk_rsa(hk), keygen_rng, &drbg, 2048, 65537) != 0) goto fail;
     if (mbedtls_pk_write_key_pem(&rk, (unsigned char *)g_host_id.root_key_pem, sizeof g_host_id.root_key_pem) != 0) goto fail;
     if (mbedtls_pk_write_key_pem(&hk, (unsigned char *)g_host_id.host_key_pem, sizeof g_host_id.host_key_pem) != 0) goto fail;
     if (make_x509_pem(&drbg, &rk, &rk, "CN=DH-CarPlay-Root", "CN=DH-CarPlay-Root", 1, 1,
@@ -286,6 +294,7 @@ static int ensure_host_identity(const char *lockdown_dir)
             snprintf(g_host_id.dir, sizeof g_host_id.dir, "%s", lockdown_dir);
             g_host_id.ready = 1;
             rc = 0;
+            wc_log("lockdownd identity ready (%llums)", (unsigned long long)(wc_mono_ms() - gen_t0));
         }
         free(doc);
     }
@@ -295,6 +304,11 @@ fail:
     mbedtls_ctr_drbg_free(&drbg);
     mbedtls_entropy_free(&ent);
     return rc;
+}
+
+int wc_lockdown_prepare(const char *lockdown_dir)
+{
+    return ensure_host_identity(lockdown_dir);
 }
 
 static int sign_device_cert(const uint8_t *dev_pubkey_pem, size_t dev_pubkey_len,
@@ -747,6 +761,7 @@ int wc_lockdown_start_carkit(wc_mux_t *m, const char *lockdown_dir, const char *
                     session_ok = 1;
                     used_cached = 1;
                     wc_log("lockdownd StartSession OK (cached trust, ssl=%d)", need_ssl);
+                    wc_set_status("TRUSTED");
                 } else {
                     wc_log("lockdownd StartSession rejected (%s), re-pairing", err_s);
                     if (strcmp(err_s, "InvalidHostID") == 0 ||
@@ -844,6 +859,7 @@ int wc_lockdown_start_carkit(wc_mux_t *m, const char *lockdown_dir, const char *
                 free(resp); resp = NULL;
                 paired = 1;
                 wc_log("iPhone %s PAIRED (saved 0600)", mudid);
+                wc_set_status("PAIRED");        /* takes the "tap Trust" notice off the screen */
                 break;
             }
             free(resp); resp = NULL;

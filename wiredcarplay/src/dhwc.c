@@ -50,6 +50,12 @@ static volatile int g_vid_close_pend = 0; /* Edge trigger from NCM RTSP close ->
 static int g_vid_close_req = 0; /* Protected by g_vq_lock */
 static int g_vid_prewarm_req = 0; /* Protected by g_vq_lock */
 static int g_vid_pipe_open = 0; /* Protected by g_vq_lock */
+/* Decoder started before the picture is shown (first connect): it gets no video, so it has no window. Protected by g_vq_lock */
+static int g_vid_prestart = 0;
+static uint64_t g_vid_prestart_end = 0;
+static volatile int g_xw_cam = 1;        /* rear camera on screen, or not known yet */
+static volatile int g_prestart_opt = 1;  /* --no-prestart; also cleared when a hidden decoder showed a window */
+#define VID_PRESTART_MS 20000ULL         /* the stock screen can be up to some seconds later than the session at boot */
 static volatile int g_wait_idr = 1;
 static volatile int g_need_kf = 0;
 static volatile int g_night_mode = 0;
@@ -70,6 +76,7 @@ static int probe_i2c_only = 0;
 static int auth_only_opt = 0;
 #define WC_SPLIT_TAG "R1.4.20"           /* run-dhwc.sh: an "off" note of another version is ignored */
 static int bt_audio_opt = 0;
+static int split_retry = 0;             /* split turned off because a connection with it failed: 1 = for now, 2 = note it when it works */
 static const char *split_flag = NULL;   /* --nav-split FILE: bt_audio_opt=2; FILE is written when the split did not work */
 static int no_xwin = 0;
 
@@ -240,6 +247,7 @@ static void vid_signal_hide(int set_not_shown)
     g_vid_gen++;
     g_wait_idr = 1;
     g_vid_prewarm_req = 0;
+    g_vid_prestart = 0;
     vid_q_drop_all_locked();
     pid_t p = g_vid_active_pid;
     pthread_cond_broadcast(&g_vq_cond);
@@ -257,6 +265,7 @@ static void vid_signal_session_close(void)
     g_vid_gen++;
     g_wait_idr = 1;
     g_vid_prewarm_req = 0;
+    g_vid_prestart = 0;
     vid_q_drop_all_locked();
     pid_t p = g_vid_active_pid;
     pthread_cond_broadcast(&g_vq_cond);
@@ -265,6 +274,29 @@ static void vid_signal_session_close(void)
         kill(-p, SIGTERM);
         kill(p, SIGTERM);
     }
+}
+
+/* g_vq_lock held: may a decoder process exist now? Video is only ever written while the picture is shown. */
+static int vid_may_run_locked(void)
+{
+    return (g_video_shown && !g_vid_hide_req) || g_vid_prestart;
+}
+
+/* The iPhone has accepted us, the picture follows in about 2 s: start the decoder now, it needs 1-3.6 s. */
+static void vid_prestart(void)
+{
+    if (!g_prestart_opt || !video_cmd || !video_cmd[0] || g_xw_cam) return;
+    int go = 0;
+    pthread_mutex_lock(&g_vq_lock);
+    if (!g_video_shown && !g_vid_prestart && !g_vid_pipe_open && !g_vid_close_req) {
+        g_vid_prestart = 1;
+        g_vid_prestart_end = wc_mono_ms() + VID_PRESTART_MS;
+        g_vid_prewarm_req = 1;
+        go = 1;
+        pthread_cond_broadcast(&g_vq_cond);
+    }
+    pthread_mutex_unlock(&g_vq_lock);
+    if (go) wc_log("video decoder started ahead (hidden, no video yet)");
 }
 
 /* ---------- Zero-Race Apple USB Bus + Device Node Locking & drivers_autoprobe Guard ---------- */
@@ -634,7 +666,13 @@ static void *vid_writer_thread(void *arg)
 
         pthread_mutex_lock(&g_vq_lock);
         while (g_running && g_vq_cnt == 0 && !g_vid_close_req && !g_vid_prewarm_req &&
-               !(g_vid_pipe_open && (!g_video_shown || g_vid_hide_req))) {
+               !(g_vid_pipe_open && !vid_may_run_locked())) {
+            if (g_vid_prestart && wc_mono_ms() >= g_vid_prestart_end) {
+                g_vid_prestart = 0;
+                g_vid_prewarm_req = 0;
+                wc_log("video decoder started ahead was not needed -> stopped");
+                continue;
+            }
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 100000000L;
@@ -645,7 +683,7 @@ static void *vid_writer_thread(void *arg)
             pthread_mutex_unlock(&g_vq_lock);
             break;
         }
-        if (g_vid_close_req || !g_video_shown || g_vid_hide_req) {
+        if (g_vid_close_req || !vid_may_run_locked()) {
             g_vid_close_req = 0;
             g_vid_prewarm_req = 0;
             vid_q_drop_all_locked();
@@ -678,7 +716,7 @@ static void *vid_writer_thread(void *arg)
         if ((do_prewarm || fr.data) && g_vid.fd < 0 && video_cmd && video_cmd[0]) {
             int ok_spawn = 0;
             pthread_mutex_lock(&g_vid.lock);
-            if (g_video_shown && !g_vid_hide_req && pipe_ensure_locked(&g_vid, video_cmd) == 0) {
+            if (((g_video_shown && !g_vid_hide_req) || g_vid_prestart) && pipe_ensure_locked(&g_vid, video_cmd) == 0) {
                 ok_spawn = 1;
             }
             pid_t new_pid = g_vid.pid;
@@ -1008,6 +1046,7 @@ static void *xwin_thread(void *arg)
         wc_xid_t video = 0;
         int s_rc = xwin_scan_once(&xf, dpy, root, &cam_up, &host_up, &block_raise, &video, &vid_view, &vid_top);
         int want = (s_rc == 0) && (!cam_up) && host_up;
+        g_xw_cam = (s_rc != 0) || cam_up;
 
         if (!want) {
             /* Unmap video window FIRST + XSync so AppCamera is uncovered immediately! */
@@ -1017,7 +1056,14 @@ static void *xwin_thread(void *arg)
             }
             pthread_mutex_lock(&g_vq_lock);
             int cur_shown = g_video_shown;
+            int ahead = g_vid_prestart;
             pthread_mutex_unlock(&g_vq_lock);
+            if (!cur_shown && ahead && (g_xw_cam || (video && vid_view))) {
+                vid_signal_hide(1);
+                if (!g_xw_cam) g_prestart_opt = 0;      /* this decoder opens its window without video: never again */
+                wc_log("xwin: decoder started ahead stopped (%s)",
+                       cam_up ? "AppCamera" : g_xw_cam ? "X11 scan err" : "it opened a window, switched off for this run");
+            }
             if (cur_shown) {
                 vid_signal_hide(1);
                 wc_log("xwin: video hidden (%s) -> unmapped + decoder stopped immediately",
@@ -1030,6 +1076,7 @@ static void *xwin_thread(void *arg)
                 g_vid_hide_req = 0;
                 g_wait_idr = 1;
                 g_video_shown = 1;
+                g_vid_prestart = 0;     /* from now on the normal rules */
                 pthread_cond_broadcast(&g_vq_cond);
             } else {
                 g_vid_hide_req = 0;
@@ -1915,6 +1962,21 @@ static int cp_try_get(void)
 /* Time for the next attempt? sent_ms = latest 0x4301; repeated = its one repeat already went out (or is not possible);
  * closed_ms = since when :7000 is closed again after a handshake without RECORD (0 = open or never opened);
  * unpaired = no pairing under this identity yet: the driver may still have to answer a question on the iPhone */
+/* bt_audio_opt=2: has a connection that got as far as AirPlay ended without a video stream? Then the next one is made
+ * without the typed prompt entries (same audio part as R1.4.17), before the other ways are tried. */
+static int split_failed(uint32_t hs_cnt, int vid_seen, uint64_t now, uint64_t closed_ms, int unpaired)
+{
+    return bt_audio_opt == 2 && hs_cnt > 0 && !vid_seen && closed_ms != 0 && now - closed_ms >= (unpaired ? 20000ULL : 8000ULL);
+}
+
+static void split_off_note(void)
+{
+    int ffd = split_flag ? open(split_flag, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+    int wok = ffd >= 0 && write(ffd, WC_SPLIT_TAG "\n", sizeof WC_SPLIT_TAG) == (ssize_t)sizeof WC_SPLIT_TAG;
+    if (ffd >= 0) { (void)fsync(ffd); close(ffd); }
+    wc_log("nav split switched off (saved=%d)", wok);
+}
+
 static int cp_next_try_due(uint64_t now, uint64_t sent_ms, int repeated, int tx_ok, uint32_t hs_cnt,
                            int ever_recorded, uint64_t closed_ms, int unpaired)
 {
@@ -2239,6 +2301,7 @@ static void *iap2_control_thread(void *arg)
     live_sess_t *s = (live_sess_t *)arg;
     int attempt = 0;
     int backoff_s = 3;
+    int prestarted = 0;
     while (g_running && !s->abort) {
         attempt++;
         wc_mux_init(&s->mux, live_mux_usb_wr, live_mux_usb_rd, s, &s->abort);
@@ -2296,6 +2359,10 @@ static void *iap2_control_thread(void *arg)
                     break;
                 }
                 if (s->iap2.link_up) backoff_s = 3;
+                if (s->iap2.auth_ok && !prestarted) {
+                    prestarted = 1;             /* once per connection */
+                    vid_prestart();
+                }
             } else if (!s->iap2.link_up && (wc_mono_ms() - last_syn >= 1500)) {
                 wc_iap2_send_syn(&s->iap2);
                 last_syn = wc_mono_ms();
@@ -2924,7 +2991,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             int warned_no_ntb = 0;
             int in_err_logs = 0;
             int mdns_fail_streak = 0;
-            int cp_recorded = 0, cp_gave_up = 0;
+            int cp_recorded = 0, cp_gave_up = 0, vid_seen = 0;
             uint64_t cp_closed_ms = 0;
             const char *exit_reason = "signal";
             uint8_t rxbuf[MAX_USB_BULK];
@@ -3065,6 +3132,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                                     sess->ncm.rtsp_hs_cnt, cp_recorded || streaming_now, cp_closed_ms,
                                     sess->ap.hap.num_peers == 0);
                 uint32_t cp_hs = sess->ncm.rtsp_hs_cnt;
+                if (sess->ap.video_configured) vid_seen = 1;
+                int cp_unpaired = (sess->ap.hap.num_peers == 0);
                 pthread_mutex_unlock(&g_sess_lock);
                 if (streaming_now && !cp_recorded) {
                     cp_recorded = 1;
@@ -3072,6 +3141,18 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                            cp_try_get() + 1, CP_TRY_MAX, cp_prof.gen, sess->ap.hap.srcvers);
                     cp_profile_save(cp_prof);
                     cp_try_set(0);
+                }
+                if (vid_seen && split_retry) {
+                    wc_log("nav split: this connection works without it");
+                    if (split_retry == 2) split_off_note();
+                    split_retry = 0;
+                }
+                if (split_failed(cp_hs, vid_seen, now, cp_closed_ms, cp_unpaired)) {
+                    wc_log("nav split: the iPhone closed AirPlay before the picture -> connecting again without it");
+                    bt_audio_opt = 1;
+                    split_retry = 2;
+                    exit_reason = "no_airplay";
+                    break;
                 }
                 if (cp_due) {
                     int next = cp_try_get() + 1;
@@ -3101,10 +3182,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 if (bt_audio_opt == 2 && sess->ap.split_main_seen) {
                     /* Music or Siri moved to the cable: this connection plays them, the next one is all Bluetooth again */
                     bt_audio_opt = 1;
-                    int ffd = split_flag ? open(split_flag, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
-                    int wok = ffd >= 0 && write(ffd, WC_SPLIT_TAG "\n", sizeof WC_SPLIT_TAG) == (ssize_t)sizeof WC_SPLIT_TAG;
-                    if (ffd >= 0) { (void)fsync(ffd); close(ffd); }
-                    wc_log("nav split switched off (saved=%d)", wok);
+                    split_off_note();
                 }
                 int aud_idle = 0;
                 pthread_mutex_lock(&g_aud.lock);
@@ -3223,6 +3301,12 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                    sess->ncm.rx_bad_cnt, sess->ncm.rx_eth_cnt, sess->ncm.tx_ok_cnt, sess->ncm.tx_err_cnt);
             int usb_lost = (strcmp(exit_reason, "config_theft") == 0 ||
                             strcmp(exit_reason, "usb_disconnected") == 0);
+            if (bt_audio_opt == 2 && usb_lost && g_running && sess->ncm.rtsp_hs_cnt > 0 && !vid_seen) {
+                /* The phone left, or the cable was pulled: not known which, so nothing is noted */
+                wc_log("nav split: connection lost before the picture -> next one without it");
+                bt_audio_opt = 1;
+                split_retry = 1;
+            }
             int want_retry = (usb_lost ||
                               strcmp(exit_reason, "bulk_in_err_limit") == 0 ||
                               strcmp(exit_reason, "out_stalled") == 0);
@@ -3303,6 +3387,7 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             pthread_mutex_unlock(&g_aud.lock);
             wc_log("session ended (vid_q_drops=%u)", g_vid_q_drops);
             g_vid_q_drops = 0;
+            wc_hap_srp_prepare();       /* for the next connection */
         }
     } else {
         wc_log("CDC-NCM bring-up incomplete (ctrl=%d data=%d alt=%d theft=%d mfi=%d)",
@@ -3400,6 +3485,8 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--nav-split") == 0 && i + 1 < argc) {
             bt_audio_opt = 2;
             split_flag = argv[++i];
+        } else if (strcmp(argv[i], "--no-prestart") == 0) {
+            g_prestart_opt = 0;
         } else if (strcmp(argv[i], "--no-xwin") == 0) {
             no_xwin = 1;
             g_video_shown = 1;
@@ -3431,8 +3518,9 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.20 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
+    wc_log("dhwc starting (R1.4.23 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt, bt_audio_opt);
+    if (!probe_once && !probe_i2c_only && !auth_only_opt) wc_hap_srp_prepare();
     probe_host_capabilities();
 
     wc_mfi_t mfi;
@@ -3469,6 +3557,10 @@ int main(int argc, char **argv)
     if (video_cmd && !probe_once && !no_xwin) {
         if (pthread_create(&xwin_th, NULL, xwin_thread, NULL) == 0) xwin_started = 1;
     }
+
+    /* First use in this car: the key pair takes up to half a minute. The iPhone just charges meanwhile. */
+    if (!probe_once && !auth_only_opt && wc_lockdown_prepare(lockdown_dir) != 0 && g_running)
+        wc_log("WARN: lockdownd identity not ready (%s), trying again with the iPhone", lockdown_dir);
 
     int did_run = 0;
     int absent_ticks = 0;

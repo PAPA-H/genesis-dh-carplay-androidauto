@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <time.h>
 #include <sys/stat.h>
 
 #include "mbedtls/sha512.h"
@@ -17,6 +19,8 @@
 #include "mbedtls/ecp.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/dhm.h"
+#include "mbedtls/aes.h"
+#include "mbedtls/entropy.h"
 
 /* Constant-time byte comparison (returns 0 iff equal) */
 static int ct_memcmp(const uint8_t *a, const uint8_t *b, size_t n)
@@ -772,6 +776,107 @@ out:
     return rc;
 }
 
+/* One prepared SRP set. Each set is handed out once and never reused. */
+static pthread_mutex_t g_srp_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_srp_cond = PTHREAD_COND_INITIALIZER;
+static int g_srp_state = 0;             /* 0 none, 1 being computed, 2 ready */
+static wc_hap_t g_srp_pool;             /* only the srp_* fields are used */
+
+static void *srp_prepare_thread(void *arg)
+{
+    wc_hap_t *t = (wc_hap_t *)arg;
+    mbedtls_entropy_context ent;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_entropy_init(&ent);
+    mbedtls_ctr_drbg_init(&drbg);
+    uint64_t t0 = wc_mono_ms();
+    int ok = 0;
+    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &ent, (const unsigned char *)"dhwc-srp-pool", 13) == 0 &&
+        hap_srp_precompute(t, &drbg) == 0) ok = 1;
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&ent);
+    pthread_mutex_lock(&g_srp_lock);
+    if (ok) {
+        mbedtls_mpi_free(&g_srp_pool.srp_b);
+        mbedtls_mpi_free(&g_srp_pool.srp_v);
+        g_srp_pool.srp_b = t->srp_b;    /* the numbers move over, t must not free them */
+        g_srp_pool.srp_v = t->srp_v;
+        memcpy(g_srp_pool.srp_salt, t->srp_salt, sizeof g_srp_pool.srp_salt);
+        memcpy(g_srp_pool.srp_B, t->srp_B, sizeof g_srp_pool.srp_B);
+    } else {
+        mbedtls_mpi_free(&t->srp_b);
+        mbedtls_mpi_free(&t->srp_v);
+    }
+    g_srp_state = ok ? 2 : 0;
+    pthread_cond_broadcast(&g_srp_cond);
+    pthread_mutex_unlock(&g_srp_lock);
+    memset(t, 0, sizeof *t);
+    free(t);
+    wc_log("HAP: pairing numbers prepared ahead (%llums, ok=%d)", (unsigned long long)(wc_mono_ms() - t0), ok);
+    return NULL;
+}
+
+void wc_hap_srp_prepare(void)
+{
+    pthread_mutex_lock(&g_srp_lock);
+    int busy = (g_srp_state != 0);
+    if (!busy) g_srp_state = 1;
+    pthread_mutex_unlock(&g_srp_lock);
+    if (busy) return;
+
+    /* mbedTLS builds its shared AES tables on first use: do that here, not in two threads at once */
+    static const unsigned char zk[16] = { 0 };
+    mbedtls_aes_context a;
+    mbedtls_aes_init(&a);
+    (void)mbedtls_aes_setkey_enc(&a, zk, 128);
+    mbedtls_aes_free(&a);
+
+    wc_hap_t *t = calloc(1, sizeof *t);
+    pthread_t th;
+    if (t) {
+        mbedtls_mpi_init(&t->srp_b);
+        mbedtls_mpi_init(&t->srp_v);
+        if (pthread_create(&th, NULL, srp_prepare_thread, t) == 0) {
+            pthread_detach(th);
+            return;
+        }
+        free(t);
+    }
+    pthread_mutex_lock(&g_srp_lock);
+    g_srp_state = 0;
+    pthread_cond_broadcast(&g_srp_cond);
+    pthread_mutex_unlock(&g_srp_lock);
+}
+
+/* 0 = h got a prepared set. One that is on its way is waited for: starting over would take longer. */
+static int hap_srp_take(wc_hap_t *h)
+{
+    int rc = -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 10;
+    pthread_mutex_lock(&g_srp_lock);
+    while (g_srp_state == 1) {
+        if (pthread_cond_timedwait(&g_srp_cond, &g_srp_lock, &ts) == ETIMEDOUT) break;
+    }
+    if (g_srp_state == 2) {
+        mbedtls_mpi_free(&h->srp_b);
+        mbedtls_mpi_free(&h->srp_v);
+        h->srp_b = g_srp_pool.srp_b;
+        h->srp_v = g_srp_pool.srp_v;
+        mbedtls_mpi_init(&g_srp_pool.srp_b);
+        mbedtls_mpi_init(&g_srp_pool.srp_v);
+        memcpy(h->srp_salt, g_srp_pool.srp_salt, sizeof h->srp_salt);
+        memcpy(h->srp_B, g_srp_pool.srp_B, sizeof h->srp_B);
+        h->srp_pre_ready = 1;
+        h->srp_pre_used = 0;
+        g_srp_state = 0;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&g_srp_lock);
+    return rc;
+}
+
 static void srp_compute_m1(const uint8_t hN_xor_hg[64], const uint8_t hI[64],
                            const uint8_t salt[16],
                            const uint8_t *A_bytes, size_t A_len,
@@ -978,7 +1083,7 @@ int wc_hap_init(wc_hap_t *h, const char *store_dir, mbedtls_ctr_drbg_context *dr
     int brc = (store_dir && store_dir[0]) ? wc_hap_bind_store(h, store_dir) : 0;
 
     /* Precompute 3072-bit SRP-6a v & B ONCE ahead of time so M1->M2 replies in <1ms! */
-    if (drbg) (void)hap_srp_precompute(h, drbg);
+    if (drbg && hap_srp_take(h) != 0) (void)hap_srp_precompute(h, drbg);
     return brc;
 }
 
@@ -1115,7 +1220,7 @@ int wc_hap_handle_pair_setup(wc_hap_t *h, mbedtls_ctr_drbg_context *drbg, int hk
         h->await_m5_or_transient = 0;
 
         if (!h->srp_pre_ready || h->srp_pre_used) {
-            if (hap_srp_precompute(h, drbg) != 0) {
+            if (hap_srp_take(h) != 0 && hap_srp_precompute(h, drbg) != 0) {
                 wc_log("AirPlay HAP /pair-setup M1 SRP precompute failed");
                 return tlv8_reply_err(resp_out, 2, HAP_ERR_UNKNOWN);
             }

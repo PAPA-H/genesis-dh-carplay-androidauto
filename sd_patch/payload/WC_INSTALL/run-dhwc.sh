@@ -234,9 +234,9 @@ if [ -n "$AMP_PID" ] && [ -r "/proc/$AMP_PID/status" ]; then
   AMP_CREDS=$(awk '/^(Uid|Groups|CapEff):/{gsub(/[ \t]+/," "); printf "%s; ", $0}' "/proc/$AMP_PID/status" 2>/dev/null)
 fi
 BUS_LS=$(ls -ld /run/udev /dev/.udev /dev/bus/usb/002 /proc/bus/usb/002 /proc/dh_usb_port_reset 2>/dev/null | tr '\n' '|' )
-echo "$(date) run-dhwc R1.4.20: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
+echo "$(date) run-dhwc R1.4.23: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
 
-rm -f "$FIFO" 2>/dev/null
+rm -f "$FIFO" /tmp/dhwc-status.txt 2>/dev/null
 mkfifo -m 0600 "$FIFO" 2>/dev/null || true
 
 # Launch dh-ui.py in dedicated 'wc' mode (skip overlay/touch grab when WC_AUTH_ONLY=1)
@@ -277,6 +277,7 @@ set -- -p "${WC_DPI:-180}" -s /tmp/dhwc-status.txt -m "$D/mfi" -l "$D/lockdown" 
 [ "${WC_AUTH_ONLY:-0}" = "1" ] && set -- --auth-only "$@"
 [ "${WC_BT_AUDIO:-0}" = "1" ] && [ "$NAV_SPLIT" = "0" ] && set -- --bt-audio "$@"
 [ "$NAV_SPLIT" = "1" ] && set -- --nav-split "$SPLIT_OFF" "$@"
+[ "${WC_PRESTART:-1}" = "0" ] && set -- --no-prestart "$@"
 [ -n "$VID_CMD" ] && set -- "$@" -V "$VID_CMD"
 [ -n "$AUD_CMD" ] && set -- "$@" -A "$AUD_CMD"
 [ -n "$MIX_CMD" ] && set -- "$@" -X "$MIX_CMD"

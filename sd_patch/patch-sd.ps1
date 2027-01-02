@@ -370,7 +370,7 @@ function Invoke-Apply([string]$Root) {
     # Preserve user-placed WC_INSTALL\mfi and user opt-in/config files safely via try/finally
     $savedWc = Join-Path $env:TEMP ("dh_wc_keep_" + $PID)
     $hasSavedWc = $false
-    foreach ($keep in @('mfi', 'wc.conf', 'disable', 'enable', 'enable-wc')) {
+    foreach ($keep in @('mfi', 'wc.conf', 'disable', 'enable', 'enable-wc', 'enable.txt', 'enable-wc.txt')) {
         $kp = Join-Path $wcDst $keep
         if (Test-Path -LiteralPath $kp) {
             if (-not $hasSavedWc) { New-Item -ItemType Directory -Force -Path $savedWc | Out-Null; $hasSavedWc = $true }
@@ -396,6 +396,21 @@ function Invoke-Apply([string]$Root) {
     Get-ChildItem -LiteralPath $cpDst,$aaDst,$wcDst -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Write-Ok "파일 복사 완료"
 
+    # 유선 CarPlay는 기본이 꺼짐: 메뉴로 실행했을 때 한 번 물어본다 (이미 켰거나 disable 파일이 있으면 묻지 않음)
+    $wcOn = $false
+    foreach ($n in @('enable', 'enable-wc', 'enable.txt', 'enable-wc.txt')) { if (Test-Path -LiteralPath (Join-Path $wcDst $n)) { $wcOn = $true } }
+    if ((-not $wcOn) -and ($Action -eq 'menu') -and (Test-Path -LiteralPath $wcDst) -and (-not (Test-Path -LiteralPath (Join-Path $wcDst 'disable')))) {
+        Write-Host ""
+        Write-Host "  아이폰을 케이블로 직접 연결하는 [유선 CarPlay]를 켤까요? (무선 동글만 쓰면 N)" -ForegroundColor Yellow
+        Write-Host "  켜면 케이블로 연결한 아이폰은 순정 iPod 재생 대신 CarPlay로 열립니다." -ForegroundColor Yellow
+        $ans = Read-Host "  Y = 켜기 / N = 끄기"
+        if ("$ans".Trim() -match '^(y|Y|ㅛ|예|네)') {
+            [System.IO.File]::WriteAllBytes((Join-Path $wcDst 'enable'), (New-Object byte[] 0))
+            $wcOn = $true
+        }
+    }
+    if ($wcOn) { Write-Ok "유선 CarPlay: 켜짐" } else { Write-Warn "유선 CarPlay: 꺼짐 (켜려면 WC_INSTALL 폴더에 빈 파일 enable 추가)" }
+
     Write-Host "`n[3/3] 복사된 SD카드 무결성 검증..."
     $verified = Invoke-Verify $Root
     if (-not $verified) {
@@ -407,6 +422,9 @@ function Invoke-Apply([string]$Root) {
     Write-Host "  1) Windows에서 '하드웨어 안전하게 제거' 후 SD카드를 분리하세요." -ForegroundColor Green
     Write-Host "  2) 차량 내비 슬롯 삽입 -> 홈 > 설정 > 시스템 정보 > 업데이트" -ForegroundColor Green
     Write-Host "  3) 재시동 후 CarLinkit(CarPlay) / USB 케이블(Android Auto) 사용" -ForegroundColor Green
+    if ($wcOn) {
+        Write-Host "  4) 유선 CarPlay 첫 연결: 아이폰 잠금을 풀고 케이블 연결 -> '신뢰'와 CarPlay '허용' 누르기" -ForegroundColor Green
+    }
     Write-Host "============================================================" -ForegroundColor Green
 }
 

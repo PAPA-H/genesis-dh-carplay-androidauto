@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.4.20`)
+# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.4.23`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -44,7 +44,8 @@
 
 ### 1단계. 패치 파일 내려받기
 * 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.4.20.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
-  * `R1.4.20`은 PC 시험만 통과했고 **실차 확인 전**입니다. 문제가 있으면 [`R1.4.18`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.4.18)로 되돌릴 수 있습니다.
+  * 초록색 **`<> Code`** 로 받으면 최신 `R1.4.23`, **`Releases`** 에서 받으면 `R1.4.20`입니다.
+  * `R1.4.20`과 `R1.4.23`은 PC 시험만 통과했고 **실차 확인 전**입니다. 문제가 있으면 [`R1.4.18`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.4.18)로 되돌릴 수 있습니다.
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -76,7 +77,7 @@
   * **순정 음성인식·경로검색 화면(`AppVR`)은 표시되지 않습니다.** 다시 쓰려면 SD카드 최상위에 빈 파일 `enable-stock-vr`를 넣으세요. SOS·전화·후방카메라는 그대로입니다.
 * **아이폰 (동글 없는 USB 화면 미러링 · 보기 전용)**: 동글 없이 아이폰을 USB 직결 후 화면 왼쪽 위 **미러링 버튼**(폰→화면 아이콘) 터치 → 최초 1회 아이폰 **`이 컴퓨터 신뢰`** 허용 *(소리는 차량 순정 블루투스 유지, 터치 시 우측 상단 `[ X EXIT ]` 또는 DIS `HOME`/`BACK`으로 종료. iOS 16 이하 지원 — iOS 17/18은 Apple USB Valeria 프로토콜 차단으로 CarLinkit 무선 CarPlay 사용을 권장합니다)*.
 * **후방카메라**: **후진(R)** 시 즉시 순정 후방카메라로 전환되고, **주행(D/P)** 시 자동으로 다시 돌아옵니다.
-* **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. *(CarPlay도 연결 시 Android Auto와 동일하게 자동 화면 전환)*
+* **순정 화면 ↔ 전환**: 차량 **`HOME` / `NAVI` / `RADIO` / `SETUP`** 버튼으로 순정 이동, 순정 홈 버튼 옆의 **Android Auto**(A 모양 화살표) / **CarPlay**(고리와 재생 화살표) 아이콘 버튼으로 다시 복귀. 이 아이콘은 **순정 홈 화면에서만** 보입니다(`R1.4.23`부터, 순정 내비에서는 `HOME`을 먼저 누르세요). *(CarPlay도 연결 시 Android Auto와 동일하게 자동 화면 전환)*
 * **안내음 크기 조절 & 순정 겹침 방지**: AA·CarPlay 화면 위에 플로팅 버튼 없이, **DIS 다이얼 클릭을 0.7초 길게 누르면** 화면 중앙에 **순정 내비 음성안내(`0x02`) · 알림/믹스(`0x70`) 음량 조절 메뉴(`0~45`)**가 열립니다. **조그 다이얼 회전으로 ± 조절**, 짧은 클릭/상하 틸트로 항목 전환, `BACK`(또는 10초 무조작)으로 닫으며 순정 `AppNavi`와 동일한 경로(`0x0113`)로 즉시 반영됩니다 *(예전 플로팅 버튼 복원은 `show-vol-btn`, 메뉴 완전 비활성은 `disable-vol-menu` 파일 추가)*. AA·CarPlay 화면이 떠 있는 동안 순정 내비 음성과 HUD 순정 제한속도 아이콘이 자동으로 가려지고 순정 내비(`AppNavi`) CPU 우선순위만 `nice +10`으로 낮춰 **720p 무드롭 영상과 스마트 크루즈(SCC) 도로 정보를 동시에 유지**하며, 순정 화면·후방카메라로 나가면 즉시 원복됩니다.
 
 <details>
@@ -94,7 +95,7 @@
 | HUD 전체 끄기 (제한속도 숨김 포함) | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud` |
 | HUD 순정 제한속도/단속 아이콘(`0x01E5`) 계속 표시 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `disable-hud-speed-hide` *(길안내 HUD는 유지)* |
 | 계기판 iPod 미디어 제목/재생시간(`0x0114`+`0x048F`) 켜기 (선택) | 기본 꺼짐 *(순정 BT↔iPod HUD 아이콘 반복 방지)* — 필요 시 SD `AA_INSTALL` 또는 `CP_INSTALL`에 빈 파일 `enable-cluster-media` 추가 |
-| 유선 네이티브 CarPlay (`WC_INSTALL` · `dhwc`, 동글 없이 케이블 연결) 켜기 | 기본 꺼짐 *(순정 iPod 보호)* — SD `WC_INSTALL`에 빈 파일 `enable` 추가. 세부 설정은 `wc.conf.example`을 `wc.conf`로 복사해 사용 |
+| 유선 네이티브 CarPlay (`WC_INSTALL` · `dhwc`, 동글 없이 케이블 연결) 켜기 | 기본 꺼짐 *(순정 iPod 보호)* — `Patch-SD`가 켤지 물어보면 `Y`, 또는 SD `WC_INSTALL`에 빈 파일 `enable` 추가(`R1.4.22`부터 `enable.txt`도 인식). 첫 연결 때는 아이폰 잠금을 풀고 "신뢰"와 CarPlay "허용"을 누르세요. 세부 설정은 `wc.conf.example`을 `wc.conf`로 복사해 사용 |
 | 유선 CarPlay 소리 경로 | `wc.conf`의 `WC_BT_AUDIO=1` *(기본값: 음악·Siri·통화 모두 차량 순정 블루투스, 아이폰 블루투스 연결 필요)* / `0` = USB 소리 *(실험, 차량 마이크는 무음)* |
 | 유선 CarPlay 길 안내 음성만 순정 내비 음성 채널로 내기 (실험, `R1.4.20`, 실차 미확인) | `wc.conf`에 `WC_NAV_SPLIT=1` *(기본 `0`, `WC_BT_AUDIO=1` 필요)*. 음악·Siri·통화는 블루투스 유지. 아이폰이 음악·Siri를 케이블로 옮기면 다음 연결부터 저절로 꺼지며, `2`로 바꾸면 다시 켜짐 |
 | 순정 블루링크 경로가 3G 음영에서 로컬 경로로 바뀌는 현상 완화 (실차 검증 필요) | `sd_patch\bluelink_fix\Apply-Bluelink-Fix.cmd` 실행 — 원리·설정·복원은 [`BLUELINK_FIX.md`](BLUELINK_FIX.md) |
@@ -136,7 +137,7 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `R1.4.20 (v9.20)` *(AA·동글 CarPlay·유선 CarPlay 공통)*
+* **최신 버전**: `R1.4.23 (v9.23)` *(AA·동글 CarPlay·유선 CarPlay 공통)*
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `WC_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `wiredcarplay/`(유선 네이티브 CarPlay `dhwc` 모듈형 C99 소스·빌드), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
@@ -153,7 +154,7 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `R1.4.20`)
+## ✅ 지금까지 개선된 내용 (`v1` → `R1.4.23`)
 
 ### 한눈에 보기 (`R1.1.0` 정식 릴리즈 현황)
 
@@ -172,7 +173,10 @@
 
 ### 버전별 상세
 
-* **유선 CarPlay 실사용화 · 음성 블루투스 통일 · 휴대폰 내비 HUD 우선 (`R1.4.1` → `R1.4.20`)**:
+* **유선 CarPlay 실사용화 · 음성 블루투스 통일 · 휴대폰 내비 HUD 우선 (`R1.4.1` → `R1.4.23`)**:
+  * **`R1.4.23`** *(PC 시험만 통과, 실차 미확인)*: AA·CarPlay로 돌아가는 아이콘을 순정 홈 화면에서만 표시
+  * **`R1.4.22`** *(PC 시험만 통과, 실차 미확인)*: 유선 CarPlay를 처음 쓰는 차량 지원. 잠금 해제·"신뢰"·"허용" 안내를 차 화면에 한글로 표시, 보안 키를 아이폰 전환 전에 미리 생성, 음성 분리(`WC_NAV_SPLIT=1`) 때문에 화면 전에 끊기면 자동으로 끄고 재연결, `Patch-SD`가 유선 CarPlay를 켤지 질문
+  * **`R1.4.21`** *(PC 시험만 통과, 실차 미확인)*: 유선 CarPlay 첫 연결 시간 단축(영상 디코더·페어링 계산 미리 준비, 필요한 파일 미리 읽기)
   * **`R1.4.20`** *(PC 시험만 통과, 실차 미확인)*: 유선 CarPlay 길 안내 음성만 순정 내비 채널로 내는 선택 기능(`WC_NAV_SPLIT=1`, 기본 꺼짐). `R1.4.19`의 주 오디오 "절대 금지" 선언을 되돌리고, 케이블로 온 음악·Siri를 버리지 않고 재생. CAN 연결 실패 시 터치가 끊길 수 있던 중복 닫기 수정
   * **`R1.4.18`**: AA·CarPlay 중 휴대폰 내비가 항상 HUD 우선, 음성 버튼 누를 때 순정 화면 깜빡임 가림, 유선 CarPlay 길 안내 정보 요청 방식 개선
   * **`R1.4.16`**: 세 모드의 음성인식을 차량 순정 블루투스 한 경로로 통일, 순정 음성인식 화면(`AppVR`) 숨김
