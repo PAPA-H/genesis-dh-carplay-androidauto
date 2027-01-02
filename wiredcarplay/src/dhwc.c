@@ -3386,7 +3386,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.13 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
+    wc_log("dhwc starting (R1.4.14 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt);
     probe_host_capabilities();
 

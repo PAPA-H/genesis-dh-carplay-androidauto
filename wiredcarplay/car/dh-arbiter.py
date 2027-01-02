@@ -35,6 +35,7 @@ UPD_LOCK_PATH = os.path.join(RW_DIR, 'dh-update.lock')
 STATE_PATH    = os.path.join(TMP_DIR, 'dh-arbiter.state')
 PID_PATH      = os.path.join(TMP_DIR, 'dh-arbiter.pid')
 LOG_PATH      = os.path.join(RW_DIR, 'dh-arbiter.log')
+UPG_PASS_PATH = os.path.join(RW_DIR, 'home/meego/upgrade_pass')
 
 # Known Android USB VIDs (matching aahu.c:239-250 + common OEMs). Pure mass-storage sticks are filtered out.
 ANDROID_VIDS = set([
@@ -891,6 +892,33 @@ def find_tmu_diag_procs():
                 q.append(p)
     return [(p, st_map[p]) for p in sorted(matched, reverse=True) if p in st_map]
 
+_upg_seen = [0.0]
+
+def sweep_upgrade_popup_flag(now, at_start=False):
+    # The stock UIStateManagerDaemon shows "update completed" on EVERY boot while upgrade_pass exists and
+    # does not remove it after showing. Our AppUpgrade makes it empty; the stock updater writes a date in
+    # it, so only an empty one is ours to remove. It stays 15 s so that the stock UI can still read it.
+    try:
+        if os.path.getsize(UPG_PASS_PATH) != 0:
+            _upg_seen[0] = 0.0
+            return False
+    except OSError:
+        _upg_seen[0] = 0.0
+        return False
+    if not at_start:
+        if _upg_seen[0] <= 0.0:
+            _upg_seen[0] = now
+            return False
+        if now - _upg_seen[0] < 15.0:
+            return False
+    _upg_seen[0] = 0.0
+    try:
+        os.remove(UPG_PASS_PATH)
+        log('removed upgrade_pass (stock "update completed" popup would repeat every boot)')
+        return True
+    except OSError:
+        return False
+
 def sweep_stale_tmu_diag():
     for attempt in range(2):
         procs = find_tmu_diag_procs()
@@ -1029,6 +1057,7 @@ def main():
 
     log('started pid=%d root=%s' % (os.getpid(), ROOT_DIR or '/'))
     write_state('STARTING', '-', '-', '-')
+    sweep_upgrade_popup_flag(mono_time(), True)
 
     # Wait for stock UI (AppHomeMenu + UIStateManagerDaemon) on real car boot before granting first session
     if (not ROOT_DIR) and (not os.environ.get('DH_ARBITER_SELF_UPDATED')):
@@ -1103,6 +1132,7 @@ def main():
     max_ticks = int(os.environ.get('DH_ARBITER_MAX_TICKS', '0'))
     ticks = 0
     last_op_ts = mono_time()
+    last_upg_chk = 0.0
 
     try:
         while running[0]:
@@ -1119,6 +1149,9 @@ def main():
                     fail_counts.pop(bk, None)
 
             now = mono_time()
+            if now - last_upg_chk >= 5.0:
+                last_upg_chk = now
+                sweep_upgrade_popup_flag(now)
             if (not ROOT_DIR) and (now - last_tmu_chk >= 10.0):
                 last_tmu_chk = now
                 want_diag = _tmu_diag_enabled()
