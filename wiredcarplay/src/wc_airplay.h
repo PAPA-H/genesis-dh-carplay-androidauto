@@ -50,7 +50,7 @@ typedef void (*wc_ap_mic_ctl_fn)(void *ctx, int enable, int sample_rate);
 typedef struct {
     int width, height, fps, dpi;
     int night_mode;
-    int bt_audio_only;  /* 1 = omit CarPlay mainAudio so iPhone keeps Bluetooth A2DP/HFP */
+    int bt_audio_only;  /* 1 = R1.4.14 audio part of /info: the iPhone kept its Bluetooth sound with it */
     int encrypted;
     int event_open;     /* 1 = dedicated :7001 TCP socket is connected (NEVER fallback to :7000!) */
 

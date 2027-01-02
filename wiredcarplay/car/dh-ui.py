@@ -34,10 +34,149 @@ def _mono_time():
 
 # ---------- Optional zero-polling uid=500 D-Bus Volume Watcher mode ----------
 # Invoked as: dh-ui.py --vol-watch <parent_pid> <osd_file> <log_file> [bus_diag_file]
+# dh-arbiter.py runs it with /tmp/dh-vol-idle.osd for the whole boot (voice guard, no volume or day/night work)
+VOICE_LOCK_PATH = '/tmp/dh-voice.lock'           # shared by the watcher of a running phone mode; the guard stays out then
+BT_CONN_PATH = '/tmp/dh-bt-conn'                 # '<boot id> <0|1>': last Bluetooth status, kept between phone modes
+
+def _boot_id():
+    try:
+        f = open('/proc/sys/kernel/random/boot_id', 'r')
+        b = f.read().strip()
+        f.close()
+        return b or '-'
+    except Exception:
+        return '-'
+
+def _open_shared(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0x1b6)
+    try:
+        os.chmod(path, 0x1b6)
+    except Exception:
+        pass
+    return fd
+
+def _write_small(path, text):
+    try:
+        tmp = '%s.%d.tmp' % (path, os.getpid())     # several processes write some of these files
+        f = open(tmp, 'w')
+        f.write(text)
+        f.close()
+        os.chmod(tmp, 0x1b6)
+        os.rename(tmp, path)
+        return True
+    except Exception:
+        return False
+
+def _hide_appvr_main(running, vlog):
+    # The stock voice recognition screen must never be seen. Its window gets an empty shape: AppVR and the stock UI keep
+    # working exactly as before (nothing is unmapped, moved or killed), only no pixel of it is drawn and touches pass
+    # through. It lasts as long as the window; a reboot brings the stock screen back.
+    class ClassHint(ctypes.Structure):
+        _fields_ = [('res_name', ctypes.c_void_p), ('res_class', ctypes.c_void_p)]
+    vp, ul, ci, cu = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+    x = ctypes.CDLL('libX11.so.6')
+    xe = ctypes.CDLL('libXext.so.6')
+    x.XOpenDisplay.restype = vp
+    x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x.XDefaultRootWindow.restype = ul
+    x.XDefaultRootWindow.argtypes = [vp]
+    x.XConnectionNumber.argtypes = [vp]
+    x.XSelectInput.argtypes = [vp, ul, ctypes.c_long]
+    x.XQueryTree.argtypes = [vp, ul, vp, vp, vp, vp]
+    x.XGetClassHint.argtypes = [vp, ul, vp]
+    x.XFree.argtypes = [vp]
+    x.XPending.argtypes = [vp]
+    x.XNextEvent.argtypes = [vp, vp]
+    x.XSync.argtypes = [vp, ci]
+    xe.XShapeQueryExtension.argtypes = [vp, vp, vp]
+    xe.XShapeCombineMask.argtypes = [vp, ul, ci, ci, ci, ul, ci]
+    xe.XShapeCombineRectangles.argtypes = [vp, ul, ci, ci, ci, vp, ci, ci, ci]
+    err_t = ctypes.CFUNCTYPE(ci, vp, vp)
+    _hide_appvr_main.err = err_t(lambda d, e: 0)        # windows may vanish at any time
+    x.XSetErrorHandler.argtypes = [err_t]
+    x.XSetErrorHandler(_hide_appvr_main.err)
+    dpy = None
+    tries = 0
+    while running[0] and not dpy:
+        dpy = x.XOpenDisplay(None)
+        if not dpy:
+            tries += 1
+            if tries == 5:
+                vlog('AppVR screen cannot be hidden yet: no access to display %s' % os.environ.get('DISPLAY', ''))
+            time.sleep(1.0)
+    if not dpy:
+        return
+    a, b = ci(0), ci(0)
+    if not xe.XShapeQueryExtension(dpy, ctypes.byref(a), ctypes.byref(b)):
+        vlog('AppVR screen cannot be hidden: no SHAPE extension')
+        return
+    root = x.XDefaultRootWindow(dpy)
+    x.XSelectInput(dpy, root, 1 << 19)                  # SubstructureNotify: a new or shown window wakes this thread
+    done = set()
+    waiting = set()                                     # windows without a class yet: hide AppVR before it is shown
+    hidden = set()
+    ev = (ctypes.c_long * 24)()
+    while running[0]:
+        r, p, n = ul(0), ul(0), cu(0)
+        kids = ctypes.POINTER(ul)()
+        now_wins = set()
+        fresh = False
+        if x.XQueryTree(dpy, root, ctypes.byref(r), ctypes.byref(p), ctypes.byref(kids), ctypes.byref(n)):
+            for i in range(n.value):
+                w = int(kids[i])
+                now_wins.add(w)
+                if w in done:
+                    continue
+                h = ClassHint()
+                if not x.XGetClassHint(dpy, w, ctypes.byref(h)):
+                    if w not in waiting:
+                        waiting.add(w)
+                        x.XSelectInput(dpy, w, 1 << 22)     # PropertyChange
+                        fresh = True                        # the class may have been set just before this
+                    continue
+                if w in waiting:
+                    waiting.discard(w)
+                    x.XSelectInput(dpy, w, 0)
+                cls = h.res_class and ctypes.string_at(h.res_class) or ''
+                for q in (h.res_name, h.res_class):
+                    if q:
+                        x.XFree(q)
+                if cls == 'AppVR':
+                    for kind in (0, 2):                 # ShapeBounding, ShapeInput
+                        xe.XShapeCombineRectangles(dpy, w, kind, 0, 0, None, 0, 0, 0)
+                    hidden.add(w)
+                    vlog('stock voice recognition window 0x%x made invisible' % w)
+                done.add(w)
+            if kids:
+                x.XFree(kids)
+        done &= now_wins
+        waiting &= now_wins
+        hidden &= now_wins
+        x.XSync(dpy, 0)
+        end_w = time.time() + 10.0
+        while running[0] and not fresh:
+            while x.XPending(dpy) > 0:
+                x.XNextEvent(dpy, ev)
+                if (ev[0] & 0x7f) in (16, 19, 28):      # CreateNotify, MapNotify, PropertyNotify
+                    fresh = True
+            left = end_w - time.time()
+            if fresh or left <= 0.0 or left > 60.0:
+                break
+            try:
+                select.select([x.XConnectionNumber(dpy)], [], [], min(left, 1.0))
+            except Exception:
+                time.sleep(0.5)
+    for w in hidden:                                    # switched off: the stock screen works again without a reboot
+        for kind in (0, 2):
+            xe.XShapeCombineMask(dpy, w, kind, 0, 0, 0, 0)
+    x.XSync(dpy, 0)
+
 def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
+    # guard = started by dh-arbiter.py for the whole boot: no stock voice recognition, even with no phone plugged in
+    guard = osd_path.endswith('dh-vol-idle.osd')
     # Break inherited -5 touch priority so background D-Bus watcher never preempts touch or video decode
     try:
-        os.nice(10)
+        os.nice(0 if guard else 10)
     except Exception:
         pass
     running = [True]
@@ -84,6 +223,11 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 continue
             if env.get('DBUS_SESSION_BUS_ADDRESS'):
                 os.environ['DBUS_SESSION_BUS_ADDRESS'] = env['DBUS_SESSION_BUS_ADDRESS']
+            if guard:
+                os.environ['DISPLAY'] = env.get('DISPLAY') or ':0'
+                for ek in ('XAUTHORITY', 'HOME'):
+                    if env.get(ek):
+                        os.environ[ek] = env[ek]
             if os.getuid() == 0 and st.st_uid != 0:
                 try:
                     os.setgroups([])
@@ -101,7 +245,16 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         vlog('UIStateManagerDaemon bus not found; volume OSD disabled')
         return
 
-    vlog('volume watcher started uid=%d' % os.getuid())
+    vlog('%s started uid=%d' % (guard and 'voice guard' or 'volume watcher', os.getuid()))
+    if guard:
+        def _hide():
+            try:
+                _hide_appvr_main(running, vlog)
+            except Exception:
+                vlog('hiding the AppVR screen failed: %s' % str(sys.exc_info()[1]))
+        th = threading.Thread(target=_hide)
+        th.setDaemon(True)
+        th.start()
 
     def write_osd(label, cur, mx, mute):
         tmp = osd_path + '.tmp'
@@ -148,6 +301,8 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         "member='EVT_NOTIFY_VR_STATUS'",
         "path='/AppVR'",
     ]
+    if guard:
+        matches = ["interface='com.lge.car.afw.iface',member='ReceiveEvent'"]
     cmd = ['dbus-monitor', '--session'] + matches
     proc = None
     dn_err = None
@@ -169,18 +324,70 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         st = {'mix': False, 'vol': -1, 'max': 45, 'main_vol': -1, 'main_max': 45, 'svs_ts': 0.0, 'dbg': 0, 'kdbg': 0, 'lcd_mode': 2, 'ill_night': 0, 'last_night': -1,
               'afw_n': 0, 'vcmd': 0, 'q_n': 0, 'q_due': 0.0, 'q_why': '', 'q_last': 0.0, 'q_raw': None, 'q_force': False,
               'v02': -1, 'v70': -1, 'main01': -1, 'nv_synced': 0, 'cmd_sig': None, 'cmd_s02': 0, 'cmd_s70': 0, 'ack_s02': 0, 'ack_s70': 0, 'cmd_sq': 0, 'fast_until': 0.0,
-              'bt_vr': 0, 'bt_vr_conf': 0, 'bt_call': 0, 'bt_call_conf': 0, 'bt_vr_ts': 0.0, 'bt_vr_end': 0.0}
+              'bt_vr': 0, 'bt_vr_conf': 0, 'bt_call': 0, 'bt_call_conf': 0, 'bt_vr_ts': 0.0, 'bt_vr_end': 0.0,
+              'bt_conn': -1, 'bt_conn8': -9.0, 'vq_hit': -9.0, 'vq_conf': -9.0, 'vq_sig': None, 'vq_due': 0.0, 'vq_why': '', 'vq_wait': 0.0, 'vq_cancel': 0.0}
+        voice_bt = os.environ.get('DH_VOICE_BT', '1') != '0'
+        voice_req_path = osd_path.replace('dh-vol-', 'dh-voice-req-').replace('.osd', '')
+        # The CarPlay dongle starts Siri itself ('c 5') and the iPhone then opens the Bluetooth voice channel (car log:
+        # within 0.4 s). Wired CarPlay and Android Auto never do that: there the stock UI is asked right away.
+        voice_delay = 1.5 if osd_path.endswith('dh-vol-cp.osd') else 0.05
+        try:
+            f = open(BT_CONN_PATH, 'r')
+            cp_ = f.read().split()
+            f.close()
+            if len(cp_) == 3 and cp_[0] == _boot_id():
+                if cp_[1] in ('0', '1'):
+                    st['bt_conn'] = int(cp_[1])
+                if cp_[2] == '1':
+                    st['bt_call'] = st['bt_call_conf'] = 1      # the phone was plugged in during a call
+        except Exception:
+            pass
+        bt_saved = [(st['bt_conn'], st['bt_call_conf'])]
+        voice_lock = None
+        try:
+            voice_lock = _open_shared(VOICE_LOCK_PATH)
+        except Exception:
+            vlog('voice lock: %s' % str(sys.exc_info()[1]))
+
+        def ui_visible():
+            try:
+                f = open(osd_path.replace('dh-vol-', 'dh-ui-shown-').replace('.osd', ''), 'r')
+                v = f.read().strip()
+                f.close()
+                return v == '1'
+            except Exception:
+                return False
+
+        def own_notice():
+            # no phone by Bluetooth: our notice on CarPlay / Android Auto, otherwise the stock UI's own message
+            return st['bt_conn'] == 0 and (not guard) and ui_visible()
+
+        def voice_mine():
+            # the guard acts only while no phone mode has its own watcher
+            if not guard:
+                return True
+            try:
+                fcntl.flock(voice_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(voice_lock, fcntl.LOCK_UN)
+                return True
+            except Exception:
+                return False
+
         afw_seen = {}       # (event id, dst) -> times logged
         navivol_cmd = osd_path.replace('dh-vol-', 'dh-navivol-cmd-').replace('.osd', '')
         navivol_state = osd_path.replace('dh-vol-', 'dh-navivol-state-').replace('.osd', '')
         bt_state_path = osd_path.replace('dh-vol-', 'dh-bt-state-').replace('.osd', '')
 
         def write_bt_state():
+            now_bt = (st['bt_conn'], st['bt_call_conf'])
+            if now_bt != bt_saved[0]:
+                bt_saved[0] = now_bt
+                _write_small(BT_CONN_PATH, '%s %d %d\n' % (_boot_id(), now_bt[0], now_bt[1]))
             tmp = bt_state_path + '.tmp'
             try:
                 f = open(tmp, 'w')
-                f.write('%.3f %d %d %.3f %.3f %d\n' % (
-                    _mono_time(), st['bt_vr'], st['bt_call'], st['bt_vr_ts'], st['bt_vr_end'], st['bt_vr_conf']))
+                f.write('%.3f %d %d %.3f %.3f %d %d\n' % (
+                    _mono_time(), st['bt_vr'], st['bt_call'], st['bt_vr_ts'], st['bt_vr_end'], st['bt_vr_conf'], st['bt_conn']))
                 f.close()
                 os.chmod(tmp, 0x1a4)
                 os.rename(tmp, bt_state_path)
@@ -235,7 +442,7 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 _my_bus_name = str(_nbus.get_unique_name() or '')
             except Exception:
                 _my_bus_name = ''
-            for _attempt in range(3):
+            for _attempt in range(0 if guard else 3):
                 try:
                     rep = _nbus.call_blocking('com.lge.car.micom', '/Lcd', 'com.lge.car.micom.lcd',
                                               'LgeDBus_AskLcdSetInfoValue', '', (), timeout=2.0)
@@ -250,7 +457,8 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 except Exception:
                     vlog('AskLcdSetInfoValue try %d err=%s' % (_attempt + 1, sys.exc_info()[1]))
                     time.sleep(0.3)
-            ask_car_info_night()
+            if not guard:
+                ask_car_info_night()
         except Exception:
             pass
 
@@ -364,6 +572,113 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
             except Exception:
                 vlog('stock voice recognition cancel failed: %s' % str(sys.exc_info()[1]))
 
+        # One voice path for every mode: the stock Bluetooth voice recognition (hands-free profile). The stock system
+        # then switches the car microphone on by itself, which the direct capture never managed.
+        # Stock order (UIStateManager 0x8101938, AppBtPhone 0x805be80, car log 2027-01-01): AppBtPhone (app 8) sends
+        # event 2000 to the UI (app 1); the UI checks calls/SOS/Bluetooth, stops AppVR (2008/51), waits for its end
+        # and opens AppBtPhone, which starts the phone's assistant.
+        def ask_bt_voice(why, again=False):
+            # again: the stock UI ignores event 2000 while its voice session is open (also when only its screen has gone).
+            # It sends AppBtPhone this very event itself then ('listen again'), for its own voice key.
+            if _nbus is None or _dbus_ll is None:
+                return False
+            if again:
+                dst, ev = 8, (2000, 1, 8, -1, dbus.ByteArray(''))
+            else:
+                dst, ev = 1, (2000, 8, 1, 1, dbus.ByteArray(''))
+            try:
+                _cm = _dbus_ll.MethodCallMessage('com.lge.car.afw.app%d' % dst, '/event', 'com.lge.car.afw.iface', 'ReceiveEvent')
+                _cm.append(ev, 5, signature='(iiiiay)i')
+                _cm.set_no_reply(True)
+                _nbus.send_message(_cm)
+                _nbus.flush()
+                vlog('Bluetooth voice requested from the stock UI (%s bt_conn=%d)' % (why, st['bt_conn']))
+                return True
+            except Exception:
+                vlog('Bluetooth voice request failed: %s' % str(sys.exc_info()[1]))
+                return False
+
+        def voice_arm(why, delay):
+            # a request already under way covers every further AppVR event of the same press
+            if st['vq_wait'] > 0.0 or st['bt_call'] == 1:
+                return
+            due = _mono_time() + delay
+            if st['vq_due'] <= 0.0 or due < st['vq_due']:       # never put off by a further event
+                st['vq_why'] = why
+                st['vq_due'] = due
+
+        def voice_done(why, reaction=True):
+            # reaction: the stock UI answered a press; the request file of that press may be read only after this.
+            # A pending AppVR cancel stays: only AppVR's own stop or end event clears it.
+            if st['vq_due'] > 0.0 or st['vq_wait'] > 0.0:
+                vlog('voice: %s' % why)
+            st['vq_due'] = 0.0
+            st['vq_wait'] = 0.0
+            if reaction:
+                st['vq_hit'] = _mono_time()
+
+        def poll_voice():
+            if not voice_bt:
+                return
+            try:
+                sv = os.stat(voice_req_path)
+                vsig = (sv.st_ino, sv.st_mtime, sv.st_size)
+            except Exception:
+                vsig = None
+            if vsig is not None and vsig != st['vq_sig']:
+                try:
+                    f = open(voice_req_path, 'r')
+                    kind = (f.read().strip().split() + ['', ''])[1]
+                    f.close()
+                    st['vq_sig'] = vsig
+                except Exception:
+                    kind = ''
+                if kind == 'key' and st['vq_due'] <= 0.0 and _mono_time() - st['vq_hit'] > 1.5:
+                    # normally the stock UI reacts to the same key (AppVR start, listen again or stop) well before this
+                    voice_arm('voice key, no stock reaction', 1.5)
+                elif kind == 'back':
+                    voice_arm('BACK long-press', voice_delay)
+                elif kind == 'note':
+                    write_osd('BT', 0, 1, 0)        # only this process writes that file (it is not root)
+                elif kind == 'drop':
+                    voice_done('dropped (SOS screen)', False)
+            now_v = _mono_time()
+            if st['vq_cancel'] > 0.0 and now_v >= st['vq_cancel']:
+                st['vq_cancel'] = 0.0
+                if voice_mine():
+                    cancel_stock_vr('the stock UI did not stop it')
+            if st['vq_due'] > 0.0 and now_v >= st['vq_due']:
+                try:
+                    if now_v < st['vq_due'] + 0.3 and select.select([fd], [], [], 0)[0]:
+                        return                      # events are waiting: one of them may be the stock reaction
+                except Exception:
+                    pass
+                st['vq_due'] = 0.0
+                if st['bt_call'] == 1:
+                    return
+                if guard and not voice_mine():
+                    return
+                if st['bt_vr_conf'] == 1:
+                    ask_bt_voice(st['vq_why'] + ', listen again', True)
+                    return
+                if own_notice() or not ask_bt_voice(st['vq_why']):
+                    vlog('voice: no Bluetooth phone connected (%s)' % st['vq_why'])
+                    write_osd('BT', 0, 1, 0)
+                    return
+                st['vq_wait'] = now_v + 7.0
+                st['bt_vr'] = 1
+                st['bt_vr_conf'] = 0
+                st['bt_vr_ts'] = now_v
+                write_bt_state()
+            elif st['vq_wait'] > 0.0 and now_v >= st['vq_wait']:
+                voice_done('the stock Bluetooth voice recognition did not start')
+                if st['bt_vr_conf'] == 0 and st['bt_vr'] != 0:
+                    st['bt_vr'] = 0
+                    st['bt_vr_end'] = now_v
+                    write_bt_state()
+                if st['bt_conn'] != 1:
+                    write_osd('BT', 0, 1, 0)
+
         def poll_navivol_cmd():
             try:
                 sc = os.stat(navivol_cmd)
@@ -398,7 +713,8 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 write_navivol_state()
 
         # Stock apps ask 0x0211 themselves while booting, and micommanager keeps one pending reply per command: stay away
-        want_query('start', 45.0)
+        if not guard:
+            want_query('start', 45.0)
 
         fd = proc.stdout.fileno()
         fl = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -438,6 +754,31 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                 if len(cur_ints) >= 3:
                     ev_id, ev_src, ev_dst = cur_ints[0], cur_ints[1], cur_ints[2]
                     ev_p0 = cur_ints[3] if len(cur_ints) >= 4 else -1
+                    if _my_bus_name and ('sender=%s ' % _my_bus_name) in cur_hdr:
+                        return              # dbus-monitor also shows what this process sent
+                    # app 8 reports it; the UI's copies for other apps (src 1) arrive some 10 ms later and count only alone
+                    if ev_id == 1103 and len(cur_hex) >= 3 and (ev_src == 8 or (ev_src == 1 and _mono_time() - st['bt_conn8'] > 1.0)):
+                        # Bluetooth status: bytes 1 and 2 are the connected profiles (all logs: 1,1 with a phone, 0,0 without)
+                        if ev_src == 8:
+                            st['bt_conn8'] = _mono_time()
+                        # 0,0 with byte 6 set is seen for a moment while a phone comes or goes: unknown, the stock UI decides
+                        conn = 1 if (cur_hex[1] or cur_hex[2]) else (-1 if len(cur_hex) > 6 and cur_hex[6] else 0)
+                        if conn != st['bt_conn']:
+                            st['bt_conn'] = conn
+                            if conn == 0:
+                                voice_done('Bluetooth phone gone', False)
+                            write_bt_state()
+                            vlog('Bluetooth phone %s (afw id=1103 %s)' % (('not connected', 'connected', 'changing')[conn], str(cur_hex[:12])))
+                    if voice_bt:
+                        if (ev_id == 2000 and (ev_src == 8 or ev_dst == 8)) or (ev_id == 2008 and ev_dst == 8) or (ev_id == 2003 and ev_src == 8):
+                            if ev_id == 2000 and ev_src == 8:
+                                st['vq_conf'] = _mono_time()
+                            voice_done('handled by the stock UI (afw id=%d src=%d dst=%d)' % (ev_id, ev_src, ev_dst))
+                        elif (ev_id == 2008 and ev_dst == 15) or (ev_id == 2003 and ev_src == 15):
+                            st['vq_cancel'] = 0.0
+                        elif ev_id == 2 and ev_src == 1 and ev_dst == 8 and st['vq_wait'] > 0.0 and st['bt_vr'] == 1:
+                            st['bt_vr_ts'] = _mono_time()   # AppBtPhone opens now: its window belongs to this request
+                            write_bt_state()
                     if ev_id == 2 and ev_src == 1:
                         try:
                             fp = osd_path.replace('dh-vol-', 'dh-front-req-').replace('.osd', '')
@@ -455,6 +796,7 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                     if (ev_id == 9137 and ev_src == 8 and ev_p0 == 1) or (ev_id in (130, 139, 1016, 6020) and (ev_src == 8 or ev_dst == 8)):
                         if ev_id in (139, 9137):
                             st['bt_call_conf'] = 1
+                        voice_done('phone call', False)
                         if st['bt_call'] != 1 or st['bt_vr'] != 0:
                             st['bt_call'] = 1
                             st['bt_vr'] = 0
@@ -494,7 +836,21 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                             write_bt_state()
                             vlog('BT state -> SIRI/VR ended (afw id=%d src=%d dst=%d)' % (ev_id, ev_src, ev_dst))
                 if len(cur_ints) >= 3 and cur_ints[1] == 1 and cur_ints[2] == 15 and cur_ints[0] in (2011, 2009):
-                    cancel_stock_vr('afw id=%d' % cur_ints[0])
+                    if guard and not voice_mine():
+                        pass
+                    elif not voice_bt:
+                        cancel_stock_vr('afw id=%d' % cur_ints[0])
+                    elif os.environ.get('DH_KEEP_STOCK_VR') == '1':
+                        pass
+                    elif st['bt_vr_conf'] == 1 and _mono_time() - st['vq_conf'] < 3.0:
+                        st['vq_cancel'] = _mono_time() + 0.9        # late event of the press that is already answered
+                    else:
+                        st['bt_vr_conf'] = 0        # the stock UI starts AppVR only when its own voice session is over
+                        voice_arm('stock voice recognition started, afw id=%d' % cur_ints[0], voice_delay)
+                        if voice_delay > 1.0 or own_notice() or st['bt_call'] == 1:
+                            cancel_stock_vr('afw id=%d' % cur_ints[0])
+                        elif st['vq_wait'] <= 0.0:
+                            st['vq_cancel'] = _mono_time() + 0.9    # only if the stock UI does not stop it itself
                 # struct {id, src, dst, param, data} + display: first 3 of each (id, dst), 250 lines per run
                 if len(cur_ints) >= 3 and st['afw_n'] < 250:
                     key = (cur_ints[0], cur_ints[2])
@@ -615,11 +971,18 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
         re_int = re.compile(r'\b(?:u?int32|u?int16|byte)\s+(-?\d+)\b')
         re_hex = re.compile(r'^[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*$')
 
+        # Until here the guard answers the voice key. Events from before are still in the pipe; its request is among them.
+        if voice_lock is not None and not guard:
+            try:
+                fcntl.flock(voice_lock, fcntl.LOCK_SH)
+            except Exception:
+                vlog('voice lock: %s' % str(sys.exc_info()[1]))
         while running[0] and p_alive():
             if proc.poll() is not None:
                 break
             # Service menu commands & due queries on EVERY tick (never starved by busy dbus-monitor traffic!)
             poll_navivol_cmd()
+            poll_voice()
             if st['q_due'] > 0.0:
                 wait_q = st['q_due'] - time.time()
                 if wait_q <= 0.0 or wait_q > 60.0:      # > 60: the clock jumped
@@ -627,7 +990,7 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                     qf = st['q_force']
                     st['q_force'] = False
                     query_volumes(st['q_why'], force=qf)
-            sel_w = 0.02 if cur_member else (0.04 if _mono_time() < st['fast_until'] else (0.2 if st['q_due'] > 0.0 else 0.25))
+            sel_w = 0.02 if (cur_member or st['vq_due'] > 0.0) else (0.04 if _mono_time() < st['fast_until'] else (0.2 if st['q_due'] > 0.0 else (guard and st['vq_wait'] <= 0.0 and st['vq_cancel'] <= 0.0 and 1.0 or 0.25)))
             r, _, _ = select.select([fd], [], [], sel_w)
             if not r:
                 if cur_member and (not in_bytes):
@@ -716,6 +1079,9 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
     except Exception:
         vlog('volume watcher error: %s' % sys.exc_info()[1])
     finally:
+        running[0] = False
+        if guard:
+            th.join(2.0)
         if proc is not None:
             try:
                 proc.terminate()
@@ -889,9 +1255,77 @@ NMENU_BTN_H = 48
 NAVI_VOL_CMD_PATH = '/tmp/dh-navivol-cmd-%s' % MODE
 NAVI_VOL_STATE_PATH = '/tmp/dh-navivol-state-%s' % MODE
 BT_STATE_PATH = '/tmp/dh-bt-state-%s' % MODE
+VOICE_REQ_PATH = '/tmp/dh-voice-req-%s' % MODE
+VOICE_BT = os.environ.get('DH_VOICE_BT', '1') != '0'     # 0 = old way: car microphone captured directly
+# Notice in the volume window (1-bit picture, the car's X server has no Korean core font):
+# "voice recognition: please connect the phone's Bluetooth"
+BT_NOTE_W, BT_NOTE_H = 640, 60
+BT_NOTE_B64 = (
+    'eNrt1r1u2zAQB/ATVIBLIa4ZBOsVOnoQrFfJIyjI4iBuzMBDxr5QUbDw0Ndg0CGrig7lYOh6d6TkylQ6edQNlq2PX/jxJxWApZZaaqmlrlh2Tx'
+    '8tgMkBSv6d0UfZIZ2ujXLYACKfsnxGbnF0KMAhyvGyOrpbtbAzuc0Gr33Pc3np8BXqNnrb1POYs4fPZw/vg3fC0SuD5zV5bvTW5PUX3s4q8gwe'
+    'gmfpafLkEnnUSNChm7ClM9XoQZexZ6g5kypBwcveHl8mnlH6wpP2rfqKBsji/eg51IlnyHsmL4+eaoM3jh/AJnjFqYI2el9z9rqDTvprvuxtFj'
+    '2uwRvHTzzuV+Er2EbvmxYPVsl82Kplz4nnNXug1MTbh/bpdQkbyguNn9UNrPdFC2WSF9sET/GlvmFvnF+KCrXU/Dl7lYMn8jp1yuY8yrP73PL4'
+    'dbq8AaDHBo8qeu5nHsZvXVqNgOzlPqtnPG6iv+P59U1Zg1Hd4BnEhj2aIf89jDrNh8/R4F0Bt2ChTsePH9p1kr9dP3hdJSuQvZDn3jQeKWmUly'
+    '5Dc/wVePYynXi1lfXRbIf+Jt4GNuKdsLoFZ4+/R+8yf/zQDcj6XX0a5qOrTmHRAntUH+FGPFpvPOQH8vh3PbM+pGR/+QDnvIgn62NSHClEe6D8'
+    'sfc04/FDXof9CsY8Dx4dX1G6NO5X5B2j15N3mPGoj6XJO6w4jqg4z/HSrGd+0PzyNvj2jke3/uvRfuDC4F56TvZTyQt9N28Pqcf7gfZ8X+Lxn2'
+    'rPI9EGD0Oe6bs9Ps57lDnpIedlVUPqIe5j+zjest7Ye34setn23/Nq8Wi//78HwTPwMO+F/iZePb6p2OM88mnOUPD4/ZF4cT4ka7G/7HGOJ+MX'
+    '2hdfJ2cviXLMS/DgOp5X1/OmYxm8f/a0drJyxooeFMs/REsttdRS166/fLk0kw=='
+)
 # Live Right-Side Vertical Volume OSD (76x420 on right edge: completely clear of AA left dock & top bar!)
 VOL_X, VOL_Y, VOL_W, VOL_H = 1192, 150, 76, 420
 VOL_OSD_PATH = '/tmp/dh-vol-%s.osd' % MODE
+
+def _bt_phone_connected():
+    # -1 unknown, 0 no, 1 yes (last Bluetooth status event seen by the D-Bus watcher)
+    try:
+        f = open(BT_STATE_PATH, 'r')
+        parts = f.read().split()
+        f.close()
+        return int(parts[6]) if len(parts) >= 7 else -1
+    except Exception:
+        return -1
+
+_voice_lock = threading.Lock()
+def voice_request(kind):
+    # read by the D-Bus watcher. Always True: a failed write must not send 'c 5' again
+    _voice_lock.acquire()
+    try:
+        now_r = _mono_time()
+        if kind == 'drop':
+            state['voice_drop_ts'] = now_r
+        elif 0.0 <= now_r - state['voice_drop_ts'] < 2.0:
+            return True                 # the SOS screen came while this request was on its way
+        state['voice_sq'] += 1
+        if not _write_small(VOICE_REQ_PATH, '%d %s\n' % (state['voice_sq'], kind)):
+            log('voice request (%s) could not be written' % kind)
+    finally:
+        _voice_lock.release()
+    return True
+
+def start_voice(writer, kind):
+    # kind: 'key' = steering wheel voice key (the stock UI sees it too), 'back' = BACK held on the DIS (it does not)
+    if not VOICE_BT:
+        if MODE == 'aa':
+            ok = writer.send('k 84 1\nk 84 0\n')
+            what = 'AA KEYCODE_SEARCH(84)'
+        else:
+            ok = writer.send('c 5\n')
+            what = 'c 5 (C_SIRI)'
+        if ok:
+            log('sent %s for voice (%s)' % (what, kind))
+        return ok
+    if _bt_phone_connected() == 0:
+        log('voice (%s): no Bluetooth phone connected -> notice' % kind)
+        return voice_request('note')
+    if kind == 'back':
+        with _vr_lock:
+            state['vr_key_ts'] = time.time()        # the AppBtPhone window that comes now belongs to this press
+    if MODE == 'cp':
+        if not writer.send('c 5\n'):
+            return False
+        log('sent c 5 (C_SIRI) for voice (%s)' % kind)
+    log('voice (%s) -> stock Bluetooth voice recognition' % kind)
+    return voice_request(kind)
 
 def _load_navi_vol():
     try:
@@ -935,6 +1369,9 @@ state = {
     'running': True,
     'send_bt_audio': False,
     'send_vr_key': False,
+    'send_vr_kind': 'key',
+    'voice_drop_ts': -9.0,
+    'voice_sq': 0,
     'send_wc_req_ui': False,
     'vr_key_ts': 0.0,
     'vr_pending_absorb': False,
@@ -1624,6 +2061,7 @@ def set_ui_shown(val):
     val = bool(val)
     if state['ui_shown'] != val:
         state['ui_shown'] = val
+        _write_small('/tmp/dh-ui-shown-' + MODE, '%d\n' % (1 if val else 0))
         wake_touch()
 
 def _on_sig(signum, frame):
@@ -2100,6 +2538,10 @@ libx.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XWinAttr
 libx.XCreateGC.restype = c_void_p
 libx.XCreateGC.argtypes = [c_void_p, c_ulong, c_ulong, c_void_p]
 libx.XSetForeground.argtypes = [c_void_p, c_void_p, c_ulong]
+libx.XSetBackground.argtypes = [c_void_p, c_void_p, c_ulong]
+libx.XCreateBitmapFromData.restype = c_ulong
+libx.XCreateBitmapFromData.argtypes = [c_void_p, c_ulong, c_char_p, c_uint, c_uint]
+libx.XCopyPlane.argtypes = [c_void_p, c_ulong, c_ulong, c_void_p, c_int, c_int, c_uint, c_uint, c_int, c_int, c_ulong]
 libx.XFillRectangle.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_uint, c_uint]
 libx.XDrawRectangle.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_uint, c_uint]
 libx.XDrawString.argtypes = [c_void_p, c_ulong, c_void_p, c_int, c_int, c_char_p, c_int]
@@ -2467,17 +2909,10 @@ def touch_loop():
                         state['send_wc_req_ui'] = False
                 with _vr_lock:
                     do_vr = state['send_vr_key']
-                if do_vr:
-                    sent_vr = False
-                    if MODE == 'aa' and writer.send('k 84 1\nk 84 0\n'):
-                        log('sent AA KEYCODE_SEARCH(84) for steering VR')
-                        sent_vr = True
-                    elif MODE in ('cp', 'wc') and writer.send('c 5\n'):
-                        log('sent c 5 (C_SIRI) for steering VR')
-                        sent_vr = True
-                    if sent_vr:
-                        with _vr_lock:
-                            state['send_vr_key'] = False
+                if do_vr and start_voice(writer, state['send_vr_kind']):
+                    with _vr_lock:
+                        state['send_vr_key'] = False
+                        state['send_vr_kind'] = 'key'
                 time.sleep(0.5)
         finally:
             writer.close()
@@ -2757,19 +3192,10 @@ def touch_loop():
                         state['send_wc_req_ui'] = False
                 with _vr_lock:
                     do_vr = state['send_vr_key']
-                if do_vr:
-                    sent_vr = False
-                    if MODE == 'aa':
-                        if writer.send('k 84 1\nk 84 0\n'):
-                            log('sent AA KEYCODE_SEARCH(84) for steering VR')
-                            sent_vr = True
-                    elif MODE in ('cp', 'wc'):
-                        if writer.send('c 5\n'):
-                            log('sent c 5 (C_SIRI) for steering VR')
-                            sent_vr = True
-                    if sent_vr:
-                        with _vr_lock:
-                            state['send_vr_key'] = False
+                if do_vr and start_voice(writer, state['send_vr_kind']):
+                    with _vr_lock:
+                        state['send_vr_key'] = False
+                        state['send_vr_kind'] = 'key'
 
             want_grab = bool(state['ui_shown'])
             if not want_grab:
@@ -2838,18 +3264,11 @@ def touch_loop():
                     if state['ui_shown']:
                         back_long_fired = True
                         state['last_dis_input_ts'] = time.time()
-                        sent_bk = False
-                        if MODE == 'aa':
-                            if writer.send('k 84 1\nk 84 0\n'):
-                                log('DIS BACK long-press (0.65s) -> sent AA KEYCODE_SEARCH(84)')
-                                sent_bk = True
-                        elif MODE in ('cp', 'wc'):
-                            if writer.send('c 5\n'):
-                                log('DIS BACK long-press (0.65s) -> sent c 5 (C_SIRI)')
-                                sent_bk = True
-                        if not sent_bk:
+                        log('DIS BACK long-press (0.65s) -> voice')
+                        if not start_voice(writer, 'back'):
                             with _vr_lock:
                                 state['send_vr_key'] = True
+                                state['send_vr_kind'] = 'back'
                             log('DIS BACK long-press (0.65s) -> queued retry via send_vr_key')
                     else:
                         back_down_ts = 0.0
@@ -2950,11 +3369,11 @@ def touch_loop():
                                         if back_down_ts > 0.0 and (not back_long_fired) and state['ui_shown']:
                                             held_bk = _mono_time() - back_down_ts
                                             if held_bk >= 0.65:
-                                                if writer.send('k 84 1\nk 84 0\n'):
-                                                    log('DIS BACK long-press (release %.2fs) -> sent AA KEYCODE_SEARCH(84)' % held_bk)
-                                                else:
+                                                log('DIS BACK long-press (release %.2fs) -> voice' % held_bk)
+                                                if not start_voice(writer, 'back'):
                                                     with _vr_lock:
                                                         state['send_vr_key'] = True
+                                                        state['send_vr_kind'] = 'back'
                                             else:
                                                 writer.send('k 4 1\nk 4 0\n')
                                         back_down_ts = 0.0
@@ -2988,10 +3407,11 @@ def touch_loop():
                                         if not (0.0 <= now_vrk - state['vr_key_ts'] < 2.0):
                                             state['vr_key_ts'] = now_vrk
                                             state['send_vr_key'] = True
+                                            state['send_vr_kind'] = 'key'
                                             state['vr_pending_absorb'] = True
                                             fire_vr = True
                                     if fire_vr:
-                                        log('steering VR key 59 -> routing to AA KEYCODE_SEARCH(84)')
+                                        log('steering VR key 59')
                                 elif ocode == 37 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     sel_down_ts = 0.0
                                     sel_long_fired = False
@@ -3089,11 +3509,11 @@ def touch_loop():
                                         if back_down_ts > 0.0 and (not back_long_fired) and state['ui_shown']:
                                             held_bk = _mono_time() - back_down_ts
                                             if held_bk >= 0.65:
-                                                if writer.send('c 5\n'):
-                                                    log('DIS BACK long-press (release %.2fs) -> sent c 5 (C_SIRI)' % held_bk)
-                                                else:
+                                                log('DIS BACK long-press (release %.2fs) -> voice' % held_bk)
+                                                if not start_voice(writer, 'back'):
                                                     with _vr_lock:
                                                         state['send_vr_key'] = True
+                                                        state['send_vr_kind'] = 'back'
                                             else:
                                                 writer.send('c 106\n')
                                         back_down_ts = 0.0
@@ -3120,10 +3540,11 @@ def touch_loop():
                                         if not (0.0 <= now_vrk - state['vr_key_ts'] < 2.0):
                                             state['vr_key_ts'] = now_vrk
                                             state['send_vr_key'] = True
+                                            state['send_vr_kind'] = 'key'
                                             state['vr_pending_absorb'] = True
                                             fire_vr = True
                                     if fire_vr:
-                                        log('steering VR key 59 -> routing to CarPlay Siri (c 5)')
+                                        log('steering VR key 59')
                                 elif ocode == 37 and oval == 1 and (state['ui_shown'] or state['user_active']):
                                     sel_down_ts = 0.0
                                     sel_long_fired = False
@@ -3512,7 +3933,7 @@ def _cp_log_has_live_phone(path):
         return False
 
 def main():
-    log('starting R1.4.15 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.16 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -3524,7 +3945,7 @@ def main():
         pass
     open_bus_diag()
     vol_proc = None
-    for _tp in (VOL_OSD_PATH, FRONT_REQ_PATH, NAVI_VOL_CMD_PATH, NAVI_VOL_STATE_PATH, BT_STATE_PATH, '/tmp/dh-night.state'):
+    for _tp in (VOL_OSD_PATH, FRONT_REQ_PATH, NAVI_VOL_CMD_PATH, NAVI_VOL_STATE_PATH, BT_STATE_PATH, VOICE_REQ_PATH, '/tmp/dh-ui-shown-' + MODE, '/tmp/dh-night.state'):
         try:
             if os.path.exists(_tp):
                 os.unlink(_tp)
@@ -3540,7 +3961,7 @@ def main():
                 state['nmenu_s70'] = 0
                 state['nmenu_sq'] = 0
                 state['nmenu_state_reset'] = True
-                for _np in (NAVI_VOL_CMD_PATH, NAVI_VOL_STATE_PATH, BT_STATE_PATH):
+                for _np in (NAVI_VOL_CMD_PATH, NAVI_VOL_STATE_PATH, BT_STATE_PATH, VOICE_REQ_PATH):
                     try:
                         if os.path.exists(_np):
                             os.unlink(_np)
@@ -3643,7 +4064,39 @@ def main():
         if m & 32: libx.XFillRectangle(dpy, vol_win, vol_gc, x, y + 2, t, hh - 3)
         if m & 64: libx.XFillRectangle(dpy, vol_win, vol_gc, x + 2, y + hh - 2, w - 4, t)
 
+    note_bmp = [0]
+    def place_vol():
+        # before the window is shown: it has the size of its last use
+        if vol_state['label'] == 'BT':
+            vol_state['note'] = True
+            libx.XMoveResizeWindow(dpy, vol_win, (SCR_W - BT_NOTE_W) // 2, 40, BT_NOTE_W, BT_NOTE_H)
+        elif vol_state.get('note'):
+            vol_state['note'] = False
+            libx.XMoveResizeWindow(dpy, vol_win, VOL_X, VOL_Y, VOL_W, VOL_H)
+
+    def draw_bt_note():
+        if not note_bmp[0]:
+            try:
+                import base64, zlib
+                note_bmp[0] = libx.XCreateBitmapFromData(dpy, vol_win, zlib.decompress(base64.b64decode(BT_NOTE_B64)), BT_NOTE_W, BT_NOTE_H)
+            except ImportError:
+                pass
+        if not note_bmp[0]:
+            txt = b'Voice: connect the phone by Bluetooth'
+            libx.XSetForeground(dpy, vol_gc, vol_bg)
+            libx.XFillRectangle(dpy, vol_win, vol_gc, 0, 0, BT_NOTE_W, BT_NOTE_H)
+            libx.XSetForeground(dpy, vol_gc, white)
+            libx.XDrawString(dpy, vol_win, vol_gc, 200, 34, txt, len(txt))
+            return
+        libx.XSetForeground(dpy, vol_gc, white)
+        libx.XSetBackground(dpy, vol_gc, vol_bg)
+        libx.XCopyPlane(dpy, note_bmp[0], vol_win, vol_gc, 0, 0, BT_NOTE_W, BT_NOTE_H, 0, 0, 1)
+
     def draw_vol():
+        place_vol()
+        if vol_state['label'] == 'BT':
+            draw_bt_note()
+            return
         libx.XSetForeground(dpy, vol_gc, vol_bg)
         libx.XFillRectangle(dpy, vol_win, vol_gc, 0, 0, VOL_W, VOL_H)
         lbl = vol_state['label']
@@ -3951,6 +4404,7 @@ def main():
     bg_vr_wins = set()
     activate_ts = 0.0
     activate_grace_until = 0.0
+    bt_wait_kts = -1.0
     last_vr_intercept_ts = 0.0
     vr_intercept_active = False
     vr_intercept_ts = 0.0
@@ -4090,7 +4544,7 @@ def main():
     KNOWN_STOCK_CLASSES = set([
         'AppHomeMenu', 'AppNavi', 'AppCamera', 'AppMediaPlayer', 'AppRadio', 'AppSettings',
         'AppStandBy', 'AppPhone', 'AppBtPhone', 'AppBluetooth', 'AppDmb', 'AppMobileTv', 'UIStateManagerDaemon',
-        'StatusBar', 'AppStatusBar', 'AppClimate', 'AppVehicle', 'AppBlueLink', 'AppVoice', 'AppVR', 'AppSXM',
+        'StatusBar', 'AppStatusBar', 'AppClimate', 'AppVehicle', 'AppBlueLink', 'AppIBox', 'AppVoice', 'AppVR', 'AppSXM',
     ])
 
     def set_init(on):
@@ -4182,6 +4636,9 @@ def main():
         bg_vr_wins.clear()
         state['user_active'] = False
         state['send_vr_key'] = False
+        state['send_vr_kind'] = 'key'
+        if 'AppIBox' in reason:
+            voice_request('drop')
         state['send_wc_req_ui'] = False
         state['aa_navi_dirty'] = False
         with _nmenu_lock:
@@ -4558,7 +5015,7 @@ def main():
                     set_dis_xgrab(False)
 
             # Auto-activate AA/CarPlay once on fresh LIVE connect (usb_miss_since == 0.0 prevents dead-bus thrashing!)
-            if auto_activate_pending and cur_stock_full and (not camera_resume_pending) and (usb_miss_since == 0.0):
+            if auto_activate_pending and cur_stock_full and top_stock_cls != 'AppIBox' and (not camera_resume_pending) and (usb_miss_since == 0.0):
                 if (not user_active) and (not stock_media_up):
                     log('auto-activating %s on connect' % MODE)
                     state['trigger_activate'] = True
@@ -4626,7 +5083,7 @@ def main():
                             real_video_top = True
                 cur_set = set(cur_stock_full)
                 stock_changed = (cur_set != bg_stock_wins) or stock_above_marker
-                if stock_changed and (time.time() < activate_grace_until) and (top_stock_cls not in ('AppHomeMenu', 'AppBtPhone', 'AppPhone', 'AppCamera')):
+                if stock_changed and (time.time() < activate_grace_until) and (top_stock_cls not in ('AppHomeMenu', 'AppBtPhone', 'AppPhone', 'AppCamera', 'AppIBox')):
                     # Stock window finishing settle during first 350ms after activation (never absorb HOME or Phone!)
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
@@ -4654,7 +5111,8 @@ def main():
                     vr_pend = state['vr_pending_absorb']
                 # Window-before-state race guard (Opus P1 #8): if AppBtPhone arrives right after steering VR key 59
                 # before vol-watch flushes bt_state, wait up to 200ms (4x50ms) for D-Bus state to settle!
-                if stock_changed and top_stock_cls == 'AppBtPhone' and (not bt_siri_window) and (not (bt_st['valid'] and bt_st['call'] == 1)) and (0.0 <= now_vr - vr_kts <= 3.5):
+                if stock_changed and top_stock_cls == 'AppBtPhone' and (not bt_siri_window) and (not (bt_st['valid'] and bt_st['call'] == 1)) and (0.0 <= now_vr - vr_kts <= 3.5) and bt_wait_kts != vr_kts:
+                    bt_wait_kts = vr_kts
                     for _bw in range(4):
                         time.sleep(0.05)
                         poll_bt_state()
@@ -4662,6 +5120,7 @@ def main():
                         bt_siri_window, bt_siri_post = _eval_bt_siri(mono_bt)
                         if bt_siri_window or (bt_st['valid'] and bt_st['call'] == 1):
                             break
+                    continue
                 if vr_intercept_active:
                     if cur_vr_wins:
                         vr_intercept_ts = now_vr
@@ -4697,12 +5156,11 @@ def main():
                             last_vr_intercept_ts = now_vr
                             state['vr_key_ts'] = now_vr
                             state['send_vr_key'] = True
+                            state['send_vr_kind'] = 'key'
                             state['vr_pending_absorb'] = True
                             fire_x_vr = True
                     if fire_x_vr:
-                        log('steering VR intercepted (cls=%s vr_edge=%d) -> routing to %s' % (
-                            top_stock_cls or 'AppVR', 1 if vr_edge else 0,
-                            'AA KEYCODE_SEARCH(84)' if MODE == 'aa' else 'CarPlay Siri (c 5)'))
+                        log('steering VR intercepted (cls=%s vr_edge=%d)' % (top_stock_cls or 'AppVR', 1 if vr_edge else 0))
                         wake_touch()
                     if real_video and real_video_viewable:
                         libx.XMapRaised(dpy, real_video)
@@ -4994,6 +5452,7 @@ def main():
                     vol_state['max'] = 30
                     vol_state['mute'] = 1 if nv == 0 else 0
                     vol_state['until'] = now_v + 2.5
+                    place_vol()
                     libx.XMapRaised(dpy, vol_win)
                     vol_state['mapped'] = True
                     draw_vol()
@@ -5012,7 +5471,8 @@ def main():
                                 vol_state['cur'] = int(parts[2])
                                 vol_state['max'] = int(parts[3])
                                 vol_state['mute'] = int(parts[4])
-                                vol_state['until'] = now_v + 2.5
+                                vol_state['until'] = now_v + (4.5 if parts[1] == 'BT' else 2.5)
+                                place_vol()
                                 libx.XMapRaised(dpy, vol_win)
                                 vol_state['mapped'] = True
                                 draw_vol()

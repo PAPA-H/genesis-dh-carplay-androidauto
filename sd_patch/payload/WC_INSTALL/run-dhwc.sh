@@ -43,6 +43,8 @@ load_conf() {
 }
 load_conf "$D/wc.conf"
 load_conf /navi/WC_INSTALL/wc.conf
+# Default: sound, Siri and calls stay on the car's Bluetooth (the stock system opens the microphone by itself)
+WC_BT_AUDIO=${WC_BT_AUDIO:-1}
 
 # Apply WC_CLUSTER_MEDIA AFTER wc.conf is loaded (fixed config load ordering!)
 if [ "${WC_BT_AUDIO:-0}" = "0" ] && [ "${WC_CLUSTER_MEDIA:-1}" != "0" ]; then
@@ -216,7 +218,7 @@ if [ -n "$AMP_PID" ] && [ -r "/proc/$AMP_PID/status" ]; then
   AMP_CREDS=$(awk '/^(Uid|Groups|CapEff):/{gsub(/[ \t]+/," "); printf "%s; ", $0}' "/proc/$AMP_PID/status" 2>/dev/null)
 fi
 BUS_LS=$(ls -ld /run/udev /dev/.udev /dev/bus/usb/002 /proc/bus/usb/002 /proc/dh_usb_port_reset 2>/dev/null | tr '\n' '|' )
-echo "$(date) run-dhwc R1.4.15: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
+echo "$(date) run-dhwc R1.4.16: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
 
 rm -f "$FIFO" 2>/dev/null
 mkfifo -m 0600 "$FIFO" 2>/dev/null || true
@@ -235,19 +237,18 @@ VID_CMD=""
 AUD_CMD=""
 MIX_CMD=""
 MIC_CMD=""
-if [ "${WC_BT_AUDIO:-0}" = "0" ]; then
-  [ -x /rw_data/dhcp/cp-audio.sh ] && AUD_CMD="/rw_data/dhcp/cp-audio.sh"
-  if [ -x /usr/bin/python ] && [ ! -e "$D/disable-mix" ] && [ ! -e /navi/WC_INSTALL/disable-mix ]; then
-    if [ -x /rw_data/dhcp/aa-mix.py ]; then
-      MIX_CMD="/usr/bin/python /rw_data/dhcp/aa-mix.py"
-    elif [ -x /rw_data/aahu/aa-mix.py ]; then
-      MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
-    fi
+# The player is set up in both modes: it only starts when the iPhone really opens a sound stream over USB
+[ -x /rw_data/dhcp/cp-audio.sh ] && AUD_CMD="/rw_data/dhcp/cp-audio.sh"
+if [ -x /usr/bin/python ] && [ ! -e "$D/disable-mix" ] && [ ! -e /navi/WC_INSTALL/disable-mix ]; then
+  if [ -x /rw_data/dhcp/aa-mix.py ]; then
+    MIX_CMD="/usr/bin/python /rw_data/dhcp/aa-mix.py"
+  elif [ -x /rw_data/aahu/aa-mix.py ]; then
+    MIX_CMD="/usr/bin/python /rw_data/aahu/aa-mix.py"
   fi
-  if [ "${WC_MIC:-1}" != "0" ]; then
-    [ -x /rw_data/dhcp/cp-mic.sh ] && MIC_CMD="/rw_data/dhcp/cp-mic.sh"
-    [ -z "$MIC_CMD" ] && [ -x /rw_data/aahu/aa-mic.sh ] && MIC_CMD="/rw_data/aahu/aa-mic.sh"
-  fi
+fi
+if [ "$WC_BT_AUDIO" = "0" ] && [ "${WC_MIC:-1}" != "0" ]; then
+  [ -x /rw_data/dhcp/cp-mic.sh ] && MIC_CMD="/rw_data/dhcp/cp-mic.sh"
+  [ -z "$MIC_CMD" ] && [ -x /rw_data/aahu/aa-mic.sh ] && MIC_CMD="/rw_data/aahu/aa-mic.sh"
 fi
 HUD_CMD=""
 if [ "${WC_HUD:-1}" != "0" ] && [ -x /usr/bin/python ] && [ -f "$D/aa-hud.py" ]; then

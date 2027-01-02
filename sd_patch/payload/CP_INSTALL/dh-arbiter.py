@@ -979,6 +979,68 @@ def stop_tmu_diag(pr):
             pass
     sweep_stale_tmu_diag()
 
+# ---------- Voice guard: the stock voice recognition (AppVR) is never used ----------
+# dh-ui.py makes the AppVR screen invisible and turns each voice key press into Bluetooth voice recognition, also with no
+# phone plugged in. Off: an empty file named enable-stock-vr (or .txt) on the SD card or in /rw_data.
+def voice_guard_wanted():
+    if ROOT_DIR:
+        return False
+    for d in (NAVI_DIR, RW_DIR):
+        for n in ('enable-stock-vr', 'enable-stock-vr.txt'):
+            if os.path.exists(os.path.join(d, n)):
+                return False
+    return True
+
+def start_voice_guard():
+    ui = None
+    for m in ('aahu', 'dhcp', 'dhwc'):
+        p = os.path.join(RW_DIR, m, 'dh-ui.py')
+        try:
+            if 'dh-vol-idle.osd' in open(p, 'r').read():       # an older dh-ui.py does not know the guard
+                ui = p
+                break
+        except Exception:
+            pass
+    if ui is None:
+        return None
+    lp = os.path.join(os.path.dirname(ui), 'bus-diag.log')
+    try:
+        open(lp, 'a').close()
+        os.chmod(lp, 0x1b6)
+    except Exception:
+        pass
+    env = os.environ.copy()
+    env.pop('DH_SESSION', None)
+    try:
+        dn_r = open('/dev/null', 'r')
+        dn_w = open('/dev/null', 'w')
+        try:
+            pr = subprocess.Popen([sys.executable or '/usr/bin/python', ui, '--vol-watch', str(os.getpid()),
+                                   '/tmp/dh-vol-idle.osd', lp], env=env, stdin=dn_r, stdout=dn_w, stderr=dn_w, close_fds=True)
+        finally:
+            dn_r.close()
+            dn_w.close()
+        log('voice guard started pid=%d (%s)' % (pr.pid, ui))
+        return pr
+    except Exception:
+        log('voice guard failed: %s' % sys.exc_info()[1])
+        return None
+
+def stop_voice_guard(pr):
+    if pr is None:
+        return
+    try:
+        if pr.poll() is None:
+            pr.terminate()
+        for _ in range(15):
+            if pr.poll() is not None:
+                return
+            time.sleep(0.1)
+        pr.kill()
+        pr.wait()
+    except Exception:
+        pass
+
 def launch_session(mode, token, dev):
     cmd = mode_cmd(mode)
     if not cmd:
@@ -1124,6 +1186,8 @@ def main():
     tmu_diag_proc = start_tmu_diag()
     last_tmu_chk = mono_time()
     last_tmu_start = last_tmu_chk if tmu_diag_proc is not None else 0.0
+    guard_proc = start_voice_guard() if voice_guard_wanted() else None
+    last_guard_start = last_guard_chk = mono_time()
 
     if st == 'IDLE':
         write_state('IDLE', '-', '-', '-')
@@ -1166,6 +1230,17 @@ def main():
                     log('enable-bluelink-diag removed: stopping tmu-diag')
                     stop_tmu_diag(tmu_diag_proc)
                     tmu_diag_proc = None
+            if (not ROOT_DIR) and (now - last_guard_chk >= 10.0):
+                last_guard_chk = now
+                if guard_proc is not None and guard_proc.poll() is not None:
+                    log('voice guard ended rc=%s' % str(guard_proc.returncode))
+                    guard_proc = None
+                if not voice_guard_wanted():
+                    stop_voice_guard(guard_proc)
+                    guard_proc = None
+                elif guard_proc is None and now - last_guard_start >= 30.0:
+                    last_guard_start = now
+                    guard_proc = start_voice_guard()
             if (not ROOT_DIR) and (now - last_op_ts >= 60.0):
                 last_op_ts = now
                 rotate_session_logs()
@@ -1274,6 +1349,7 @@ def main():
             time.sleep(poll_interval)
     finally:
         stop_tmu_diag(tmu_diag_proc)
+        stop_voice_guard(guard_proc)
         if active_proc is not None or active_token is not None:
             teardown_session(active_proc, active_stt, active_token, 'arbiter exit')
         write_state('IDLE', '-', '-', '-')

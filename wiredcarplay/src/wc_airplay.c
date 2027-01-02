@@ -841,6 +841,19 @@ static int build_audio_latency(bpw_t *w, int type, const char *atype)
     return bpw_dict(w, k, v, n);
 }
 
+/* Bluetooth audio mode: exactly the audio part of /info that R1.4.14 sent. With it the iPhone showed the picture in the
+ * car, opened no AirPlay audio stream and kept music, Siri and calls on the car's Bluetooth. An empty list and no main
+ * audio resource were never tried in the car, so they are not used. */
+static int bt_audio_dict(bpw_t *w, int type, const char *atype, const char *k_out, uint64_t out, const char *k_in, uint64_t in)
+{
+    int k[4], v[4], n = 0;
+    k[n] = bpw_str(w, "type");          v[n++] = bpw_uint(w, (uint64_t)type);
+    if (atype) { k[n] = bpw_str(w, "audioType"); v[n++] = bpw_str(w, atype); }
+    k[n] = bpw_str(w, k_out);           v[n++] = bpw_uint(w, out);
+    if (k_in) { k[n] = bpw_str(w, k_in); v[n++] = bpw_uint(w, in); }
+    return bpw_dict(w, k, v, n);
+}
+
 static int build_hid_device(bpw_t *w, const char *name, const char *uuid, const uint8_t *desc, size_t dlen)
 {
     int k[7], v[7];
@@ -895,6 +908,20 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
         al_arr[al_cnt++] = build_audio_latency(&w, 100, "alert");
         al_arr[al_cnt++] = build_audio_latency(&w, 101, NULL);
         al_arr[al_cnt++] = build_audio_latency(&w, 101, "default");
+    } else {
+        static const char OF[] = "audioOutputFormats", IF[] = "audioInputFormats";
+        static const char OL[] = "outputLatencyMicros", IL[] = "inputLatencyMicros";
+        af_arr[af_cnt++] = bt_audio_dict(&w, 100, NULL,                OF, 0x810, NULL, 0);
+        af_arr[af_cnt++] = bt_audio_dict(&w, 100, "media",             OF, 0x800, NULL, 0);
+        af_arr[af_cnt++] = bt_audio_dict(&w, 100, "speechRecognition", OF, 0x810, IF, 0x10);
+        af_arr[af_cnt++] = bt_audio_dict(&w, 100, "telephony",         OF, 0x810, IF, 0x10);
+        af_arr[af_cnt++] = bt_audio_dict(&w, 101, NULL,                OF, 0x800, NULL, 0);
+        af_arr[af_cnt++] = bt_audio_dict(&w, 101, "alert",             OF, 0x800, NULL, 0);
+
+        al_arr[al_cnt++] = bt_audio_dict(&w, 100, "media",             OL, 50000, NULL, 0);
+        al_arr[al_cnt++] = bt_audio_dict(&w, 100, "speechRecognition", OL, 50000, IL, 50000);
+        al_arr[al_cnt++] = bt_audio_dict(&w, 100, "telephony",         OL, 50000, IL, 50000);
+        al_arr[al_cnt++] = bt_audio_dict(&w, 101, "alert",             OL, 50000, NULL, 0);
     }
     int audio_formats = bpw_array(&w, af_arr, af_cnt);
     int audio_latencies = bpw_array(&w, al_arr, al_cnt);
@@ -912,9 +939,7 @@ static int handle_get_info(wc_airplay_t *ap, int is_event, int is_http, const ch
     int res_elems[2];
     int res_cnt = 0;
     res_elems[res_cnt++] = build_resource_dict(&w, 1); /* Main Screen */
-    if (!ap->bt_audio_only) {
-        res_elems[res_cnt++] = build_resource_dict(&w, 2); /* Main Audio */
-    }
+    res_elems[res_cnt++] = build_resource_dict(&w, 2); /* Main Audio */
     int res_arr = bpw_array(&w, res_elems, res_cnt);
 
     int as0_k[2], as0_v[2];
@@ -1921,7 +1946,7 @@ void wc_airplay_on_audio_udp(wc_airplay_t *ap, uint16_t sport, const uint8_t *da
 {
     if (!ap || !data || len <= 12) return;
     if (ap->mic_peer_port == 0 && sport > 0) ap->mic_peer_port = sport;
-    if (!ap->audio_fn || ap->bt_audio_only) return;
+    if (!ap->audio_fn) return;     /* also in Bluetooth mode: whatever the iPhone does send is played */
 
     const uint8_t *rtp_hdr = data;
     const uint8_t *pay = data + 12;
@@ -2480,7 +2505,7 @@ int wc_airplay_selftest(void)
             memmem(hd, hdl, "\x26\x00\x05\x09\x30", 5) == NULL || memmem(hd, hdl, "\x26\xD0\x02\x09\x31", 5) == NULL) {
             wc_airplay_free(&ap); wc_mfi_free(&mfi); return -139;
         }
-        /* Verify bt_audio_only=1 returns empty audioFormats AND empty audioLatencies */
+        /* bt_audio_only=1: the 6 formats and 4 latencies of R1.4.14, generic entries without audioType */
         ap.bt_audio_only = 1;
         if (wc_airplay_on_rtsp_data(&ap, (const uint8_t *)r_info, strlen(r_info)) != 0) {
             wc_airplay_free(&ap); wc_mfi_free(&mfi); return -136;
@@ -2492,9 +2517,9 @@ int wc_airplay_selftest(void)
         uint64_t baf = 0, bal = 0, bafc = 99, balc = 99; size_t bpos = 0;
         if (!bb || bp_init(&bbp, bb, bbl) != 0 ||
             bp_dict_find(&bbp, bbp.top_obj, "audioFormats", &baf) != 0 ||
-            bp_array_info(&bbp, baf, &bpos, &bafc) != 0 || bafc != 0 ||
+            bp_array_info(&bbp, baf, &bpos, &bafc) != 0 || bafc != 6 || bp_dict_find(&bbp, bp_rd_be(bbp.buf + bpos, bbp.ref_sz), "audioType", &bal) == 0 ||
             bp_dict_find(&bbp, bbp.top_obj, "audioLatencies", &bal) != 0 ||
-            bp_array_info(&bbp, bal, &bpos, &balc) != 0 || balc != 0) {
+            bp_array_info(&bbp, bal, &bpos, &balc) != 0 || balc != 4) {
             wc_airplay_free(&ap); wc_mfi_free(&mfi); return -137;
         }
     }

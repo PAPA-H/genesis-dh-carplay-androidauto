@@ -223,8 +223,8 @@ MIC_OPT=""
 if [ -x "$D/aa-mic.sh" ] && [ ! -e "$D/disable-mic" ] && [ ! -e /navi/AA_INSTALL/disable-mic ]; then
   MIC_OPT="$D/aa-mic.sh"
   echo "mic capture: $MIC_OPT (dev=${AAHU_MIC_DEV:-auto})" >&2
-  # Look for the live microphone once per boot, in the background: a Gemini press must never wait for it
-  if [ -z "${AAHU_MIC_DEV:-}" ] && [ ! -s /rw_data/aahu/mic-dev ] && [ ! -e /tmp/aa-mic-probed ]; then
+  # Voice uses Bluetooth hands-free now; AAHU_MIC_PROBE=1 looks for a live car microphone once per boot as before
+  if [ "${AAHU_MIC_PROBE:-0}" = "1" ] && [ -z "${AAHU_MIC_DEV:-}" ] && [ ! -s /rw_data/aahu/mic-dev ] && [ ! -e /tmp/aa-mic-probed ]; then
     ( "$D/aa-mic.sh" --probe-boot </dev/null >/dev/null 2>&1 & )
   fi
 fi
