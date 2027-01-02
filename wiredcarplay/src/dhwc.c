@@ -658,11 +658,12 @@ static void *vid_writer_thread(void *arg)
 {
     (void)arg;
     int first_drain_seen = 0;
+    int ahead_spawn = 0;
     uint64_t total_written = 0;
 
     while (g_running) {
         vid_frame_t fr = { NULL, 0, 0, 0 };
-        int do_close = 0, do_prewarm = 0;
+        int do_close = 0, do_prewarm = 0, ahead = 0;
 
         pthread_mutex_lock(&g_vq_lock);
         while (g_running && g_vq_cnt == 0 && !g_vid_close_req && !g_vid_prewarm_req &&
@@ -699,6 +700,7 @@ static void *vid_writer_thread(void *arg)
             g_vid_prewarm_req = 0;
             do_prewarm = 1;
         }
+        ahead = g_vid_prestart;     /* now: the picture may be shown while the decoder is being started */
         pthread_mutex_unlock(&g_vq_lock);
 
         if (do_close) {
@@ -725,6 +727,7 @@ static void *vid_writer_thread(void *arg)
                 pthread_mutex_lock(&g_vq_lock);
                 g_vid_active_pid = new_pid;
                 g_vid_pipe_open = 1;
+                ahead_spawn = ahead;
                 pthread_mutex_unlock(&g_vq_lock);
                 first_drain_seen = 0;
                 total_written = 0;
@@ -817,7 +820,9 @@ static void *vid_writer_thread(void *arg)
                 wc_log("video decoder %s (first_drain=%d written=%lluB) -> restarting sink",
                        sink_stalled ? "stalled" : "exited unexpectedly",
                        first_drain_seen, (unsigned long long)total_written);
-                vid_blacklist_mixvideo_if_active(sink_stalled ? "dhwc_mixvideo_stall" : "dhwc_mixvideo_exit");
+                /* One that ended while it waited for its first video says nothing about how it plays: give it a normal start */
+                if (!(ahead_spawn && sink_dead && total_written == 0))
+                    vid_blacklist_mixvideo_if_active(sink_stalled ? "dhwc_mixvideo_stall" : "dhwc_mixvideo_exit");
             }
             pipe_close(&g_vid);
             pthread_mutex_lock(&g_vid.lock);
@@ -1969,6 +1974,13 @@ static int split_failed(uint32_t hs_cnt, int vid_seen, uint64_t now, uint64_t cl
     return bt_audio_opt == 2 && hs_cnt > 0 && !vid_seen && closed_ms != 0 && now - closed_ms >= (unpaired ? 20000ULL : 8000ULL);
 }
 
+/* The iPhone opened AirPlay long ago and nothing came of it, whether it holds the connection open or opens it again and
+ * again. In the car the picture came within seconds. Without the split the limit is wide: that way is known to work. */
+static int cp_stalled(uint64_t now, uint64_t opened_ms, int unpaired, int split)
+{
+    uint64_t lim = split ? (unpaired ? 40000ULL : 20000ULL) : (unpaired ? 90000ULL : 45000ULL);
+    return opened_ms != 0 && now - opened_ms >= lim;
+}
 static void split_off_note(void)
 {
     int ffd = split_flag ? open(split_flag, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
@@ -2992,7 +3004,8 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
             int in_err_logs = 0;
             int mdns_fail_streak = 0;
             int cp_recorded = 0, cp_gave_up = 0, vid_seen = 0;
-            uint64_t cp_closed_ms = 0;
+            uint64_t cp_closed_ms = 0, cp_opened_ms = 0;
+            int cp_first_pair = 0;
             const char *exit_reason = "signal";
             uint8_t rxbuf[MAX_USB_BULK];
             size_t rx_used = 0;
@@ -3134,9 +3147,19 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                 uint32_t cp_hs = sess->ncm.rtsp_hs_cnt;
                 if (sess->ap.video_configured) vid_seen = 1;
                 int cp_unpaired = (sess->ap.hap.num_peers == 0);
+                if (cp_hs > 0 && cp_opened_ms == 0) cp_opened_ms = now;
+                /* also when one more iPhone is being paired */
+                int cp_pairing = cp_unpaired || sess->ap.hap.srp_state != 0;
+                if (cp_pairing && cp_first_pair == 0) cp_first_pair = 1;
+                else if (!cp_pairing && cp_first_pair == 1) {       /* paired just now: the time for the rest starts here */
+                    cp_first_pair = 2;          /* once per connection */
+                    if (cp_opened_ms) cp_opened_ms = now;
+                }
+                int cp_hung = !cp_gave_up && !cp_recorded && !streaming_now && cp_stalled(now, cp_opened_ms, cp_pairing, 0);
                 pthread_mutex_unlock(&g_sess_lock);
                 if (streaming_now && !cp_recorded) {
                     cp_recorded = 1;
+                    cp_opened_ms = now;         /* it works: the time for the picture starts here */
                     wc_log("CarPlay attempt %d/%d WORKED (identity #%u srcvers=%s) -> used first from now on",
                            cp_try_get() + 1, CP_TRY_MAX, cp_prof.gen, sess->ap.hap.srcvers);
                     cp_profile_save(cp_prof);
@@ -3147,16 +3170,19 @@ static int run_usb_carplay_session(wc_mfi_t *mfi)
                     if (split_retry == 2) split_off_note();
                     split_retry = 0;
                 }
-                if (split_failed(cp_hs, vid_seen, now, cp_closed_ms, cp_unpaired)) {
-                    wc_log("nav split: the iPhone closed AirPlay before the picture -> connecting again without it");
+                int split_hung = bt_audio_opt == 2 && !vid_seen && cp_stalled(now, cp_opened_ms, cp_pairing, 1);
+                if (split_hung || split_failed(cp_hs, vid_seen, now, cp_closed_ms, cp_unpaired)) {
+                    wc_log("nav split: the iPhone %s -> connecting again without it",
+                           split_hung ? "opened AirPlay but sent no picture" : "closed AirPlay before the picture");
                     bt_audio_opt = 1;
                     split_retry = 2;
                     exit_reason = "no_airplay";
                     break;
                 }
-                if (cp_due) {
+                if (cp_due || cp_hung) {
                     int next = cp_try_get() + 1;
                     wc_log("CarPlay attempt %d/%d FAILED: %s", next, CP_TRY_MAX,
+                           cp_hung && !cp_due ? "iPhone opened :7000 but never got to RECORD" :
                            cp_hs ? "iPhone closed :7000 before RECORD" : "iPhone never opened :7000");
                     if (next < CP_TRY_MAX) {
                         cp_try_set(next);
@@ -3518,7 +3544,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    wc_log("dhwc starting (R1.4.23 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
+    wc_log("dhwc starting (R1.4.24 Native Wired CarPlay Engine, dpi=%d fps=%d probe_once=%d probe_i2c=%d auth_only=%d bt_audio=%d)",
            disp_dpi, disp_fps, probe_once, probe_i2c_opt, auth_only_opt, bt_audio_opt);
     if (!probe_once && !probe_i2c_only && !auth_only_opt) wc_hap_srp_prepare();
     probe_host_capabilities();

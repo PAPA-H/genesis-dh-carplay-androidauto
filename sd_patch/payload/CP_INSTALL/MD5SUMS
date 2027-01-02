@@ -4,12 +4,12 @@
 d8e2eb0e41ee1b76bc31fd7c9aef1e59  dh-arbiter.py
 5c6974bb6667ec5656e3dbae3408ce92  run-dhcp.sh
 b5ce5e33c4f44eb733e535e0e2c396bc  start-cp.sh
-a644dd2b0207bef0a7b71655b7650502  cp-video.sh
+f9724cda0aa903797c7e7dd5e64d2577  cp-video.sh
 e9991e1dd2bce00d9c1619669045b7bb  cp-audio.sh
 3f35462c869c8c398f7c1ea2ee45fe38  cp-mic.sh
 ba7066e241ee7ce53b882c6a348f1bb5  aa-mix.py
 17305af51872b1c9bbc06a65e7ab291e  aa-hud.py
-c47ae5ffe925a053a635b5184f7645b9  dh-ui.py
+efe47d37f6571328bdc98d0ffc0a8fe4  dh-ui.py
 c15400cf09a12f13f97c15ae882ad042  uninstall.sh
-90678fed95c57e70ac97bfc37756bd91  dhcp.conf.example
-98e6eb76708989a50615f1399558913a  VERSION
+e5eabbc2c2bb320870395a44eaae1322  dhcp.conf.example
+7efeae588b7dc629a1f8ae20be8a4f87  VERSION

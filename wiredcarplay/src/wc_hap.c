@@ -778,7 +778,6 @@ out:
 
 /* One prepared SRP set. Each set is handed out once and never reused. */
 static pthread_mutex_t g_srp_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_srp_cond = PTHREAD_COND_INITIALIZER;
 static int g_srp_state = 0;             /* 0 none, 1 being computed, 2 ready */
 static wc_hap_t g_srp_pool;             /* only the srp_* fields are used */
 
@@ -808,7 +807,6 @@ static void *srp_prepare_thread(void *arg)
         mbedtls_mpi_free(&t->srp_v);
     }
     g_srp_state = ok ? 2 : 0;
-    pthread_cond_broadcast(&g_srp_cond);
     pthread_mutex_unlock(&g_srp_lock);
     memset(t, 0, sizeof *t);
     free(t);
@@ -844,7 +842,6 @@ void wc_hap_srp_prepare(void)
     }
     pthread_mutex_lock(&g_srp_lock);
     g_srp_state = 0;
-    pthread_cond_broadcast(&g_srp_cond);
     pthread_mutex_unlock(&g_srp_lock);
 }
 
@@ -852,12 +849,13 @@ void wc_hap_srp_prepare(void)
 static int hap_srp_take(wc_hap_t *h)
 {
     int rc = -1;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 10;
+    /* Uptime, not the wall clock: the car sets its clock from GPS while we start */
+    uint64_t end = wc_mono_ms() + 10000ULL;
     pthread_mutex_lock(&g_srp_lock);
-    while (g_srp_state == 1) {
-        if (pthread_cond_timedwait(&g_srp_cond, &g_srp_lock, &ts) == ETIMEDOUT) break;
+    while (g_srp_state == 1 && wc_mono_ms() < end) {
+        pthread_mutex_unlock(&g_srp_lock);
+        usleep(5000);
+        pthread_mutex_lock(&g_srp_lock);
     }
     if (g_srp_state == 2) {
         mbedtls_mpi_free(&h->srp_b);

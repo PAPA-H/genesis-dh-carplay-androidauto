@@ -855,7 +855,7 @@ def _vol_watch_main(parent_pid, osd_path, log_path, diag_path=''):
                         if ev_id in (139, 9137):
                             st['bt_call_conf'] = 1
                         voice_done('phone call', False)
-                        if st['bt_call'] != 1 or st['bt_vr'] != 0:
+                        if st['bt_call'] != 1 or st['bt_vr'] != 0 or st['bt_call_conf'] != bt_saved[0][1]:
                             st['bt_call'] = 1
                             st['bt_vr'] = 0
                             st['bt_vr_conf'] = 0
@@ -1529,6 +1529,8 @@ state = {
     'last_tap_ts': 0.0,
     'last_dis_input_ts': 0.0,
     'last_unhandled_key_ts': 0.0,
+    'last_hw_key_ts': 0.0,      # uptime of the last hard key that is not a jog dial, BACK or voice key
+    'last_stock_key_ts': 0.0,   # uptime of the last HOME or MAP key, also while the stock UI is on screen
     'dis_obs_ready': False,
     'running': True,
     'send_bt_audio': False,
@@ -3681,6 +3683,10 @@ def touch_loop():
                         if obs_logs < 200:
                             log('keyobs %s type=%d code=%d val=%d' % (ev_name, otype, ocode, oval))
                             obs_logs += 1
+                        if ev_name == 'event1' and otype == 1 and oval == 1 and ocode in (33, 37):
+                            state['last_stock_key_ts'] = _mono_time()
+                        if ev_name == 'event1' and otype == 1 and oval == 1 and ocode not in (36, 59, 72, 75, 77, 80, 82):
+                            state['last_hw_key_ts'] = _mono_time()
                         if state['trigger_deactivate']:
                             continue
                         if MODE == 'aa':
@@ -4207,7 +4213,7 @@ def touch_loop():
                         elif (not cur_active) and prev_active:
                             _, px0, py0 = prev_active[0]
                             if press_in_btn and state['btn_visible'] and in_btn(px0, py0):
-                                now_tap = time.time()
+                                now_tap = _mono_time()
                                 if now_tap - state['last_tap_ts'] >= 0.8:
                                     state['last_tap_ts'] = now_tap
                                     log('floating button tapped at (%d,%d)' % (px0, py0))
@@ -4308,7 +4314,7 @@ def veil_disabled():
     return False
 
 def main():
-    log('starting R1.4.23 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
+    log('starting R1.4.24 mode=%s parent=%d fifo=%s touch=%s bt=%d pill=%s nbtn=%s nmenu=%d' % (
         MODE, PARENT_PID, FIFO_PATH, TOUCH_DEV, 1 if BT_AUDIO else 0, 'hidden' if PILL_HIDDEN else ('on' if PILL_ENABLED else 'off'),
         'hidden' if NBTN_HIDDEN else 'on', 1 if VOL_MENU_ENABLED else 0))
 
@@ -4963,6 +4969,92 @@ def main():
     camera_resume_at = 0.0
     camera_exit_cls = ''
     was_camera_up = False
+    # Phone call: the stock phone screen always comes first. 'block' while the driver needs it, 'back' = return to our
+    # picture when it is gone. In the car (3 calls) it opens up to 3.4 s after the first call event, and the stock UI
+    # closes it by itself some seconds after the answer, long before the call ends.
+    call = {'live': False, 'since': 0.0, 'ended': 0.0, 'seen': False, 'away': 0.0, 'free': True, 'left': 0.0,
+            'back': False, 'armed': 0.0, 'hold': 0.0, 'until': 0.0, 'base': '',
+            'act': 0.0, 'absorb': 0, 'home': False, 'gap': False, 'pend': False}
+
+    def call_arm(why):
+        call['left'] = 0.0
+        if 0.0 < call['act'] <= state['last_stock_key_ts']:
+            return                      # HOME or MAP since our picture was last wanted: the driver had left it
+        if not call['back']:
+            log('phone call: %s will come back afterwards (%s)' % (MODE, why))
+        call['back'] = True
+        call['armed'] = _mono_time()
+
+    def call_update(phone_up, taken):
+        """Follow the call. True while the stock phone screen has the right of way. taken: our picture was (about to be) up."""
+        now_c = _mono_time()
+        live = bool(bt_st['valid'] and bt_st['call'] == 1)
+        if call['live'] and (not bt_st['valid']) and now_c - call['since'] < 20.0:
+            live = True                 # no information is not the end of a call
+            call['gap'] = True
+        elif live and call['gap']:
+            call['live'] = call['gap'] = False      # after a gap it can be the next call: the phone screen first
+        elif not live:
+            call['gap'] = False
+        if live and not call['live']:
+            call['since'] = now_c
+            call['seen'] = call['free'] = False
+            call['away'] = 0.0
+            if call['left'] > 0.0 and 0.0 <= now_c - call['left'] <= 8.0:
+                call_arm('phone screen came before the call event')
+        elif call['live'] and not live:
+            call['ended'] = now_c
+            if user_active:
+                call['until'] = now_c + 6.0
+                call['absorb'] = 2
+            log('phone call over')
+        call['live'] = live
+        if phone_up:
+            call['away'] = 0.0
+            if live:
+                call['seen'] = True
+                call['free'] = False
+        elif call['away'] <= 0.0:
+            call['away'] = now_c
+        if live and (not call['free']) and (not phone_up):
+            # the phone window came at most 3.7 s after the first event in the car
+            tapped = state['trigger_activate'] and now_c - call['since'] >= 5.0 and (0.0 <= now_c - state['last_tap_ts'] <= 1.5)
+            # not before 4 s: a phone window of Siri can close while the call screen is still on its way
+            if (call['seen'] and now_c - call['away'] >= 1.0 and now_c - call['since'] >= 4.0) or now_c - call['since'] >= 20.0 or tapped:
+                call['free'] = True
+                log('phone call goes on, its screen is %s' % (call['seen'] and 'closed' or 'not open'))
+        block = live and not call['free']
+        if block and taken:
+            call_arm('call')
+        return block
+
+    def call_return_due(ready, other_cls, cls):
+        """True once, when our picture may come back. other_cls: screens that must never be covered."""
+        if not call['back']:
+            return False
+        now_c = _mono_time()
+        if state['last_stock_key_ts'] >= call['armed']:     # the uptime has steps of 10 ms
+            log('phone call: HOME/MAP was pressed, the stock screen stays')
+            call['back'] = False
+            call['home'] = True
+            return False
+        if (not call['live']) and now_c - max(call['armed'], call['ended']) > 120.0:
+            log('phone call: phone screen still open after 120 s, no return')
+            call['back'] = False
+            return False
+        if call['live'] and not call['free']:
+            return False            # it rings, the phone screen is about to open
+        if (not ready) or other_cls or now_c < call['hold'] or call['away'] <= 0.0 or now_c - call['away'] < 1.0:
+            return False
+        if (not call['live']) and 0.0 <= now_c - call['ended'] < 1.2:
+            return False
+        call['back'] = False
+        if call['base'] and cls not in (call['base'], 'AppHomeMenu', 'AppNavi'):
+            log('phone call: the driver opened %s, it stays' % cls)     # the stock UI itself goes back to where it was
+            return False
+        call['until'] = now_c + 6.0
+        call['absorb'] = 2
+        return True
     aa_manual_exit = False
     cp_unplug_ts = 0.0
     session_lost = False
@@ -5183,7 +5275,7 @@ def main():
                     if ev.type == 12:
                         draw_btn()
                     elif ev.type == 5:
-                        now_tap = time.time()
+                        now_tap = _mono_time()
                         if state['btn_visible'] and (now_tap - state['last_tap_ts'] >= 0.8):
                             state['last_tap_ts'] = now_tap
                             log('floating button X11 ButtonRelease')
@@ -5219,6 +5311,7 @@ def main():
                 auto_activate_pending = False
                 camera_resume_pending = False
                 camera_resume_at = 0.0
+                call['back'] = False
                 if cp_exit_manual:
                     aa_manual_exit = True
                 else:
@@ -5258,6 +5351,7 @@ def main():
                 auto_activate_pending = False
                 camera_resume_pending = False
                 camera_resume_at = 0.0
+                call['back'] = False
                 aa_manual_exit = False
                 session_lost = False
                 usb_just_dropped = True
@@ -5283,6 +5377,9 @@ def main():
                 if usb_just_dropped:
                     dump_dmesg_usb('usb_drop')
                     log_alsa_snap('usb drop')
+                poll_bt_state()
+                call_update(False, False)
+                call['back'] = False
                 time.sleep(0.5)
                 continue
 
@@ -5475,11 +5572,15 @@ def main():
                     state['trigger_deactivate'] = False
                     libx.XSync(dpy, 0)
                 resume_appnavi('AppCamera active')
+                # Keep following a call: it can end, or the next one can start, or its screen can close below the camera
+                below_cam = [win_cls_cache.get(w, ('', '')) for w in cur_stock_full if 'AppCamera' not in win_cls_cache.get(w, ('', ''))]
+                call_update(bool(below_cam) and below_cam[-1][0] in ('AppBtPhone', 'AppPhone'), False)
                 time.sleep(0.04)
                 continue
 
             if was_camera_up:
                 was_camera_up = False
+                call['hold'] = _mono_time() + 1.8
                 if camera_resume_pending:
                     camera_resume_at = time.time() + 1.8
                     camera_exit_cls = top_stock_cls
@@ -5489,13 +5590,24 @@ def main():
                       top_stock_cls not in ('AppBtPhone', 'AppPhone', 'AppStandBy', 'AppIBox'),
                       bool(cur_stock_full) and top_view_win == cur_stock_full[-1])
 
-            if not stock_media_up:
+            if (not stock_media_up) and (call['free'] or not call['live']):
                 stock_dismissed = False
 
             # SAFETY-CRITICAL (Codex P0-4): Unconditional real-call priority BEFORE camera-resume,
             # auto-activate, trigger_activate, or activation grace! Real phone calls ALWAYS win.
             poll_bt_state()
-            if bt_st['valid'] and bt_st['call'] == 1:
+            phone_up = top_stock_cls in ('AppBtPhone', 'AppPhone')
+            if (user_active or state['ui_shown']) and top_stock_cls and (not call['live']) and top_stock_cls not in (
+                    'AppBtPhone', 'AppPhone', 'AppVR', 'AppCamera', 'AppIBox', 'AppStandBy'):
+                call['base'] = top_stock_cls
+            if state['ui_shown'] and (not state['trigger_deactivate']) and _mono_time() - state['last_stock_key_ts'] > 1.0:
+                call['act'] = _mono_time()
+            if auto_activate_pending and not call['pend']:
+                call['act'] = _mono_time()      # a new connection wants the picture, whatever key came before it
+            call['pend'] = auto_activate_pending
+            call_block = call_update(phone_up, (not cp_exit_requested) and (user_active or auto_activate_pending or camera_resume_pending or
+                           (stock_media_up and not stock_dismissed)))
+            if call_block:
                 auto_activate_pending = False
                 camera_resume_pending = False
                 camera_resume_at = 0.0
@@ -5516,6 +5628,19 @@ def main():
                     vid_lost_since = 0.0
                     set_ui_shown(False)
                     set_dis_xgrab(False)
+
+            if call['back'] and user_active:
+                call['back'] = False
+            elif call_return_due((not phone_up) and bool(cur_stock_full) and usb_miss_since == 0.0 and not camera_resume_pending,
+                                 top_stock_cls in ('AppIBox', 'AppStandBy', 'AppCamera'), top_stock_cls):
+                log('phone screen gone -> back to %s (call %s)' % (MODE, call['live'] and 'goes on' or 'over'))
+                aa_manual_exit = False
+                stock_dismissed = False
+                if not stock_media_up:
+                    state['trigger_activate'] = True
+            if call['home']:
+                call['home'] = False
+                aa_manual_exit = True       # like HOME on our picture: a later phone message does not bring it back
 
             # Auto-resume AA after Rearview Camera (R -> D/P) once V4L2 overlay settles
             if camera_resume_pending and camera_resume_at > 0.0:
@@ -5555,7 +5680,7 @@ def main():
                     set_dis_xgrab(False)
 
             # Auto-activate AA/CarPlay once on fresh LIVE connect (usb_miss_since == 0.0 prevents dead-bus thrashing!)
-            if auto_activate_pending and cur_stock_full and top_stock_cls != 'AppIBox' and (not camera_resume_pending) and (usb_miss_since == 0.0):
+            if auto_activate_pending and cur_stock_full and top_stock_cls != 'AppIBox' and (not phone_up) and (not camera_resume_pending) and (usb_miss_since == 0.0):
                 if (not user_active) and (not stock_media_up):
                     log('auto-activating %s on connect' % MODE)
                     state['trigger_activate'] = True
@@ -5564,10 +5689,12 @@ def main():
             # Handle floating button / auto-resume activation (keep 0.5s cooldown on AA so aahu clears dismissed=0; 0.25s on CP/WC)
             just_activated = False
             act_cd = 0.25 if MODE in ('cp', 'wc') else 0.5
-            if state['trigger_activate']:
+            if top_stock_cls == 'AppIBox' or call_block:     # also a tap that comes in during this pass
+                state['trigger_activate'] = False
+            elif state['trigger_activate']:
                 if user_active:
                     state['trigger_activate'] = False
-                elif time.time() - last_deactivate_ts >= act_cd:
+                elif not (0.0 <= time.time() - last_deactivate_ts < act_cd):     # also when the clock was set back
                     state['trigger_activate'] = False
                     log('activating %s via switch/auto' % MODE)
                     log_alsa_snap('activate')
@@ -5576,6 +5703,7 @@ def main():
                     user_active = True
                     state['user_active'] = True
                     just_activated = True
+                    call['act'] = _mono_time()
                     last_gst_scan_ts = 0.0
                     vr_intercept_active = False
                     bt_vr_intercept_active = False
@@ -5619,6 +5747,7 @@ def main():
                         elif top_stock_cls == 'AppBtPhone':
                             user_active, host_mapped, init_mapped, marker_mapped, video_was_live, last_deactivate_ts = deactivate(
                                 'BT Siri intercept expired (AppBtPhone visible)')
+                            call_arm('voice screen')
                             vid_lost_since = 0.0
                             vr_intercept_active = False
                             nvol_mapped, last_nvol_raise_ts = set_nvol(False, top_view_win)
@@ -5790,6 +5919,20 @@ def main():
                     if cur_stock_full:
                         marker_mapped = place_marker(cur_stock_full[-1])
                     stock_changed = False
+                elif stock_changed and call['absorb'] > 0 and _mono_time() < call['until'] and (not camera_up) and (not state['trigger_deactivate']) and (
+                        not recent_unhandled_key) and state['last_hw_key_ts'] < call['until'] - 6.0 and top_stock_cls in (
+                        'AppHomeMenu', 'AppNavi', 'AppRadio', 'AppMediaPlayer'):
+                    call['absorb'] -= 1
+                    log('absorbed stock return after the phone call (cls=%s)' % top_stock_cls)
+                    if real_video and real_video_viewable:
+                        libx.XMapRaised(dpy, real_video)
+                        real_video_top = True
+                    with _navi_lock:
+                        navi_state['hold'] = 0.0
+                    bg_stock_wins = cur_set
+                    if cur_stock_full:
+                        marker_mapped = place_marker(cur_stock_full[-1])
+                    stock_changed = False
                 elif stock_changed and MODE == 'wc' and boot_switch and (not camera_up) and (not state['trigger_deactivate']):
                     log('stock UI reached %s before the first picture: wc stays activated' % top_stock_cls)
                     bg_stock_wins = cur_set
@@ -5820,6 +5963,10 @@ def main():
                     nbtn_mapped, last_nbtn_raise_ts = set_nbtn(False, top_view_win)
                     nmenu_mapped, last_nmenu_raise_ts = set_nmenu(False, top_view_win)
                     last_stock_switch_ts = last_deactivate_ts
+                    if phone_up:
+                        call['left'] = _mono_time()
+                        if call['live'] or not recent_unhandled_key:
+                            call_arm('phone screen')        # not when the driver opened it with a key and no call is on
                     if home_up:
                         aa_manual_exit = True
                 elif cp_exit_requested:
@@ -5905,7 +6052,8 @@ def main():
                 elif real_video_viewable:
                     vid_lost_since = 0.0
 
-            want_video = (not camera_resume_pending) and (user_active or (stock_media_up and not stock_dismissed))
+            want_video = (not camera_resume_pending) and top_stock_cls != 'AppIBox' and (user_active or (
+                stock_media_up and (not stock_dismissed) and (not call_block)))
 
             if want_video:
                 # Ensure proxy host_win (DHSwitchHost / DHSwitchHostCP) is mapped whenever want_video is True
@@ -6056,7 +6204,7 @@ def main():
             # 0.35s quiet idle interval while video is steady cuts dh-ui + Xorg CPU from ~20% down to <3%!).
             libx.XFlush(dpy)
             scan_had_xev = False
-            if vol_state['mapped'] or nmenu_mapped or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0 or auto_activate_pending or camera_resume_pending or (user_active and not state['ui_shown']):
+            if vol_state['mapped'] or nmenu_mapped or init_pulse_resume_at > 0.0 or vid_lost_since > 0.0 or auto_activate_pending or camera_resume_pending or call['back'] or (user_active and not state['ui_shown']):
                 wait_s = 0.08
             elif state['ui_shown']:
                 wait_s = 0.35
@@ -6096,7 +6244,7 @@ def main():
                             if ev.type == 12:
                                 draw_btn()
                             elif ev.type == 5:
-                                now_tap = time.time()
+                                now_tap = _mono_time()
                                 if state['btn_visible'] and (now_tap - state['last_tap_ts'] >= 0.8):
                                     state['last_tap_ts'] = now_tap
                                     log('floating button X11 ButtonRelease')

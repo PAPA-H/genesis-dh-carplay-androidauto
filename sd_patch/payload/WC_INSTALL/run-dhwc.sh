@@ -234,7 +234,7 @@ if [ -n "$AMP_PID" ] && [ -r "/proc/$AMP_PID/status" ]; then
   AMP_CREDS=$(awk '/^(Uid|Groups|CapEff):/{gsub(/[ \t]+/," "); printf "%s; ", $0}' "/proc/$AMP_PID/status" 2>/dev/null)
 fi
 BUS_LS=$(ls -ld /run/udev /dev/.udev /dev/bus/usb/002 /proc/bus/usb/002 /proc/dh_usb_port_reset 2>/dev/null | tr '\n' '|' )
-echo "$(date) run-dhwc R1.4.23: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
+echo "$(date) run-dhwc R1.4.24: udev_ver=${UDEV_VER} rules=[${UDEV_TARGETS}] reload=[${UDEV_RELOAD}] buses=[${APPLE_BUSES}] amp_pid=${AMP_PID:-none} amp=[${AMP_CREDS}] ls=[${BUS_LS}]" >> "$LOG"
 
 rm -f "$FIFO" /tmp/dhwc-status.txt 2>/dev/null
 mkfifo -m 0600 "$FIFO" 2>/dev/null || true
@@ -246,6 +246,10 @@ if [ "${WC_AUTH_ONLY:-0}" != "1" ] && [ -x /usr/bin/python ] && [ -f "$D/dh-ui.p
 fi
 
 export DHCP_AUDIO_DEV=${WC_AUDIO_DEV:-plughw:0,0}
+# The stock hardware decoder is on by default, this folder can switch it off for this mode
+if [ -e "$D/disable-mixvideo" ] || [ -e /navi/WC_INSTALL/disable-mixvideo ]; then
+  export DHCP_MIXVIDEO=0
+fi
 VID_CMD=""
 [ -x /rw_data/dhcp/cp-video.sh ] && VID_CMD="/rw_data/dhcp/cp-video.sh"
 [ -z "$VID_CMD" ] && [ -x /rw_data/aahu/aa-video.sh ] && VID_CMD="/rw_data/aahu/aa-video.sh"

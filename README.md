@@ -1,4 +1,4 @@
-# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.4.23`)
+# 제네시스 DH 9.2" 3모드 안드로이드 오토 & 카플레이(무선 동글 · 유선 네이티브) 설치 (`R1.4.24`)
 
 > [!CAUTION]
 > **※ 본 자료는 개인 연구·취미 목적으로 공개되는 비공식 패치입니다.**
@@ -43,8 +43,8 @@
 ## 🛠️ 초간단 설치 방법 (5단계 · 약 3분)
 
 ### 1단계. 패치 파일 내려받기
-* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.4.23.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
-  * `R1.4.23`은 PC 시험만 통과했고 **실차 확인 전**입니다. 문제가 있으면 [`R1.4.18`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.4.18)로 되돌릴 수 있습니다.
+* 오른쪽 **`Releases`** 에서 **`Genesis_DH_CarPlay_AA_R1.4.24.zip`** 을 클릭해 내려받습니다. *(또는 오른쪽 위 초록색 **`<> Code`** → **`Download ZIP`**)*
+  * `R1.4.24`는 PC 시험만 통과했고 **실차 확인 전**입니다. 문제가 있으면 [`R1.4.18`](https://github.com/PAPA-H/genesis-dh-carplay-androidauto/releases/tag/R1.4.18)로 되돌릴 수 있습니다.
 * 내려받은 압축 파일(`.zip`)을 **바탕화면**에 압축 풀기
 
 ### 2단계. 차량 내비 SD카드 PC에 꽂기
@@ -99,7 +99,7 @@
 | 유선 CarPlay 길 안내 음성만 순정 내비 음성 채널로 내기 (실험, `R1.4.20`, 실차 미확인) | `wc.conf`에 `WC_NAV_SPLIT=1` *(기본 `0`, `WC_BT_AUDIO=1` 필요)*. 음악·Siri·통화는 블루투스 유지. 아이폰이 음악·Siri를 케이블로 옮기면 다음 연결부터 저절로 꺼지며, `2`로 바꾸면 다시 켜짐 |
 | 순정 블루링크 경로가 3G 음영에서 로컬 경로로 바뀌는 현상 완화 (실차 검증 필요) | `sd_patch\bluelink_fix\Apply-Bluelink-Fix.cmd` 실행 — 원리·설정·복원은 [`BLUELINK_FIX.md`](BLUELINK_FIX.md) |
 | 순정 내비 음성 볼륨 조절 메뉴(DIS 0.7초 길게 누르기) 끄기 / 플로팅 버튼 복원 | 끄기: `disable-vol-menu` / 플로팅 버튼 복원: `show-vol-btn` (SD `AA_INSTALL`·`CP_INSTALL`·`WC_INSTALL`) |
-| 순정 Intel EMGD HW H.264 가속(`MixVideo`) 켜기 | SD `AA_INSTALL` 또는 `CP_INSTALL` 폴더에 빈 파일 `enable-mixvideo` *(또는 `AAHU_MIXVIDEO=1` / `DHCP_MIXVIDEO=1`, `libdh-mixwin.so`로 `+0+0` 정규화 + 후방카메라 가드 내장, 오류·3초 정지 시 `dh-h264dec` 자동 복구)* |
+| 순정 Intel EMGD HW H.264 가속(`MixVideo`) 끄기 | **`R1.4.24`부터 기본 켜짐**(CarPlay는 실차 확인, AA는 실차 미확인). 화면이 깨지거나 검게 나오면 SD `AA_INSTALL`(AA), `CP_INSTALL`(동글·유선 CarPlay) 또는 `WC_INSTALL`(유선 CarPlay만) 폴더에 빈 파일 `disable-mixvideo` *(또는 `AAHU_MIXVIDEO=0` / `DHCP_MIXVIDEO=0`)*. 오류·3초 정지 시 `dh-h264dec`로 자동 복구 |
 | CarPlay 마이크를 차량 마이크로 전환 (실험) | `dhcp.conf`에 `DHCP_MIC_OWNER=os` *(기본값 `phone` = 아이폰 자체 마이크)* |
 | CarPlay / AA 화면 배율 변경 | CarPlay: `dhcp.conf`에 `DHCP_DPI=180` *(기본값 `180`)* / AA: `AAHU_DPI=180` *(80~320, 기본값 `180`)* |
 | CarPlay 디코더 옵션 변경 | `dhcp.conf`에 `DHCP_DEC_OPTS="-t 1 -l default"` *(기본값; 시험용 2스레드는 `-t 2 -T frame -l default`)* |
@@ -136,7 +136,7 @@
 <summary>🔧 개발자·기술 정보 보기 (클릭해서 펼치기)</summary>
 
 * **대상 기종**: 2015 한국형 제네시스 DH 9.2" DIS 2세대 (Intel Atom i686, MeeGo 1.2, Linux 2.6.37, Python 2.6, glibc 2.15, `DH.KOR.SOP.10.065`)
-* **최신 버전**: `R1.4.23 (v9.23)` *(AA·동글 CarPlay·유선 CarPlay 공통)*
+* **최신 버전**: `R1.4.24 (v9.24)` *(AA·동글 CarPlay·유선 CarPlay 공통)*
 * **주요 기능**: 최신 FFmpeg 4.4.9 SSSE3 네이티브 XvShm 디코더(`dh-h264dec`, **720p HD 무드롭 — 실차 AA 20~30 FPS · CarPlay 19.3~20.0 FPS 0 drops**), **무-시그널 `AppNavi` 스레드별 `nice +10` CPU 양보**(스마트 크루즈 1Hz 도로정보 유지 + `AppNavi` 크래시/중복 실행 원천 차단), CarPlay **연결 시 0.3초 자동 전환** · **VideoFocus(`501`/`12`) 즉시 복귀** · **AA 동일 화면 우선순위** · **HUD TBT 연동(`DHCP_DASHINFO=7`, 2023+ 동글 펌웨어)** · **아이폰 자체 마이크(`DHCP_MIC_OWNER=phone`)**, **AA·CarPlay 화면 중 순정 내비 음성 차단(`AAHU_NAVI_MUTE` / `DHCP_NAVI_MUTE`) & HUD 순정 제한속도(`0x01E5`) 숨김**, `MediaAck` 백프레셔, **DIS 조그다이얼 & 핸들 음성버튼**, **순정 내비 음량으로 안내음 조절(화면 볼륨 바 기본 숨김) + ALSA Line-Out 자동 언뮤트**, **CarPlay AUX 동시 출력(`0x70` 믹스) 및 BT 직결 무-메아리·HFP 분리**, 순정 HUD TBT 연동(ADAS/SCC CAN 송신 전면 차단), 무-끊김 AA·CarPlay 안내음성 스트리머, 차량 I2S 마이크 클럭(`libDHAVN_gpioCtl` `0x741b`/`0x741c`) 안전 제어 및 순정 `card 1` 점유 보호, 헤드라이트 동기 자동 주·야간 다크모드, 우측 세로 볼륨 OSD, 16KB 단일 URB USB 안정화.
 * **수동 복사 설치**: SD카드 루트의 기존 `AppUpgrade`를 `AppUpgrade.stock.bak`으로 이름 변경 후 `sd_patch/payload/`의 `AppUpgrade`, `AA_INSTALL`, `CP_INSTALL`, `WC_INSTALL` 항목 복사.
 * **폴더 구성**: `androidauto/`(AA·`dh-h264dec` C 소스·LGPL 고지·빌드), `carplay/`(CarPlay C 소스·빌드), `wiredcarplay/`(유선 네이티브 CarPlay `dhwc` 모듈형 C99 소스·빌드), `sd_patch/`(SD 자동 패처·로그 수집기·페이로드·설치설명서·기술기록·진단도구).
@@ -153,13 +153,13 @@
 
 ---
 
-## ✅ 지금까지 개선된 내용 (`v1` → `R1.4.23`)
+## ✅ 지금까지 개선된 내용 (`v1` → `R1.4.24`)
 
 ### 한눈에 보기 (`R1.1.0` 정식 릴리즈 현황)
 
 | 항목 | 바뀐 점 | 실차 확인 |
 |---|---|---|
-| Android Auto / CarPlay 720p 영상 & 배율 | 네이티브 `dh-h264dec` + `AppNavi nice +10` + `CPU 0` 고정 + **AA·CarPlay DPI 180 통일** + **순정 `MixVideo` HW 가속 opt-in(`enable-mixvideo`, 자동 폴백 포함)** | ✅ 적용 (`R1.1.0`) |
+| Android Auto / CarPlay 720p 영상 & 배율 | 네이티브 `dh-h264dec` + `AppNavi nice +10` + `CPU 0` 고정 + **AA·CarPlay DPI 180 통일** + **순정 `MixVideo` HW 가속(`R1.4.24`부터 기본 켜짐, 자동 폴백 포함)** | ✅ 적용 (`R1.1.0`) |
 | 순정 HUD 확장 안내 (AA · CarPlay 공용) | 회전 화살표·도로명 + **목적지명(`0x49B F4`)·남은 거리/시간/실시간 나침반(`0x0506`)·300m 정밀 게이지·`0x09` 경로탐색 20초 양보·400ms 디바운스** + 제한속도 아이콘 독립 스위치(`disable-hud-speed-hide`) | ✅ 적용 (`R1.1.0`) |
 | 계기판 iPod 미디어 표시 (AA · CarPlay 공용) | **곡 제목·가수·실시간 재생시간(`0x0114`+`0x048F`) + 비례폭 마키 스크롤 + 정확한 KS X 1001 2,350자 한글 필터 + 순정 라디오/BT 양보** (`disable-cluster-media`로 끄기 가능) | ✅ 적용 (`R1.1.0`) |
 | 안전주행 경고음 & 순정 내비 음성 겹침 차단 | `aa-mix.py` root 비동기 `Line-Out(numid=3)` 자동 언뮤트 + `plughw:0,0` 가드로 안전주행 과속음 무음·겹침 차단 | ✅ 적용 (`R1.0.1`) |
@@ -172,7 +172,8 @@
 
 ### 버전별 상세
 
-* **유선 CarPlay 실사용화 · 음성 블루투스 통일 · 휴대폰 내비 HUD 우선 (`R1.4.1` → `R1.4.23`)**:
+* **유선 CarPlay 실사용화 · 음성 블루투스 통일 · 휴대폰 내비 HUD 우선 (`R1.4.1` → `R1.4.24`)**:
+  * **`R1.4.24`** *(PC 시험만 통과, 실차 미확인)*: 전화가 오면 순정 전화 화면이 먼저 나오고, 그 화면이 닫히면 AA·CarPlay로 저절로 복귀(통화가 이어지는 중에도). 전화 전에 순정 화면을 쓰고 있었거나 `HOME`·`MAP`을 누르면 순정 화면 유지. 유선 CarPlay에서 아이폰이 연결만 열어 두고 화면을 보내지 않을 때 자동 재시도. 하드웨어 영상 가속(`MixVideo`)을 기본으로 켜서 버벅임 감소
   * **`R1.4.23`** *(PC 시험만 통과, 실차 미확인)*: AA·CarPlay로 돌아가는 아이콘을 순정 홈 화면에서만 표시
   * **`R1.4.22`** *(PC 시험만 통과, 실차 미확인)*: 유선 CarPlay를 처음 쓰는 차량 지원. 잠금 해제·"신뢰"·"허용" 안내를 차 화면에 한글로 표시, 보안 키를 아이폰 전환 전에 미리 생성, 음성 분리(`WC_NAV_SPLIT=1`) 때문에 화면 전에 끊기면 자동으로 끄고 재연결, `Patch-SD`가 유선 CarPlay를 켤지 질문하고, 업데이트할 때 사용자 설정(`*.conf`, `enable*`, `disable*`, `show-*`)을 지우지 않음
   * **`R1.4.21`** *(PC 시험만 통과, 실차 미확인)*: 유선 CarPlay 첫 연결 시간 단축(영상 디코더·페어링 계산 미리 준비, 필요한 파일 미리 읽기)

@@ -30,14 +30,14 @@ if [ -f "$VLOG" ] && [ "$(wc -c < "$VLOG" 2>/dev/null)" -gt 32768 ]; then
   tail -n 60 "$VLOG" > "$VLOG.tmp" 2>/dev/null && mv -f "$VLOG.tmp" "$VLOG" 2>/dev/null
 fi
 
-# Opt-in stock Intel EMGD HW H.264 pipeline (MixVideoDecoderH264 ! MixVideoSink sync=false).
-# Enable via /rw_data/dhcp/enable-mixvideo, /navi/CP_INSTALL/enable-mixvideo, or DHCP_MIXVIDEO=1.
+# Stock Intel EMGD HW H.264 pipeline (MixVideoDecoderH264 ! MixVideoSink sync=false).
+# On by default since R1.4.24. Off: disable-mixvideo in /rw_data/dhcp or /navi/CP_INSTALL, or DHCP_MIXVIDEO=0.
 # Auto-blacklists for the rest of this boot (/tmp/cp-mixvideo-failed) and falls back to dh-h264dec on error/stall.
-MIX_REQ=0
-if [ "${DHCP_MIXVIDEO:-0}" = "1" ] \
-   || [ -e /rw_data/dhcp/enable-mixvideo ] \
-   || [ -e /navi/CP_INSTALL/enable-mixvideo ]; then
-  MIX_REQ=1
+MIX_REQ=1
+if [ "${DHCP_MIXVIDEO:-1}" = "0" ] \
+   || [ -e /rw_data/dhcp/disable-mixvideo ] \
+   || [ -e /navi/CP_INSTALL/disable-mixvideo ]; then
+  MIX_REQ=0
 fi
 if [ "$MIX_REQ" = 1 ] \
    && [ ! -f /tmp/cp-mixvideo-failed ] \
@@ -48,7 +48,7 @@ if [ "$MIX_REQ" = 1 ] \
   set_active_dec mixvideo
   MIXWIN="$D/libdh-mixwin.so"
   [ -r "$MIXWIN" ] || MIXWIN=/rw_data/aahu/libdh-mixwin.so
-  echo "$(date 2>/dev/null) trying opt-in CarPlay MixVideo: h264parse ! MixVideoDecoderH264 ! MixVideoSink sync=false (mixwin=$([ -r "$MIXWIN" ] && echo 1 || echo 0))" >> "$VLOG" 2>/dev/null
+  echo "$(date 2>/dev/null) trying CarPlay MixVideo: h264parse ! MixVideoDecoderH264 ! MixVideoSink sync=false (mixwin=$([ -r "$MIXWIN" ] && echo 1 || echo 0))" >> "$VLOG" 2>/dev/null
   if [ -r "$MIXWIN" ]; then
     LD_PRELOAD="$MIXWIN" nice -n 0 gst-launch-0.10 fdsrc fd=0 blocksize=16384 ! h264parse ! video/x-h264 ! MixVideoDecoderH264 ! MixVideoSink sync=false 2>>"$VLOG"
   else
@@ -60,8 +60,16 @@ if [ "$MIX_REQ" = 1 ] \
   # Exit 0/130/143 may be a clean intentional stop (HOME/camera/disconnect); unintentional rc=0
   # is always blacklisted by dhcp.c (which knows intentional==0), while non-zero crashes blacklist here too.
   case "$RC" in
-    0|130|143) exit 0 ;;
+    0|130|143) [ "$DT" -ge 5 ] && rm -f /tmp/cp-mixvideo-retried; exit 0 ;;
   esac
+  # The video chip can refuse an opening ("Failed to init mixvideo", once in the car, the next 20 starts were fine).
+  # One more try before the rest of this boot goes without it: with this name the daemon only restarts the sink.
+  if [ "$DT" -lt 5 ] && [ ! -e /tmp/cp-mixvideo-retried ]; then
+    : > /tmp/cp-mixvideo-retried 2>/dev/null
+    set_active_dec mixvideo_retry
+    echo "$(date 2>/dev/null) MixVideo did not start (rc=$RC dt=${DT}s) -> one more try" >> "$VLOG" 2>/dev/null
+    exit 1
+  fi
   printf 'mixvideo_rc=%s_dt=%s\n' "$RC" "$DT" > /tmp/cp-mixvideo-failed.tmp 2>/dev/null && mv -f /tmp/cp-mixvideo-failed.tmp /tmp/cp-mixvideo-failed 2>/dev/null || true
   echo "$(date 2>/dev/null) CarPlay MixVideo failed (rc=$RC dt=${DT}s) -> blacklisted for boot, falling back to dh-h264dec" >> "$VLOG" 2>/dev/null
   exit 1
